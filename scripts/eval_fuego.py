@@ -1,0 +1,207 @@
+#!/usr/bin/env python3
+"""
+End-to-end Speed + Quality Benchmark Suite for fuego OpenAI HTTP server.
+Evaluates GSM8K (40 problems) and HumanEval (20 problems) against live /v1/chat/completions,
+measuring exact task accuracy, tok/s, avg tokens/round, draft/verify latency, and Saguaro hit rate.
+"""
+import argparse
+import json
+import re
+import subprocess
+import sys
+import time
+import urllib.request
+
+
+def post_chat(base_url: str, messages, max_tokens: int = 384, temperature: float = 0.0,
+              use_spec: bool = True, reasoning_effort: str = "none"):
+    body = json.dumps({
+        "model": "muse-glimmer-1.5-30b-nvfp4",
+        "messages": messages,
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+        "use_spec": use_spec,
+        "reasoning_effort": reasoning_effort,
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        f"{base_url}/v1/chat/completions",
+        data=body,
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=180) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def extract_gsm8k_gold(ans: str) -> str:
+    m = re.search(r"####\s*(-?[\d,\.]+)", ans)
+    return m.group(1).replace(",", "").strip() if m else ""
+
+
+def extract_gsm8k_pred(text: str) -> str:
+    # Prefer #### <num>, then \boxed{<num>}, then last numeric token
+    m = re.search(r"####\s*\$?\s*(-?[\d,\.]+)", text)
+    if m:
+        return m.group(1).replace(",", "").strip().rstrip(".")
+    m = re.search(r"\\boxed\{\s*\$?\s*(-?[\d,\.]+)", text)
+    if m:
+        return m.group(1).replace(",", "").strip().rstrip(".")
+    nums = re.findall(r"-?\d[\d,]*(?:\.\d+)?", text)
+    return nums[-1].replace(",", "").strip().rstrip(".") if nums else ""
+
+
+def numbers_equal(a: str, b: str) -> bool:
+    if not a or not b:
+        return False
+    try:
+        return abs(float(a) - float(b)) < 1e-4
+    except ValueError:
+        return a == b
+
+
+def extract_python_code(text: str, prompt: str) -> str:
+    # Extract fenced python block if present, else use raw text
+    m = re.search(r"```(?:python)?\s*\n(.*?)```", text, re.S)
+    code = m.group(1) if m else text
+    # If completion already defines the function, return code directly; else append to prompt
+    fn_match = re.search(r"def\s+(\w+)\s*\(", prompt)
+    fn_name = fn_match.group(1) if fn_match else ""
+    if fn_name and f"def {fn_name}" in code:
+        # Preserve any imports from prompt
+        imports = "\n".join(line for line in prompt.splitlines() if line.startswith(("from ", "import ")))
+        return (imports + "\n" + code) if imports else code
+    # Indent body if needed
+    lines = code.splitlines()
+    if lines and not lines[0].startswith((" ", "\t")):
+        code = "\n".join(("    " + l if l.strip() else l) for l in lines)
+    return prompt + "\n" + code
+
+
+def check_humaneval(prompt: str, completion: str, test_code: str, entry_point: str) -> bool:
+    full_code = extract_python_code(completion, prompt) + "\n\n" + test_code + f"\n\ncheck({entry_point})\n"
+    try:
+        res = subprocess.run(
+            [sys.executable, "-c", full_code],
+            capture_output=True,
+            timeout=5,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--url", default="http://127.0.0.1:8080")
+    ap.add_argument("--gsm8k", type=int, default=40)
+    ap.add_argument("--humaneval", type=int, default=20)
+    ap.add_argument("--max-tokens", type=int, default=384)
+    ap.add_argument("--use-spec", type=int, default=1)
+    ap.add_argument("--temperature", type=float, default=0.0)
+    ap.add_argument("--reasoning-effort", default="none")
+    ap.add_argument("--label", default="run")
+    args = ap.parse_args()
+
+    use_spec = bool(args.use_spec)
+    total_toks = 0
+    total_decode_s = 0.0
+    total_rounds = 0
+    total_hits = 0
+    total_misses = 0
+    draft_ms_acc = 0.0
+    verify_ms_acc = 0.0
+    mode_name = ""
+
+    gsm_ok = 0
+    if args.gsm8k > 0:
+        with open("./evaldata/gsm8k_test.jsonl") as f:
+            rows = [json.loads(line) for _, line in zip(range(args.gsm8k), f)]
+        for i, row in enumerate(rows):
+            msgs = [
+                {"role": "system", "content": "Solve the math problem step by step concisely, then write the final numeric answer on the last line as: #### <number>"},
+                {"role": "user", "content": row["question"]},
+            ]
+            resp = post_chat(args.url, msgs, max_tokens=args.max_tokens, temperature=args.temperature,
+                             use_spec=use_spec, reasoning_effort=args.reasoning_effort)
+            ans = resp["choices"][0]["message"]["content"]
+            gold = extract_gsm8k_gold(row["answer"])
+            pred = extract_gsm8k_pred(ans)
+            ok = numbers_equal(pred, gold)
+            if ok:
+                gsm_ok += 1
+            t = resp["timings"]
+            mode_name = t["mode"]
+            total_toks += t["completion_tokens"]
+            total_decode_s += t["decode_ms"] / 1000.0
+            total_rounds += t["rounds"]
+            total_hits += t["saguaro_hits"]
+            total_misses += t["saguaro_misses"]
+            draft_ms_acc += t["draft_ms_avg"] * t["rounds"]
+            verify_ms_acc += t["verify_ms_avg"] * t["rounds"]
+            if (i + 1) % 10 == 0 or i == 0:
+                print(
+                    f"[{args.label}] GSM8K {i+1}/{len(rows)}: acc={gsm_ok}/{i+1} | "
+                    f"last={t['tok_per_sec']:.1f} tok/s ({t['avg_tok_per_round']:.2f} t/r, "
+                    f"sag={t['saguaro_hits']}/{t['saguaro_hits']+t['saguaro_misses']})",
+                    flush=True,
+                )
+
+    he_ok = 0
+    if args.humaneval > 0:
+        with open("./evaldata/humaneval.jsonl") as f:
+            rows = [json.loads(line) for _, line in zip(range(args.humaneval), f)]
+        for i, row in enumerate(rows):
+            msgs = [
+                {"role": "system", "content": "You are an expert Python programmer. Return ONLY the complete Python function inside a ```python code block with no extra explanation."},
+                {"role": "user", "content": f"Complete the following Python function:\n\n```python\n{row['prompt']}```"},
+            ]
+            resp = post_chat(args.url, msgs, max_tokens=args.max_tokens, temperature=args.temperature,
+                             use_spec=use_spec, reasoning_effort=args.reasoning_effort)
+            ans = resp["choices"][0]["message"]["content"]
+            ok = check_humaneval(row["prompt"], ans, row["test"], row["entry_point"])
+            if ok:
+                he_ok += 1
+            t = resp["timings"]
+            mode_name = t["mode"]
+            total_toks += t["completion_tokens"]
+            total_decode_s += t["decode_ms"] / 1000.0
+            total_rounds += t["rounds"]
+            total_hits += t["saguaro_hits"]
+            total_misses += t["saguaro_misses"]
+            draft_ms_acc += t["draft_ms_avg"] * t["rounds"]
+            verify_ms_acc += t["verify_ms_avg"] * t["rounds"]
+            if (i + 1) % 5 == 0 or i == 0:
+                print(
+                    f"[{args.label}] HumanEval {i+1}/{len(rows)}: pass@1={he_ok}/{i+1} | "
+                    f"last={t['tok_per_sec']:.1f} tok/s ({t['avg_tok_per_round']:.2f} t/r, "
+                    f"sag={t['saguaro_hits']}/{t['saguaro_hits']+t['saguaro_misses']})",
+                    flush=True,
+                )
+
+    agg_tps = total_toks / total_decode_s if total_decode_s > 0 else 0.0
+    agg_tpr = total_toks / total_rounds if total_rounds > 0 else 0.0
+    agg_draft = draft_ms_acc / total_rounds if total_rounds > 0 else 0.0
+    agg_verify = verify_ms_acc / total_rounds if total_rounds > 0 else 0.0
+    sag_rate = 100.0 * total_hits / (total_hits + total_misses) if (total_hits + total_misses) > 0 else 0.0
+
+    summary = {
+        "label": args.label,
+        "mode": mode_name,
+        "gsm8k_correct": gsm_ok,
+        "gsm8k_total": args.gsm8k,
+        "humaneval_pass": he_ok,
+        "humaneval_total": args.humaneval,
+        "total_completion_tokens": total_toks,
+        "total_decode_s": round(total_decode_s, 3),
+        "sustained_tok_per_sec": round(agg_tps, 2),
+        "avg_tok_per_round": round(agg_tpr, 2),
+        "avg_draft_ms": round(agg_draft, 2),
+        "avg_verify_ms": round(agg_verify, 2),
+        "saguaro_hits": total_hits,
+        "saguaro_misses": total_misses,
+        "saguaro_hit_rate_pct": round(sag_rate, 1),
+    }
+    print("\nSUMMARY_JSON:" + json.dumps(summary), flush=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,4 @@
+[package]
+name = "fuego-spec"
+version.workspace = true
+edition.workspace = true

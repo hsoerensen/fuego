@@ -1,0 +1,4 @@
+[package]
+name = "fuego-kernels"
+version.workspace = true
+edition.workspace = true

@@ -1,0 +1,1720 @@
+//! v0.2 Production OpenAI-compatible HTTP server (`GET /health`, `GET /v1/models`,
+//! `POST /v1/chat/completions`, `POST /v1/completions`):
+//! - True token-by-token SSE streaming (`stream: true`)
+//! - Multi-turn Prefix KV Cache reuse (works across TP1, TP2, and 3-Spark Saguaro!)
+//! - OpenAI function `tools` prompt injection + `tool_calls` response parsing
+
+use crate::saguaro::SaguaroClient;
+use crate::{send_batch_ctrl, send_ctrl_target, tp_prefill_slot_with_dflash, TpCtrl};
+use axum::extract::State;
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
+use fuego_model::dflash2::DFlash2Runner;
+use fuego_model::muse::{MuseGlimmerRunner, Nvfp4Linear};
+use fuego_spec::scheduler::{plan_spec_step, ActiveSeqMeta, AgentPriority};
+use fuego_spec::DraftTree;
+use std::collections::VecDeque;
+use std::convert::Infallible;
+use std::sync::mpsc;
+use std::time::Instant;
+use tokenizers::Tokenizer;
+use tokio_stream::wrappers::UnboundedReceiverStream;
+use tokio_stream::StreamExt;
+
+const EOS_END_OF_TEXT: u32 = 200001;
+const EOS_EOT: u32 = 200008;
+
+fn deserialize_opt_content<'de, D>(de: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<serde_json::Value>::deserialize(de)?;
+    Ok(match val {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) => Some(s),
+        Some(serde_json::Value::Array(arr)) => {
+            let mut out = String::new();
+            for item in arr {
+                if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
+                    out.push_str(t);
+                } else if let Some(s) = item.as_str() {
+                    out.push_str(s);
+                }
+            }
+            Some(out)
+        }
+        Some(other) => Some(other.to_string()),
+    })
+}
+
+#[derive(Deserialize, Debug)]
+pub struct ChatMessage {
+    pub role: String,
+    #[serde(default, deserialize_with = "deserialize_opt_content")]
+    pub content: Option<String>,
+}
+
+#[derive(Deserialize, Debug)]
+pub struct ChatCompletionReq {
+    #[serde(default)]
+    pub model: Option<String>,
+    pub messages: Vec<ChatMessage>,
+    #[serde(default = "default_max_tokens", alias = "max_completion_tokens")]
+    pub max_tokens: usize,
+    #[serde(default)]
+    pub temperature: f32,
+    #[serde(default = "default_true")]
+    pub use_spec: bool,
+    #[serde(default)]
+    pub stream: bool,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub tools: Option<Vec<serde_json::Value>>,
+    #[serde(default)]
+    pub priority: Option<String>,
+    #[serde(default)]
+    pub scheduler: Option<String>,
+}
+
+#[derive(Deserialize, Debug)]
+pub struct CompletionReq {
+    #[serde(default)]
+    pub model: Option<String>,
+    pub prompt: String,
+    #[serde(default = "default_max_tokens")]
+    pub max_tokens: usize,
+    #[serde(default)]
+    pub temperature: f32,
+    #[serde(default = "default_true")]
+    pub use_spec: bool,
+    #[serde(default)]
+    pub stream: bool,
+    #[serde(default)]
+    pub priority: Option<String>,
+    #[serde(default)]
+    pub scheduler: Option<String>,
+}
+
+fn default_max_tokens() -> usize {
+    256
+}
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Serialize, Debug, Clone)]
+pub struct Timings {
+    pub prompt_tokens: usize,
+    pub cached_prefix_tokens: usize,
+    pub completion_tokens: usize,
+    pub prefill_ms: f64,
+    pub decode_ms: f64,
+    pub tok_per_sec: f64,
+    pub rounds: usize,
+    pub avg_tok_per_round: f64,
+    pub draft_ms_avg: f64,
+    pub verify_ms_avg: f64,
+    pub saguaro_hits: usize,
+    pub saguaro_misses: usize,
+    pub mode: String,
+}
+
+#[derive(Serialize, Debug)]
+struct Usage {
+    prompt_tokens: usize,
+    completion_tokens: usize,
+    total_tokens: usize,
+}
+
+#[derive(Serialize, Debug, Clone)]
+pub struct ToolCallFn {
+    pub name: String,
+    pub arguments: String,
+}
+
+#[derive(Serialize, Debug, Clone)]
+pub struct ToolCall {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub function: ToolCallFn,
+}
+
+#[derive(Serialize, Debug)]
+struct ChatChoiceMsg {
+    role: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_calls: Option<Vec<ToolCall>>,
+}
+
+#[derive(Serialize, Debug)]
+struct ChatChoice {
+    index: usize,
+    message: ChatChoiceMsg,
+    finish_reason: String,
+}
+
+#[derive(Serialize, Debug)]
+struct ChatCompletionResp {
+    id: String,
+    object: String,
+    model: String,
+    choices: Vec<ChatChoice>,
+    usage: Usage,
+    timings: Timings,
+}
+
+#[derive(Serialize, Debug)]
+struct CompletionChoice {
+    index: usize,
+    text: String,
+    finish_reason: String,
+}
+
+#[derive(Serialize, Debug)]
+struct CompletionResp {
+    id: String,
+    object: String,
+    model: String,
+    choices: Vec<CompletionChoice>,
+    usage: Usage,
+    timings: Timings,
+}
+
+pub enum StreamItem {
+    Token(u32),
+    Done(GenerateOut),
+}
+
+pub struct GenerateJob {
+    pub prompt_ids: Vec<u32>,
+    pub max_tokens: usize,
+    pub temperature: f32,
+    pub use_spec: bool,
+    pub priority: AgentPriority,
+    pub fifo_only: bool,
+    pub stream_tx: Option<tokio::sync::mpsc::UnboundedSender<StreamItem>>,
+    pub reply_tx: Option<tokio::sync::oneshot::Sender<GenerateOut>>,
+}
+
+pub struct GenerateOut {
+    pub token_ids: Vec<u32>,
+    pub finish_reason: String,
+    pub timings: Timings,
+}
+
+pub struct EngineWorker {
+    pub target: MuseGlimmerRunner,
+    pub drafter: Option<DFlash2Runner>,
+    pub full_lm_head: Option<Nvfp4Linear>,
+    pub saguaro: Option<SaguaroClient>,
+    pub rng_state: u64,
+    /// Prefix KV cache tracking: exact token IDs currently materialized in target & drafter KV caches!
+    pub cached_tokens: Vec<u32>,
+}
+
+unsafe impl Send for EngineWorker {}
+
+impl EngineWorker {
+    fn is_eos(tok: u32) -> bool {
+        tok == EOS_END_OF_TEXT || tok == EOS_EOT
+    }
+
+    fn compute_prefix_reuse(&self, prompt: &[u32]) -> usize {
+        if prompt.len() <= 1 || self.cached_tokens.is_empty() {
+            return 0;
+        }
+        let max_reuse = prompt.len() - 1; // Always prefill at least the last prompt token!
+        let mut n = 0usize;
+        let lim = max_reuse.min(self.cached_tokens.len());
+        while n < lim && self.cached_tokens[n] == prompt[n] {
+            n += 1;
+        }
+        n
+    }
+
+    fn emit_tok(stream_tx: &Option<tokio::sync::mpsc::UnboundedSender<StreamItem>>, tok: u32) {
+        if let Some(ref tx) = stream_tx {
+            let _ = tx.send(StreamItem::Token(tok));
+        }
+    }
+
+    pub fn generate(
+        &mut self,
+        prompt_ids: &[u32],
+        max_tokens: usize,
+        temperature: f32,
+        use_spec: bool,
+        stream_tx: &Option<tokio::sync::mpsc::UnboundedSender<StreamItem>>,
+    ) -> GenerateOut {
+        let prompt_len = prompt_ids.len().min(self.target.max_seq.saturating_sub(max_tokens + 32));
+        let prompt = &prompt_ids[..prompt_len];
+        let is_tp = self.target.tp_size >= 2;
+
+        // Multi-turn prefix KV cache reuse!
+        // Note: when saguaro is enabled, reuse prefix cleanly if both target & saguaro-worker hold the prefix.
+        let reuse_len = self.compute_prefix_reuse(prompt);
+        let suffix = &prompt[reuse_len..];
+
+        // 1. Plain AR path
+        if !use_spec || max_tokens <= 1 {
+            let tp0 = Instant::now();
+            let mut cur = tp_prefill_slot_with_dflash::<fn(*const std::ffi::c_void, usize, usize, fuego_kernels::CudaStream)>(
+                &mut self.target, 0, suffix, reuse_len, 0, None,
+            );
+            let prefill_ms = tp0.elapsed().as_secs_f64() * 1000.0;
+
+            let td0 = Instant::now();
+            let mut out = Vec::with_capacity(max_tokens);
+            let mut finish_reason = "length".to_string();
+            if Self::is_eos(cur) {
+                finish_reason = "stop".to_string();
+            } else {
+                out.push(cur);
+                Self::emit_tok(stream_tx, cur);
+                for step in 0..(max_tokens - 1) {
+                    let pos = (prompt.len() + step) as i32;
+                    if is_tp {
+                        let mut c = TpCtrl { cmd: 2, count: 1, prefix_len: pos, capture_dflash: 0, tokens: [0; 1024] };
+                        c.tokens[0] = cur;
+                        send_ctrl_target(&mut self.target, &c);
+                    }
+                    cur = self.target.decode_step_greedy(cur, pos);
+                    if Self::is_eos(cur) {
+                        finish_reason = "stop".to_string();
+                        break;
+                    }
+                    out.push(cur);
+                    Self::emit_tok(stream_tx, cur);
+                }
+            }
+            // Invalidate cache after AR (drafter KV wasn't updated) so next spec turn refreshes cleanly
+            self.cached_tokens.clear();
+            let decode_ms = td0.elapsed().as_secs_f64() * 1000.0;
+            let tps = if decode_ms > 0.0 { out.len() as f64 / (decode_ms / 1000.0) } else { 0.0 };
+            return GenerateOut {
+                timings: Timings {
+                    prompt_tokens: prompt.len(),
+                    cached_prefix_tokens: reuse_len,
+                    completion_tokens: out.len(),
+                    prefill_ms,
+                    decode_ms,
+                    tok_per_sec: tps,
+                    rounds: out.len(),
+                    avg_tok_per_round: 1.0,
+                    draft_ms_avg: 0.0,
+                    verify_ms_avg: if !out.is_empty() { decode_ms / out.len() as f64 } else { 0.0 },
+                    saguaro_hits: 0,
+                    saguaro_misses: 0,
+                    mode: format!("tp{}-ar", self.target.tp_size),
+                },
+                token_ids: out,
+                finish_reason,
+            };
+        }
+
+        // 2. Sampled UniVer lossless tree path (TP1, temperature > 0)
+        if !is_tp && temperature > 1e-4 && self.drafter.is_some() {
+            let tp0 = Instant::now();
+            let (first_tok, _) = self.target.prefill_from(suffix, reuse_len, true);
+            let prefill_ms = tp0.elapsed().as_secs_f64() * 1000.0;
+            let drafter = self.drafter.as_mut().unwrap();
+            if reuse_len == 0 {
+                drafter.reset();
+            } else {
+                drafter.ctx_len = reuse_len;
+            }
+            drafter.ingest_context(self.target.d_dflash_feats.ptr, suffix.len(), suffix.len(), reuse_len, self.target.stream);
+
+            let mut out = Vec::with_capacity(max_tokens);
+            let mut finish_reason = "length".to_string();
+            let td0 = Instant::now();
+            let mut rounds = 0usize;
+            let mut total_acc = 0usize;
+            let mut draft_ms = 0.0f64;
+            let mut verify_ms = 0.0f64;
+
+            if Self::is_eos(first_tok) {
+                finish_reason = "stop".to_string();
+            } else {
+                out.push(first_tok);
+                Self::emit_tok(stream_tx, first_tok);
+                let mut cur_tok = first_tok;
+                let mut kv_len = prompt.len();
+                let mut rng_state = self.rng_state;
+                let mut rng_u01 = || -> f64 {
+                    rng_state = rng_state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    ((rng_state >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+                };
+                while out.len() < max_tokens && kv_len + 16 < self.target.max_seq {
+                    let t0 = Instant::now();
+                    let (blk, _u, ids) = self.drafter.as_ref().unwrap().draft_block_from_target(&self.target, cur_tok, kv_len, false);
+                    draft_ms += t0.elapsed().as_secs_f64() * 1000.0;
+
+                    let mut tokens = Vec::with_capacity(16);
+                    let mut parents: Vec<Option<usize>> = Vec::with_capacity(16);
+                    tokens.push(blk[0]);
+                    parents.push(None);
+                    for d in 1..=11 {
+                        tokens.push(blk[d]);
+                        parents.push(Some(d - 1));
+                    }
+                    for d in 1..=4 {
+                        tokens.push(ids[d][1]);
+                        parents.push(Some(d - 1));
+                    }
+                    let tree = DraftTree { tokens, parents };
+                    let t1 = Instant::now();
+                    let (res, path) = self.target.verify_tree_univer(&tree, kv_len as i32, temperature, &mut rng_u01);
+                    verify_ms += t1.elapsed().as_secs_f64() * 1000.0;
+
+                    let n_commit = path.len();
+                    let contig = path.iter().enumerate().take_while(|&(i, &n)| i == n).count().max(1);
+                    self.drafter.as_mut().unwrap().ingest_context(self.target.d_dflash_feats.ptr, 16, contig, kv_len, self.target.stream);
+
+                    let mut stopped = false;
+                    for &tok in &res.accepted_tokens {
+                        if Self::is_eos(tok) {
+                            finish_reason = "stop".to_string();
+                            stopped = true;
+                            break;
+                        }
+                        if out.len() < max_tokens {
+                            out.push(tok);
+                            Self::emit_tok(stream_tx, tok);
+                        }
+                    }
+                    if !stopped {
+                        if Self::is_eos(res.bonus_token) {
+                            finish_reason = "stop".to_string();
+                            stopped = true;
+                        } else if out.len() < max_tokens {
+                            out.push(res.bonus_token);
+                            Self::emit_tok(stream_tx, res.bonus_token);
+                        }
+                    }
+                    cur_tok = res.bonus_token;
+                    kv_len += n_commit;
+                    rounds += 1;
+                    total_acc += n_commit;
+                    if stopped {
+                        break;
+                    }
+                }
+                self.rng_state = rng_state;
+            }
+            self.cached_tokens.clear();
+            let decode_ms = td0.elapsed().as_secs_f64() * 1000.0;
+            let tps = if decode_ms > 0.0 { out.len() as f64 / (decode_ms / 1000.0) } else { 0.0 };
+            return GenerateOut {
+                timings: Timings {
+                    prompt_tokens: prompt.len(),
+                    cached_prefix_tokens: reuse_len,
+                    completion_tokens: out.len(),
+                    prefill_ms,
+                    decode_ms,
+                    tok_per_sec: tps,
+                    rounds,
+                    avg_tok_per_round: if rounds > 0 { total_acc as f64 / rounds as f64 } else { 1.0 },
+                    draft_ms_avg: if rounds > 0 { draft_ms / rounds as f64 } else { 0.0 },
+                    verify_ms_avg: if rounds > 0 { verify_ms / rounds as f64 } else { 0.0 },
+                    saguaro_hits: 0,
+                    saguaro_misses: 0,
+                    mode: "tp1-univer-tree".into(),
+                },
+                token_ids: out,
+                finish_reason,
+            };
+        }
+
+        // 3. Dedicated 3-Tier Early Layer-49 Dual-Drafter Saguaro path (TP2 + saguaro-worker + local fallback!)
+        if self.saguaro.is_some() {
+            let tp0 = Instant::now();
+            let drafter = self.drafter.as_mut().unwrap();
+            if reuse_len == 0 {
+                drafter.reset();
+            } else {
+                drafter.ctx_len = reuse_len;
+            }
+            let first_tok = tp_prefill_slot_with_dflash(
+                &mut self.target, 0, suffix, reuse_len, 2048,
+                Some(|d_feats: *const std::ffi::c_void, t: usize, kv_off: usize, st: fuego_kernels::CudaStream| {
+                    drafter.ingest_context(d_feats, t, t, kv_off, st);
+                }),
+            );
+            let prefill_ms = tp0.elapsed().as_secs_f64() * 1000.0;
+            self.saguaro.as_mut().unwrap().reset_stats();
+
+            let mut out = Vec::with_capacity(max_tokens);
+            let mut committed_seq = prompt.to_vec();
+            let mut finish_reason = "length".to_string();
+            let td0 = Instant::now();
+            let mut rounds = 0u32;
+            let mut total_acc = 0usize;
+            let mut draft_ms = 0.0f64;
+            let mut verify_ms = 0.0f64;
+
+            if Self::is_eos(first_tok) {
+                finish_reason = "stop".to_string();
+            } else {
+                out.push(first_tok);
+                Self::emit_tok(stream_tx, first_tok);
+                let mut kv_len = prompt.len();
+                let t0 = Instant::now();
+                let lm = self.full_lm_head.as_ref().unwrap_or(&self.target.lm_head);
+                let (mut blk, _, _) = self.drafter.as_ref().unwrap().draft_block(
+                    &self.target.embed,
+                    lm,
+                    self.target.cfg.output_multiplier,
+                    self.target.cfg.final_logit_softcap,
+                    self.target.stream,
+                    first_tok,
+                    kv_len,
+                    false,
+                );
+                self.saguaro.as_mut().unwrap().start_sequence(
+                    self.target.d_dflash_feats.ptr,
+                    suffix.len(),
+                    reuse_len,
+                    blk[15],
+                    self.target.cfg.hidden_size,
+                    self.target.stream,
+                );
+                draft_ms += t0.elapsed().as_secs_f64() * 1000.0;
+
+                while out.len() < max_tokens && kv_len + 16 < self.target.max_seq {
+                    let tv0 = Instant::now();
+                    if is_tp {
+                        let mut c = TpCtrl { cmd: 3, count: blk.len() as u32, prefix_len: kv_len as i32, capture_dflash: 1, tokens: [0; 1024] };
+                        c.tokens[..blk.len()].copy_from_slice(&blk);
+                        send_ctrl_target(&mut self.target, &c);
+                    }
+                    let hidden_sz = self.target.cfg.hidden_size;
+                    let blk_len = blk.len();
+                    let cur_kv_start = kv_len;
+                    let sag_ptr = self.saguaro.as_mut().unwrap() as *mut SaguaroClient;
+                    let target_preds = self.target.verify_block_greedy_with_hook(
+                        &blk,
+                        kv_len as i32,
+                        true,
+                        Some(|d_feats: *const std::ffi::c_void, st: fuego_kernels::CudaStream| {
+                            unsafe {
+                                (*sag_ptr).push_features(d_feats, blk_len, cur_kv_start, false, hidden_sz, st);
+                            }
+                        }),
+                    );
+                    if !is_tp {
+                        self.saguaro.as_mut().unwrap().push_features(
+                            self.target.d_dflash_feats.ptr, blk_len, cur_kv_start, false, hidden_sz, self.target.stream,
+                        );
+                    }
+                    verify_ms += tv0.elapsed().as_secs_f64() * 1000.0;
+
+                    let mut n_match = 0usize;
+                    for i in 0..(blk.len() - 1) {
+                        if blk[i + 1] == target_preds[i] {
+                            n_match += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    let n_commit = n_match + 1;
+                    self.drafter.as_mut().unwrap().ingest_context(
+                        self.target.d_dflash_feats.ptr, blk.len(), n_commit, kv_len, self.target.stream,
+                    );
+                    for i in 0..n_commit {
+                        committed_seq.push(blk[i]);
+                    }
+
+                    let mut stopped = false;
+                    for i in 1..=n_match {
+                        if Self::is_eos(blk[i]) {
+                            finish_reason = "stop".to_string();
+                            stopped = true;
+                            break;
+                        }
+                        if out.len() < max_tokens {
+                            out.push(blk[i]);
+                            Self::emit_tok(stream_tx, blk[i]);
+                        }
+                    }
+                    let next_tok = target_preds[n_match];
+                    if !stopped {
+                        if Self::is_eos(next_tok) {
+                            finish_reason = "stop".to_string();
+                            stopped = true;
+                        } else if out.len() < max_tokens {
+                            out.push(next_tok);
+                            Self::emit_tok(stream_tx, next_tok);
+                        }
+                    }
+
+                    kv_len += n_commit;
+                    total_acc += n_commit;
+
+                    if !stopped && out.len() < max_tokens && kv_len + 16 < self.target.max_seq {
+                        let td1 = Instant::now();
+                        let next_blk = if let Some(hit_blk) = self.saguaro.as_mut().unwrap().try_take_hit(kv_len, next_tok, rounds) {
+                            hit_blk
+                        } else {
+                            let lm = self.full_lm_head.as_ref().unwrap_or(&self.target.lm_head);
+                            let (b, _, _) = self.drafter.as_ref().unwrap().draft_block(
+                                &self.target.embed,
+                                lm,
+                                self.target.cfg.output_multiplier,
+                                self.target.cfg.final_logit_softcap,
+                                self.target.stream,
+                                next_tok,
+                                kv_len,
+                                false,
+                            );
+                            b
+                        };
+                        self.saguaro.as_mut().unwrap().notify_round_start(kv_len, next_blk[15], rounds + 1);
+                        draft_ms += td1.elapsed().as_secs_f64() * 1000.0;
+                        blk = next_blk;
+                        rounds += 1;
+                    } else {
+                        self.saguaro.as_mut().unwrap().finish_sequence();
+                        rounds += 1;
+                        break;
+                    }
+                }
+            }
+            self.cached_tokens = committed_seq;
+            let decode_ms = td0.elapsed().as_secs_f64() * 1000.0;
+            let sag = self.saguaro.as_ref().unwrap();
+            let tps = if decode_ms > 0.0 { out.len() as f64 / (decode_ms / 1000.0) } else { 0.0 };
+            return GenerateOut {
+                timings: Timings {
+                    prompt_tokens: prompt.len(),
+                    cached_prefix_tokens: reuse_len,
+                    completion_tokens: out.len(),
+                    prefill_ms,
+                    decode_ms,
+                    tok_per_sec: tps,
+                    rounds: rounds as usize,
+                    avg_tok_per_round: if rounds > 0 { total_acc as f64 / rounds as f64 } else { 1.0 },
+                    draft_ms_avg: if rounds > 0 { draft_ms / rounds as f64 } else { 0.0 },
+                    verify_ms_avg: if rounds > 0 { verify_ms / rounds as f64 } else { 0.0 },
+                    saguaro_hits: sag.total_hits(),
+                    saguaro_misses: sag.misses,
+                    mode: format!("tp{}-saguaro", self.target.tp_size),
+                },
+                token_ids: out,
+                finish_reason,
+            };
+        }
+
+        // 4. Local DFlash2 greedy speculative decoding (TP1, TP2, TP3, or TP4, with full multi-turn prefix KV cache reuse!)
+        let tp0 = Instant::now();
+        let drafter = self.drafter.as_mut().unwrap();
+        if reuse_len == 0 {
+            drafter.reset();
+        } else {
+            drafter.ctx_len = reuse_len;
+        }
+        let first_tok = tp_prefill_slot_with_dflash(
+            &mut self.target, 0, suffix, reuse_len, 2048,
+            Some(|d_feats: *const std::ffi::c_void, t: usize, kv_off: usize, st: fuego_kernels::CudaStream| {
+                drafter.ingest_context(d_feats, t, t, kv_off, st);
+            }),
+        );
+        let prefill_ms = tp0.elapsed().as_secs_f64() * 1000.0;
+
+        let mut out = Vec::with_capacity(max_tokens);
+        let mut committed_seq = prompt.to_vec();
+        let mut finish_reason = "length".to_string();
+        let td0 = Instant::now();
+        let mut rounds = 0usize;
+        let mut total_acc = 0usize;
+        let mut draft_ms = 0.0f64;
+        let mut verify_ms = 0.0f64;
+
+        if Self::is_eos(first_tok) {
+            finish_reason = "stop".to_string();
+        } else {
+            out.push(first_tok);
+            Self::emit_tok(stream_tx, first_tok);
+            let mut cur_tok = first_tok;
+            let mut kv_len = prompt.len();
+            while out.len() < max_tokens && kv_len + 16 < self.target.max_seq {
+                let t0 = Instant::now();
+                let lm = self.full_lm_head.as_ref().unwrap_or(&self.target.lm_head);
+                let (blk, _, _) = self.drafter.as_ref().unwrap().draft_block(
+                    &self.target.embed,
+                    lm,
+                    self.target.cfg.output_multiplier,
+                    self.target.cfg.final_logit_softcap,
+                    self.target.stream,
+                    cur_tok,
+                    kv_len,
+                    false,
+                );
+                draft_ms += t0.elapsed().as_secs_f64() * 1000.0;
+
+                let tv0 = Instant::now();
+                if is_tp {
+                    let mut c = TpCtrl { cmd: 3, count: blk.len() as u32, prefix_len: kv_len as i32, capture_dflash: 1, tokens: [0; 1024] };
+                    c.tokens[..blk.len()].copy_from_slice(&blk);
+                    send_ctrl_target(&mut self.target, &c);
+                }
+                let target_preds = self.target.verify_block_greedy(&blk, kv_len as i32, true);
+                verify_ms += tv0.elapsed().as_secs_f64() * 1000.0;
+
+                let mut n_match = 0usize;
+                for i in 0..(blk.len() - 1) {
+                    if blk[i + 1] == target_preds[i] {
+                        n_match += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let n_commit = n_match + 1;
+                self.drafter.as_mut().unwrap().ingest_context(self.target.d_dflash_feats.ptr, blk.len(), n_commit, kv_len, self.target.stream);
+                for i in 0..n_commit {
+                    committed_seq.push(blk[i]);
+                }
+
+                let mut stopped = false;
+                for i in 1..=n_match {
+                    if Self::is_eos(blk[i]) {
+                        finish_reason = "stop".to_string();
+                        stopped = true;
+                        break;
+                    }
+                    if out.len() < max_tokens {
+                        out.push(blk[i]);
+                        Self::emit_tok(stream_tx, blk[i]);
+                    }
+                }
+                let next_tok = target_preds[n_match];
+                if !stopped {
+                    if Self::is_eos(next_tok) {
+                        finish_reason = "stop".to_string();
+                        stopped = true;
+                    } else if out.len() < max_tokens {
+                        out.push(next_tok);
+                        Self::emit_tok(stream_tx, next_tok);
+                    }
+                }
+                cur_tok = next_tok;
+                kv_len += n_commit;
+                rounds += 1;
+                total_acc += n_commit;
+                if stopped {
+                    break;
+                }
+            }
+        }
+        self.cached_tokens = committed_seq;
+        let decode_ms = td0.elapsed().as_secs_f64() * 1000.0;
+        let tps = if decode_ms > 0.0 { out.len() as f64 / (decode_ms / 1000.0) } else { 0.0 };
+        GenerateOut {
+            timings: Timings {
+                prompt_tokens: prompt.len(),
+                cached_prefix_tokens: reuse_len,
+                completion_tokens: out.len(),
+                prefill_ms,
+                decode_ms,
+                tok_per_sec: tps,
+                rounds,
+                avg_tok_per_round: if rounds > 0 { total_acc as f64 / rounds as f64 } else { 1.0 },
+                draft_ms_avg: if rounds > 0 { draft_ms / rounds as f64 } else { 0.0 },
+                verify_ms_avg: if rounds > 0 { verify_ms / rounds as f64 } else { 0.0 },
+                saguaro_hits: 0,
+                saguaro_misses: 0,
+                mode: format!("tp{}-dflash2", self.target.tp_size),
+            },
+            token_ids: out,
+            finish_reason,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct AppState {
+    job_tx: mpsc::Sender<GenerateJob>,
+    tokenizer: std::sync::Arc<Tokenizer>,
+    tp_size: usize,
+    has_saguaro: bool,
+}
+
+fn format_muse_chat(
+    messages: &[ChatMessage],
+    reasoning_effort: Option<&str>,
+    tools: Option<&[serde_json::Value]>,
+) -> String {
+    let effort = match reasoning_effort.unwrap_or("low") {
+        "none" | "0" => "0",
+        "low" => "256",
+        "medium" => "512",
+        "high" => "1024",
+        other => other,
+    };
+    let mut s = String::from("<|begin_of_text|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\n");
+    let mut rest = messages;
+    if let Some(first) = messages.first() {
+        if first.role == "system" || first.role == "developer" {
+            if let Some(ref txt) = first.content {
+                s.push_str(txt);
+                s.push_str("\n\n");
+            }
+            rest = &messages[1..];
+        }
+    }
+    let has_tools = tools.map(|t| !t.is_empty()).unwrap_or(false);
+    if let Some(tlist) = tools {
+        if !tlist.is_empty() {
+            s.push_str("In this environment you have access to a set of tools you can use to answer the user's question.\n\n");
+            s.push_str("You can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n");
+            s.push_str("<atem:function_calls>\n<atem:invoke name=\"$FUNCTION_NAME\">\n<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n</atem:invoke>\n</atem:function_calls>\n\n");
+            s.push_str("Here are the functions available in JSONSchema format:\n");
+            for t in tlist {
+                let f = t.get("function").unwrap_or(t);
+                s.push_str(&serde_json::to_string(f).unwrap_or_default());
+                s.push('\n');
+            }
+            s.push('\n');
+        }
+    }
+    if has_tools {
+        s.push_str(&format!(
+            "Reasoning strength: {}.\n\nUse the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n- \"tool\": invoke a function tool call.\n- \"user\": final response to the user.\n\n# Valid recipients: \"self\", \"tool\", \"user\".<|eot|>",
+            effort
+        ));
+    } else {
+        s.push_str(&format!(
+            "Reasoning strength: {}.\n\nUse the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n- \"user\": final response to the user.\n\n# Valid recipients: \"self\", \"user\".<|eot|>",
+            effort
+        ));
+    }
+    for m in rest {
+        let body = m.content.as_deref().unwrap_or("");
+        if m.role == "assistant" {
+            s.push_str(&format!("<|start|>assistant to=user<|message|>{}<|eot|>", body));
+        } else {
+            s.push_str(&format!("<|start|>{}<|message|>{}<|eot|>", m.role, body));
+        }
+    }
+    if effort == "0" && !has_tools {
+        s.push_str("<|start|>assistant to=user<|message|>");
+    } else {
+        s.push_str("<|start|>assistant");
+    }
+    s
+}
+
+fn split_reasoning_and_content(raw: &str) -> (Option<String>, String) {
+    if let Some(idx) = raw.rfind(" to=user<|message|>") {
+        let reasoning = raw[..idx]
+            .replace(" to=self<|message|>", "")
+            .replace("<|eom|>", "")
+            .replace("<|start|>assistant", "")
+            .trim()
+            .to_string();
+        let content = raw[idx + " to=user<|message|>".len()..]
+            .replace("<|eot|>", "")
+            .replace("<|end_of_text|>", "")
+            .trim()
+            .to_string();
+        let r = if reasoning.is_empty() { None } else { Some(reasoning) };
+        (r, content)
+    } else {
+        let clean = raw
+            .replace(" to=user<|message|>", "")
+            .replace(" to=self<|message|>", "")
+            .replace("<|start|>assistant", "")
+            .replace("<|eom|>", "")
+            .replace("<|eot|>", "")
+            .replace("<|end_of_text|>", "")
+            .trim()
+            .to_string();
+        (None, clean)
+    }
+}
+
+/// Extract OpenAI `tool_calls` from native Muse `<atem:invoke>`, `<tool_call>{...}</tool_call>`,
+/// or `to=functions.<name><|message|>{...}` syntax.
+pub fn parse_tool_calls(raw: &str, content: &str) -> Option<Vec<ToolCall>> {
+    let mut calls = Vec::new();
+    // Pattern 0: Native Muse-Glimmer <atem:invoke name="..."><atem:parameter name="...">val</atem:parameter></atem:invoke>
+    let mut r0 = raw;
+    while let Some(a) = r0.find("<atem:invoke name=\"") {
+        let after = &r0[a + "<atem:invoke name=\"".len()..];
+        let Some(q) = after.find('"') else { break };
+        let fn_name = &after[..q];
+        let body_start = &after[q..];
+        let end = body_start.find("</atem:invoke>").unwrap_or(body_start.len());
+        let body = &body_start[..end];
+        let mut args_map = serde_json::Map::new();
+        let mut p_scan = body;
+        while let Some(pa) = p_scan.find("<atem:parameter name=\"") {
+            let pa_after = &p_scan[pa + "<atem:parameter name=\"".len()..];
+            let Some(pq) = pa_after.find('"') else { break };
+            let p_name = &pa_after[..pq];
+            let Some(gt) = pa_after[pq..].find('>') else { break };
+            let val_part = &pa_after[pq + gt + 1..];
+            let p_end = val_part.find("</atem:parameter>").unwrap_or(val_part.len());
+            let val_str = &val_part[..p_end];
+            let val_json = serde_json::from_str::<serde_json::Value>(val_str)
+                .unwrap_or_else(|_| serde_json::Value::String(val_str.to_string()));
+            args_map.insert(p_name.to_string(), val_json);
+            if p_end < val_part.len() {
+                p_scan = &val_part[p_end + "</atem:parameter>".len()..];
+            } else {
+                break;
+            }
+        }
+        calls.push(ToolCall {
+            id: format!("call_{}", calls.len()),
+            kind: "function".to_string(),
+            function: ToolCallFn {
+                name: fn_name.to_string(),
+                arguments: serde_json::Value::Object(args_map).to_string(),
+            },
+        });
+        if end < body_start.len() {
+            r0 = &body_start[end + "</atem:invoke>".len()..];
+        } else {
+            break;
+        }
+    }
+    // Pattern 1: <tool_call>{...}</tool_call>
+    let mut rest = content;
+    while let Some(a) = rest.find("<tool_call>") {
+        let after = &rest[a + "<tool_call>".len()..];
+        let end = after.find("</tool_call>").unwrap_or(after.len());
+        let json_str = after[..end].trim();
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(json_str) {
+            if let Some(name) = v.get("name").and_then(|x| x.as_str()) {
+                let args = v
+                    .get("arguments")
+                    .map(|a| if a.is_string() { a.as_str().unwrap().to_string() } else { a.to_string() })
+                    .unwrap_or_else(|| "{}".to_string());
+                calls.push(ToolCall {
+                    id: format!("call_{}", calls.len()),
+                    kind: "function".to_string(),
+                    function: ToolCallFn {
+                        name: name.to_string(),
+                        arguments: args,
+                    },
+                });
+            }
+        }
+        if end < after.len() {
+            rest = &after[end + "</tool_call>".len()..];
+        } else {
+            break;
+        }
+    }
+    // Pattern 2: Native Muse Harmony `to=functions.<name><|message|>{...}`
+    if calls.is_empty() {
+        let mut r2 = raw;
+        while let Some(a) = r2.find("to=functions.") {
+            let after = &r2[a + "to=functions.".len()..];
+            if let Some(m) = after.find("<|message|>") {
+                let name = after[..m].trim();
+                let body = &after[m + "<|message|>".len()..];
+                let end = body.find("<|eom|>").or_else(|| body.find("<|eot|>")).unwrap_or(body.len());
+                let args = body[..end].trim();
+                if !name.is_empty() && args.starts_with('{') {
+                    calls.push(ToolCall {
+                        id: format!("call_{}", calls.len()),
+                        kind: "function".to_string(),
+                        function: ToolCallFn {
+                            name: name.to_string(),
+                            arguments: args.to_string(),
+                        },
+                    });
+                }
+                r2 = &body[end..];
+            } else {
+                break;
+            }
+        }
+    }
+    if calls.is_empty() { None } else { Some(calls) }
+}
+
+async fn handle_health(State(st): State<AppState>) -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "status": "ok",
+        "engine": "fuego",
+        "version": "1.0.0",
+        "model": "muse-glimmer-1.5-30b-nvfp4",
+        "tp_size": st.tp_size,
+        "saguaro": st.has_saguaro,
+        "features": ["sse_stream", "prefix_kv_cache", "tool_calls", "nvfp4_global_kv", "swa_ring_64k", "specsched_batching"]
+    }))
+}
+
+async fn handle_models() -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "object": "list",
+        "data": [{
+            "id": "muse-glimmer-1.5-30b-nvfp4",
+            "object": "model",
+            "owned_by": "fuego"
+        }]
+    }))
+}
+
+async fn handle_chat(State(st): State<AppState>, Json(req): Json<ChatCompletionReq>) -> Response {
+    let model_name = req.model.unwrap_or_else(|| "muse-glimmer-1.5-30b-nvfp4".into());
+    let prompt_text = format_muse_chat(&req.messages, req.reasoning_effort.as_deref(), req.tools.as_deref());
+    let enc = st.tokenizer.encode(prompt_text, false).expect("tokenize chat");
+    let prompt_ids: Vec<u32> = enc.get_ids().to_vec();
+
+    let priority = req.priority.as_deref().map(AgentPriority::parse_str).unwrap_or(AgentPriority::Normal);
+    let fifo_only = req.scheduler.as_deref().map(|s| s.eq_ignore_ascii_case("fifo")).unwrap_or(false);
+
+    if req.stream {
+        let (stx, srx) = tokio::sync::mpsc::unbounded_channel::<StreamItem>();
+        st.job_tx
+            .send(GenerateJob {
+                prompt_ids,
+                max_tokens: req.max_tokens,
+                temperature: req.temperature,
+                use_spec: req.use_spec,
+                priority,
+                fifo_only,
+                stream_tx: Some(stx),
+                reply_tx: None,
+            })
+            .expect("worker alive");
+
+        let tok_arc = st.tokenizer.clone();
+        let mut acc_ids: Vec<u32> = Vec::new();
+        let mut emitted_len = 0usize;
+        let stream = UnboundedReceiverStream::new(srx).map(move |item| -> Result<Event, Infallible> {
+            match item {
+                StreamItem::Token(id) => {
+                    acc_ids.push(id);
+                    let full = tok_arc.decode(&acc_ids, false).unwrap_or_default();
+                    let (_, clean) = split_reasoning_and_content(&full);
+                    let delta = if clean.len() > emitted_len && clean.is_char_boundary(emitted_len) {
+                        let d = clean[emitted_len..].to_string();
+                        emitted_len = clean.len();
+                        d
+                    } else {
+                        String::new()
+                    };
+                    let chunk = serde_json::json!({
+                        "id": "spark-stream",
+                        "object": "chat.completion.chunk",
+                        "model": model_name,
+                        "choices": [{"index": 0, "delta": {"content": delta}, "finish_reason": serde_json::Value::Null}]
+                    });
+                    Ok(Event::default().data(chunk.to_string()))
+                }
+                StreamItem::Done(out) => {
+                    let c_toks = out.token_ids.len();
+                    let p_toks = out.timings.prompt_tokens;
+                    let chunk = serde_json::json!({
+                        "id": "spark-stream",
+                        "object": "chat.completion.chunk",
+                        "model": model_name,
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": out.finish_reason}],
+                        "usage": {
+                            "prompt_tokens": p_toks,
+                            "completion_tokens": c_toks,
+                            "total_tokens": p_toks + c_toks
+                        },
+                        "timings": out.timings
+                    });
+                    Ok(Event::default().data(chunk.to_string()))
+                }
+            }
+        });
+        let done_stream = tokio_stream::once(Ok::<Event, Infallible>(Event::default().data("[DONE]")));
+        return Sse::new(stream.chain(done_stream))
+            .keep_alive(KeepAlive::default())
+            .into_response();
+    }
+
+    let (rtx, rrx) = tokio::sync::oneshot::channel();
+    st.job_tx
+        .send(GenerateJob {
+            prompt_ids,
+            max_tokens: req.max_tokens,
+            temperature: req.temperature,
+            use_spec: req.use_spec,
+            priority,
+            fifo_only,
+            stream_tx: None,
+            reply_tx: Some(rtx),
+        })
+        .expect("worker thread alive");
+
+    let out = rrx.await.expect("worker reply");
+    let raw_text = st.tokenizer.decode(&out.token_ids, false).unwrap_or_default();
+    let (reasoning, content) = split_reasoning_and_content(&raw_text);
+    let tool_calls = if req.tools.as_ref().map(|t| !t.is_empty()).unwrap_or(false) {
+        parse_tool_calls(&raw_text, &content)
+    } else {
+        None
+    };
+    let (msg_content, finish_reason) = if tool_calls.is_some() {
+        (None, "tool_calls".to_string())
+    } else {
+        (Some(content), out.finish_reason)
+    };
+    let usage = Usage {
+        prompt_tokens: out.timings.prompt_tokens,
+        completion_tokens: out.timings.completion_tokens,
+        total_tokens: out.timings.prompt_tokens + out.timings.completion_tokens,
+    };
+    Json(ChatCompletionResp {
+        id: format!("spark-{}", out.timings.completion_tokens),
+        object: "chat.completion".into(),
+        model: model_name,
+        choices: vec![ChatChoice {
+            index: 0,
+            message: ChatChoiceMsg {
+                role: "assistant".into(),
+                content: msg_content,
+                reasoning_content: reasoning,
+                tool_calls,
+            },
+            finish_reason,
+        }],
+        usage,
+        timings: out.timings,
+    })
+    .into_response()
+}
+
+async fn handle_completions(State(st): State<AppState>, Json(req): Json<CompletionReq>) -> Response {
+    let model_name = req.model.unwrap_or_else(|| "muse-glimmer-1.5-30b-nvfp4".into());
+    let enc = st.tokenizer.encode(req.prompt, true).expect("tokenize prompt");
+    let prompt_ids: Vec<u32> = enc.get_ids().to_vec();
+
+    let priority = req.priority.as_deref().map(AgentPriority::parse_str).unwrap_or(AgentPriority::Normal);
+    let fifo_only = req.scheduler.as_deref().map(|s| s.eq_ignore_ascii_case("fifo")).unwrap_or(false);
+
+    if req.stream {
+        let (stx, srx) = tokio::sync::mpsc::unbounded_channel::<StreamItem>();
+        st.job_tx
+            .send(GenerateJob {
+                prompt_ids,
+                max_tokens: req.max_tokens,
+                temperature: req.temperature,
+                use_spec: req.use_spec,
+                priority,
+                fifo_only,
+                stream_tx: Some(stx),
+                reply_tx: None,
+            })
+            .expect("worker alive");
+
+        let tok_arc = st.tokenizer.clone();
+        let mut acc_ids: Vec<u32> = Vec::new();
+        let mut emitted_len = 0usize;
+        let stream = UnboundedReceiverStream::new(srx).map(move |item| -> Result<Event, Infallible> {
+            match item {
+                StreamItem::Token(id) => {
+                    acc_ids.push(id);
+                    let full = tok_arc.decode(&acc_ids, true).unwrap_or_default();
+                    let delta = if full.len() > emitted_len && full.is_char_boundary(emitted_len) {
+                        let d = full[emitted_len..].to_string();
+                        emitted_len = full.len();
+                        d
+                    } else {
+                        String::new()
+                    };
+                    let chunk = serde_json::json!({
+                        "id": "spark-cmpl-stream",
+                        "object": "text_completion",
+                        "model": model_name,
+                        "choices": [{"index": 0, "text": delta, "finish_reason": serde_json::Value::Null}]
+                    });
+                    Ok(Event::default().data(chunk.to_string()))
+                }
+                StreamItem::Done(out) => {
+                    let c_toks = out.token_ids.len();
+                    let p_toks = out.timings.prompt_tokens;
+                    let chunk = serde_json::json!({
+                        "id": "spark-cmpl-stream",
+                        "object": "text_completion",
+                        "model": model_name,
+                        "choices": [{"index": 0, "text": "", "finish_reason": out.finish_reason}],
+                        "usage": {
+                            "prompt_tokens": p_toks,
+                            "completion_tokens": c_toks,
+                            "total_tokens": p_toks + c_toks
+                        },
+                        "timings": out.timings
+                    });
+                    Ok(Event::default().data(chunk.to_string()))
+                }
+            }
+        });
+        let done_stream = tokio_stream::once(Ok::<Event, Infallible>(Event::default().data("[DONE]")));
+        return Sse::new(stream.chain(done_stream))
+            .keep_alive(KeepAlive::default())
+            .into_response();
+    }
+
+    let (rtx, rrx) = tokio::sync::oneshot::channel();
+    st.job_tx
+        .send(GenerateJob {
+            prompt_ids,
+            max_tokens: req.max_tokens,
+            temperature: req.temperature,
+            use_spec: req.use_spec,
+            priority,
+            fifo_only,
+            stream_tx: None,
+            reply_tx: Some(rtx),
+        })
+        .expect("worker thread alive");
+
+    let out = rrx.await.expect("worker reply");
+    let text = st.tokenizer.decode(&out.token_ids, true).unwrap_or_default();
+    let usage = Usage {
+        prompt_tokens: out.timings.prompt_tokens,
+        completion_tokens: out.timings.completion_tokens,
+        total_tokens: out.timings.prompt_tokens + out.timings.completion_tokens,
+    };
+    Json(CompletionResp {
+        id: format!("spark-cmpl-{}", out.timings.completion_tokens),
+        object: "text_completion".into(),
+        model: model_name,
+        choices: vec![CompletionChoice {
+            index: 0,
+            text,
+            finish_reason: out.finish_reason,
+        }],
+        usage,
+        timings: out.timings,
+    })
+    .into_response()
+}
+
+struct ActiveSeq {
+    slot_id: usize,
+    priority: AgentPriority,
+    use_spec: bool,
+    prompt_len: usize,
+    cached_prefix: usize,
+    max_tokens: usize,
+    kv_len: usize,
+    cur_tok: u32,
+    out_ids: Vec<u32>,
+    committed_seq: Vec<u32>,
+    prefill_ms: f64,
+    decode_start: Instant,
+    rounds: usize,
+    total_acc: usize,
+    draft_ms: f64,
+    verify_ms: f64,
+    waited_steps: usize,
+    finish_reason: String,
+    done: bool,
+    stream_tx: Option<tokio::sync::mpsc::UnboundedSender<StreamItem>>,
+    reply_tx: Option<tokio::sync::oneshot::Sender<GenerateOut>>,
+}
+
+impl ActiveSeq {
+    fn finish(mut self, mode: &str) {
+        let decode_ms = self.decode_start.elapsed().as_secs_f64() * 1000.0;
+        let tps = if decode_ms > 0.0 {
+            self.out_ids.len() as f64 / (decode_ms / 1000.0)
+        } else {
+            0.0
+        };
+        let out = GenerateOut {
+            timings: Timings {
+                prompt_tokens: self.prompt_len,
+                cached_prefix_tokens: self.cached_prefix,
+                completion_tokens: self.out_ids.len(),
+                prefill_ms: self.prefill_ms,
+                decode_ms,
+                tok_per_sec: tps,
+                rounds: self.rounds,
+                avg_tok_per_round: if self.rounds > 0 {
+                    self.total_acc as f64 / self.rounds as f64
+                } else {
+                    1.0
+                },
+                draft_ms_avg: if self.rounds > 0 { self.draft_ms / self.rounds as f64 } else { 0.0 },
+                verify_ms_avg: if self.rounds > 0 { self.verify_ms / self.rounds as f64 } else { 0.0 },
+                saguaro_hits: 0,
+                saguaro_misses: 0,
+                mode: mode.to_string(),
+            },
+            token_ids: std::mem::take(&mut self.out_ids),
+            finish_reason: self.finish_reason,
+        };
+        if let Some(stx) = self.stream_tx.take() {
+            let _ = stx.send(StreamItem::Done(out));
+        } else if let Some(rtx) = self.reply_tx.take() {
+            let _ = rtx.send(out);
+        }
+    }
+}
+
+fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<GenerateJob>) {
+    let max_slots = worker.target.n_slots.min(8);
+    let mut pending: VecDeque<GenerateJob> = VecDeque::new();
+    let mut active: Vec<ActiveSeq> = Vec::new();
+    let mut slot_busy = vec![false; max_slots];
+
+    loop {
+        if active.is_empty() && pending.is_empty() {
+            match rx.recv() {
+                Ok(job) => pending.push_back(job),
+                Err(_) => break,
+            }
+            // Coalesce burst arrivals within 2 ms so simultaneous C=4..8 agent calls batch immediately!
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        while let Ok(job) = rx.try_recv() {
+            pending.push_back(job);
+        }
+
+        // Fast single-request path (preserves Saguaro, UniVer sampled tree, exact FIFO mode, and 0-overhead C=1!)
+        if active.is_empty() && pending.len() == 1 {
+            let front = pending.front().unwrap();
+            let wants_single = front.fifo_only
+                || worker.saguaro.is_some()
+                || front.temperature > 1e-4
+                || !front.use_spec
+                || front.max_tokens <= 1;
+            if wants_single {
+                let job = pending.pop_front().unwrap();
+                let out = worker.generate(
+                    &job.prompt_ids,
+                    job.max_tokens,
+                    job.temperature,
+                    job.use_spec,
+                    &job.stream_tx,
+                );
+                if let Some(stx) = job.stream_tx {
+                    let _ = stx.send(StreamItem::Done(out));
+                } else if let Some(rtx) = job.reply_tx {
+                    let _ = rtx.send(out);
+                }
+                continue;
+            }
+        }
+        if active.is_empty() && pending.front().map(|j| j.fifo_only).unwrap_or(false) {
+            let job = pending.pop_front().unwrap();
+            let out = worker.generate(
+                &job.prompt_ids,
+                job.max_tokens,
+                job.temperature,
+                job.use_spec,
+                &job.stream_tx,
+            );
+            if let Some(stx) = job.stream_tx {
+                let _ = stx.send(StreamItem::Done(out));
+            } else if let Some(rtx) = job.reply_tx {
+                let _ = rtx.send(out);
+            }
+            continue;
+        }
+
+        // Admit pending jobs into free KV slots, prioritizing Critical/High requests first!
+        if !pending.is_empty() && active.len() < max_slots {
+            let mut v: Vec<GenerateJob> = pending.drain(..).collect();
+            v.sort_by(|a, b| b.priority.cmp(&a.priority));
+            for job in v {
+                if let Some(slot_id) = slot_busy.iter().position(|&b| !b) {
+                    slot_busy[slot_id] = true;
+                    let prompt_len = job
+                        .prompt_ids
+                        .len()
+                        .min(worker.target.max_seq.saturating_sub(job.max_tokens + 32));
+                    let prompt = &job.prompt_ids[..prompt_len];
+                    let reuse_len = if slot_id == 0 && active.is_empty() {
+                        worker.compute_prefix_reuse(prompt)
+                    } else {
+                        0
+                    };
+                    let suffix = &prompt[reuse_len..];
+                    let tp0 = Instant::now();
+                    let drafter = worker.drafter.as_mut().unwrap();
+                    if reuse_len == 0 {
+                        drafter.reset_slot(slot_id);
+                    } else {
+                        drafter.slot_ctx_lens[slot_id] = reuse_len;
+                        if slot_id == 0 {
+                            drafter.ctx_len = reuse_len;
+                        }
+                    }
+                    let first_tok = tp_prefill_slot_with_dflash(
+                        &mut worker.target,
+                        slot_id,
+                        suffix,
+                        reuse_len,
+                        2048,
+                        Some(|d_feats: *const std::ffi::c_void, t: usize, kv_off: usize, st: fuego_kernels::CudaStream| {
+                            drafter.ingest_context_slot(slot_id, d_feats, t, 0, t, kv_off, st);
+                        }),
+                    );
+                    let prefill_ms = tp0.elapsed().as_secs_f64() * 1000.0;
+                    let mut seq = ActiveSeq {
+                        slot_id,
+                        priority: job.priority,
+                        use_spec: job.use_spec,
+                        prompt_len: prompt.len(),
+                        cached_prefix: reuse_len,
+                        max_tokens: job.max_tokens,
+                        kv_len: prompt.len(),
+                        cur_tok: first_tok,
+                        out_ids: Vec::with_capacity(job.max_tokens),
+                        committed_seq: prompt.to_vec(),
+                        prefill_ms,
+                        decode_start: Instant::now(),
+                        rounds: 0,
+                        total_acc: 0,
+                        draft_ms: 0.0,
+                        verify_ms: 0.0,
+                        waited_steps: 0,
+                        finish_reason: "length".to_string(),
+                        done: false,
+                        stream_tx: job.stream_tx,
+                        reply_tx: job.reply_tx,
+                    };
+                    if EngineWorker::is_eos(first_tok) {
+                        seq.finish_reason = "stop".to_string();
+                        seq.done = true;
+                    } else {
+                        seq.out_ids.push(first_tok);
+                        EngineWorker::emit_tok(&seq.stream_tx, first_tok);
+                        if seq.out_ids.len() >= seq.max_tokens {
+                            seq.done = true;
+                        }
+                    }
+                    if seq.done {
+                        slot_busy[slot_id] = false;
+                        seq.finish(&format!("tp{}-specsched", worker.target.tp_size));
+                    } else {
+                        active.push(seq);
+                    }
+                } else {
+                    pending.push_back(job);
+                }
+            }
+        }
+
+        if active.is_empty() {
+            continue;
+        }
+
+        // Single active sequence on slot 0 -> exact graphed T=16 verify_block_greedy (0 overhead vs v0.2!)
+        if active.len() == 1 && active[0].slot_id == 0 && active[0].use_spec {
+            let seq = &mut active[0];
+            let td0 = Instant::now();
+            let lm = worker.full_lm_head.as_ref().unwrap_or(&worker.target.lm_head);
+            let (blk, _, _) = worker.drafter.as_ref().unwrap().draft_block_slot(
+                0,
+                &worker.target.embed,
+                lm,
+                worker.target.cfg.output_multiplier,
+                worker.target.cfg.final_logit_softcap,
+                worker.target.stream,
+                seq.cur_tok,
+                seq.kv_len,
+                false,
+            );
+            seq.draft_ms += td0.elapsed().as_secs_f64() * 1000.0;
+
+            let tv0 = Instant::now();
+            if worker.target.tp_size >= 2 {
+                let mut c = TpCtrl {
+                    cmd: 3,
+                    count: blk.len() as u32,
+                    prefix_len: seq.kv_len as i32,
+                    capture_dflash: 1,
+                    tokens: [0; 1024],
+                };
+                c.tokens[..blk.len()].copy_from_slice(&blk);
+                send_ctrl_target(&mut worker.target, &c);
+            }
+            let preds = worker.target.verify_block_greedy(&blk, seq.kv_len as i32, true);
+            seq.verify_ms += tv0.elapsed().as_secs_f64() * 1000.0;
+
+            let mut n_match = 0usize;
+            for i in 0..(blk.len() - 1) {
+                if blk[i + 1] == preds[i] {
+                    n_match += 1;
+                } else {
+                    break;
+                }
+            }
+            let n_commit = n_match + 1;
+            worker.drafter.as_mut().unwrap().ingest_context_slot(
+                0,
+                worker.target.d_dflash_feats.ptr,
+                blk.len(),
+                0,
+                n_commit,
+                seq.kv_len,
+                worker.target.stream,
+            );
+            for i in 0..n_commit {
+                seq.committed_seq.push(blk[i]);
+            }
+            let mut stopped = false;
+            for i in 1..=n_match {
+                if EngineWorker::is_eos(blk[i]) {
+                    seq.finish_reason = "stop".to_string();
+                    stopped = true;
+                    break;
+                }
+                if seq.out_ids.len() < seq.max_tokens {
+                    seq.out_ids.push(blk[i]);
+                    EngineWorker::emit_tok(&seq.stream_tx, blk[i]);
+                }
+            }
+            let next_tok = preds[n_match];
+            if !stopped {
+                if EngineWorker::is_eos(next_tok) {
+                    seq.finish_reason = "stop".to_string();
+                    stopped = true;
+                } else if seq.out_ids.len() < seq.max_tokens {
+                    seq.out_ids.push(next_tok);
+                    EngineWorker::emit_tok(&seq.stream_tx, next_tok);
+                }
+            }
+            seq.cur_tok = next_tok;
+            seq.kv_len += n_commit;
+            seq.rounds += 1;
+            seq.total_acc += n_commit;
+            if stopped || seq.out_ids.len() >= seq.max_tokens || seq.kv_len + 16 >= worker.target.max_seq {
+                let done_seq = active.remove(0);
+                worker.cached_tokens = done_seq.committed_seq.clone();
+                slot_busy[0] = false;
+                done_seq.finish(&format!("tp{}-dflash2", worker.target.tp_size));
+            }
+            continue;
+        }
+
+        // Continuous Multi-Agent Batching + SpecSched (C = 2..8 active requests in ONE T=16 weight pass!)
+        worker.cached_tokens.clear();
+        let metas: Vec<ActiveSeqMeta> = active
+            .iter()
+            .map(|s| ActiveSeqMeta {
+                slot_id: s.slot_id,
+                priority: s.priority,
+                remaining_est: s.max_tokens.saturating_sub(s.out_ids.len()),
+                tokens_generated: s.out_ids.len(),
+                waited_steps: s.waited_steps,
+                use_spec: s.use_spec,
+            })
+            .collect();
+
+        let plan = plan_spec_step(&metas, 16);
+        let mut tok_ids: Vec<u32> = Vec::with_capacity(16);
+        let mut pos_ids: Vec<i32> = Vec::with_capacity(16);
+        let mut seq_ids: Vec<i32> = Vec::with_capacity(16);
+        let mut seq_pfxs: Vec<i32> = Vec::with_capacity(16);
+        let mut seq_locs: Vec<i32> = Vec::with_capacity(16);
+
+        let mut spec_blk: Vec<u32> = Vec::new();
+        let mut draft_dt = 0.0f64;
+        if let Some(sp_slot) = plan.spec_slot {
+            let s_idx = active.iter().position(|s| s.slot_id == sp_slot).unwrap();
+            let td0 = Instant::now();
+            let lm = worker.full_lm_head.as_ref().unwrap_or(&worker.target.lm_head);
+            let (full_blk, _, _) = worker.drafter.as_ref().unwrap().draft_block_slot(
+                sp_slot,
+                &worker.target.embed,
+                lm,
+                worker.target.cfg.output_multiplier,
+                worker.target.cfg.final_logit_softcap,
+                worker.target.stream,
+                active[s_idx].cur_tok,
+                active[s_idx].kv_len,
+                false,
+            );
+            draft_dt = td0.elapsed().as_secs_f64() * 1000.0;
+            let k_w = plan.spec_width.min(full_blk.len());
+            spec_blk = full_blk[..k_w].to_vec();
+            let pfx = active[s_idx].kv_len as i32;
+            for (j, &tok) in spec_blk.iter().enumerate() {
+                tok_ids.push(tok);
+                pos_ids.push(pfx + j as i32);
+                seq_ids.push(sp_slot as i32);
+                seq_pfxs.push(pfx);
+                seq_locs.push(j as i32);
+            }
+        }
+
+        let piggy_start_idx = tok_ids.len();
+        for &pg_slot in &plan.piggyback_slots {
+            let p_idx = active.iter().position(|s| s.slot_id == pg_slot).unwrap();
+            let pfx = active[p_idx].kv_len as i32;
+            tok_ids.push(active[p_idx].cur_tok);
+            pos_ids.push(pfx);
+            seq_ids.push(pg_slot as i32);
+            seq_pfxs.push(pfx);
+            seq_locs.push(0);
+        }
+
+        let total_t = tok_ids.len();
+        let tv0 = Instant::now();
+        if worker.target.tp_size >= 2 {
+            send_batch_ctrl(&mut worker.target, &tok_ids, &pos_ids, &seq_ids, &seq_pfxs, &seq_locs, true);
+        }
+        let preds = worker
+            .target
+            .decode_batch_greedy(&tok_ids, &pos_ids, &seq_ids, &seq_pfxs, &seq_locs, true);
+        let ver_dt = tv0.elapsed().as_secs_f64() * 1000.0;
+
+        // Collect all newly committed tokens across spec_slot + piggyback_slots into ONE batched DFlash2 ingest!
+        let mut ingest_items: Vec<(usize, usize, usize)> = Vec::with_capacity(total_t);
+
+        // 1. Apply SpecSched winner verification
+        if let Some(sp_slot) = plan.spec_slot {
+            let s_idx = active.iter().position(|s| s.slot_id == sp_slot).unwrap();
+            let seq = &mut active[s_idx];
+            seq.draft_ms += draft_dt;
+            seq.verify_ms += ver_dt;
+            seq.waited_steps = 0;
+
+            let mut n_match = 0usize;
+            for i in 0..(spec_blk.len() - 1) {
+                if spec_blk[i + 1] == preds[i] {
+                    n_match += 1;
+                } else {
+                    break;
+                }
+            }
+            let n_commit = n_match + 1;
+            for i in 0..n_commit {
+                ingest_items.push((i, sp_slot, seq.kv_len + i));
+            }
+            let mut stopped = false;
+            for i in 1..=n_match {
+                if EngineWorker::is_eos(spec_blk[i]) {
+                    seq.finish_reason = "stop".to_string();
+                    stopped = true;
+                    break;
+                }
+                if seq.out_ids.len() < seq.max_tokens {
+                    seq.out_ids.push(spec_blk[i]);
+                    EngineWorker::emit_tok(&seq.stream_tx, spec_blk[i]);
+                }
+            }
+            let next_tok = preds[n_match];
+            if !stopped {
+                if EngineWorker::is_eos(next_tok) {
+                    seq.finish_reason = "stop".to_string();
+                    stopped = true;
+                } else if seq.out_ids.len() < seq.max_tokens {
+                    seq.out_ids.push(next_tok);
+                    EngineWorker::emit_tok(&seq.stream_tx, next_tok);
+                }
+            }
+            seq.cur_tok = next_tok;
+            seq.kv_len += n_commit;
+            seq.rounds += 1;
+            seq.total_acc += n_commit;
+            if stopped || seq.out_ids.len() >= seq.max_tokens || seq.kv_len + 16 >= worker.target.max_seq {
+                seq.done = true;
+            }
+        }
+
+        // 2. Apply piggybacked background sequences (+ queue their 1-token DFlash2 ingest!)
+        for (j, &pg_slot) in plan.piggyback_slots.iter().enumerate() {
+            let p_idx = active.iter().position(|s| s.slot_id == pg_slot).unwrap();
+            let seq = &mut active[p_idx];
+            seq.verify_ms += ver_dt;
+            seq.waited_steps += 1;
+            ingest_items.push((piggy_start_idx + j, pg_slot, seq.kv_len));
+
+            let next_tok = preds[piggy_start_idx + j];
+            let mut stopped = false;
+            if EngineWorker::is_eos(next_tok) {
+                seq.finish_reason = "stop".to_string();
+                stopped = true;
+            } else if seq.out_ids.len() < seq.max_tokens {
+                seq.out_ids.push(next_tok);
+                EngineWorker::emit_tok(&seq.stream_tx, next_tok);
+            }
+            seq.cur_tok = next_tok;
+            seq.kv_len += 1;
+            seq.rounds += 1;
+            seq.total_acc += 1;
+            if stopped || seq.out_ids.len() >= seq.max_tokens || seq.kv_len + 16 >= worker.target.max_seq {
+                seq.done = true;
+            }
+        }
+
+        // Single fused 1.8 GB weight pass for ALL active slots' DFlash2 context updates!
+        worker.drafter.as_mut().unwrap().ingest_context_batch(
+            worker.target.d_dflash_feats.ptr,
+            total_t,
+            &ingest_items,
+            worker.target.stream,
+        );
+
+        // 3. Reap completed sequences & free KV slots immediately
+        let mode_str = format!("tp{}-specsched-batch", worker.target.tp_size);
+        let mut i = 0;
+        while i < active.len() {
+            if active[i].done {
+                let done_seq = active.remove(i);
+                slot_busy[done_seq.slot_id] = false;
+                done_seq.finish(&mode_str);
+            } else {
+                i += 1;
+            }
+        }
+    }
+}
+
+pub fn run_http_server(
+    worker: EngineWorker,
+    tokenizer_path: &str,
+    http_bind: &str,
+) {
+    let tokenizer = std::sync::Arc::new(Tokenizer::from_file(tokenizer_path).expect("load tokenizer.json"));
+    let tp_size = worker.target.tp_size;
+    let has_saguaro = worker.saguaro.is_some();
+
+    let (tx, rx) = mpsc::channel::<GenerateJob>();
+    std::thread::spawn(move || {
+        run_specsched_worker_loop(worker, rx);
+    });
+
+    let state = AppState {
+        job_tx: tx,
+        tokenizer,
+        tp_size,
+        has_saguaro,
+    };
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio rt");
+
+    rt.block_on(async move {
+        let app = Router::new()
+            .route("/health", get(handle_health))
+            .route("/v1/models", get(handle_models))
+            .route("/v1/chat/completions", post(handle_chat))
+            .route("/v1/completions", post(handle_completions))
+            .with_state(state);
+
+        let listener = tokio::net::TcpListener::bind(http_bind).await.expect("bind HTTP");
+        println!(
+            "fuego v0.2 OpenAI server listening on http://{} (TP={}, Saguaro={}, 64k-NVFP4-KV + SpecSched Continuous Batching)",
+            http_bind, tp_size, has_saguaro
+        );
+        axum::serve(listener, app).await.expect("axum serve");
+    });
+}

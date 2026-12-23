@@ -1,0 +1,4 @@
+[package]
+name = "fuego-rdma"
+version.workspace = true
+edition.workspace = true

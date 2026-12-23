@@ -1,0 +1,1374 @@
+mod saguaro;
+mod server;
+
+use saguaro::{run_saguaro_worker, SaguaroClient};
+use server::{run_http_server, EngineWorker};
+use fuego_model::dflash2::DFlash2Runner;
+use fuego_model::muse::{MuseGlimmerRunner, Nvfp4Linear};
+use fuego_model::safetensors::SafetensorsStore;
+use fuego_rdma::{RdmaGroup, RdmaPeer, Topology};
+use fuego_spec::DraftTree;
+use std::time::Instant;
+
+fn parse_prompt(s: &str) -> Vec<u32> {
+    s.split(',').filter_map(|x| x.trim().parse::<u32>().ok()).collect()
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TpCtrl {
+    pub cmd: u32,
+    pub count: u32,
+    pub prefix_len: i32,
+    pub capture_dflash: u32,
+    pub tokens: [u32; 1024],
+}
+
+fn wait_slot_idle_sleep(peer: &RdmaPeer, slot: usize, payload_bytes: usize, seq: u64) {
+    let striped = payload_bytes >= 32768;
+    let t0 = Instant::now();
+    loop {
+        if peer.poll_slot(slot, striped, seq) {
+            return;
+        }
+        if t0.elapsed().as_millis() >= 5 {
+            std::thread::sleep(std::time::Duration::from_micros(500));
+        } else {
+            std::hint::spin_loop();
+        }
+    }
+}
+
+pub fn send_ctrl(peer: &mut RdmaPeer, ctrl: &TpCtrl) {
+    let bytes = std::mem::size_of::<TpCtrl>();
+    let s = peer.seq;
+    peer.seq += 1;
+    unsafe {
+        std::ptr::copy_nonoverlapping(ctrl as *const TpCtrl as *const u8, peer.tx_slot(3) as *mut u8, bytes);
+    }
+    peer.write_slot(3, bytes, s);
+}
+
+pub fn recv_ctrl(peer: &mut RdmaPeer) -> TpCtrl {
+    let bytes = std::mem::size_of::<TpCtrl>();
+    let s = peer.seq;
+    peer.seq += 1;
+    wait_slot_idle_sleep(peer, 3, bytes, s);
+    let mut ctrl = TpCtrl { cmd: 0, count: 0, prefix_len: 0, capture_dflash: 0, tokens: [0; 1024] };
+    unsafe {
+        std::ptr::copy_nonoverlapping(peer.rx_slot(3) as *const u8, &mut ctrl as *mut TpCtrl as *mut u8, bytes);
+    }
+    ctrl
+}
+
+pub fn send_ctrl_group(grp: &mut RdmaGroup, ctrl: &TpCtrl) {
+    let bytes = std::mem::size_of::<TpCtrl>();
+    let s = grp.seq;
+    grp.seq += 1;
+    for r in 1..grp.world_size {
+        let p = grp.peers[r].as_ref().unwrap();
+        unsafe {
+            std::ptr::copy_nonoverlapping(ctrl as *const TpCtrl as *const u8, p.tx_slot(3) as *mut u8, bytes);
+        }
+        p.write_slot(3, bytes, s);
+    }
+}
+
+pub fn recv_ctrl_group(grp: &mut RdmaGroup) -> TpCtrl {
+    let bytes = std::mem::size_of::<TpCtrl>();
+    let s = grp.seq;
+    grp.seq += 1;
+    let p0 = grp.peers[0].as_ref().unwrap();
+    wait_slot_idle_sleep(p0, 3, bytes, s);
+    let mut ctrl = TpCtrl { cmd: 0, count: 0, prefix_len: 0, capture_dflash: 0, tokens: [0; 1024] };
+    unsafe {
+        std::ptr::copy_nonoverlapping(p0.rx_slot(3) as *const u8, &mut ctrl as *mut TpCtrl as *mut u8, bytes);
+    }
+    ctrl
+}
+
+pub fn send_ctrl_target(target: &mut MuseGlimmerRunner, ctrl: &TpCtrl) {
+    if target.tp_size == 2 {
+        send_ctrl(target.rdma.as_mut().unwrap(), ctrl);
+    } else if target.tp_size >= 3 {
+        send_ctrl_group(target.rdma_group.as_mut().unwrap(), ctrl);
+    }
+}
+
+pub fn tp_prefill_slot_with_dflash<F: FnMut(*const std::ffi::c_void, usize, usize, fuego_kernels::CudaStream)>(
+    target: &mut MuseGlimmerRunner,
+    seq_slot: usize,
+    tokens: &[u32],
+    start_pos: usize,
+    dflash_window: usize,
+    mut on_dflash_chunk: Option<F>,
+) -> u32 {
+    if target.tp_size < 2 {
+        let (tok, _) = target.prefill_slot_with_dflash(seq_slot, tokens, start_pos, dflash_window, false, on_dflash_chunk);
+        return tok;
+    }
+    let chunk_sz = target.max_t.min(1024);
+    let total_len = tokens.len();
+    let dflash_start_off = if dflash_window > 0 {
+        total_len.saturating_sub(dflash_window)
+    } else {
+        total_len
+    };
+    let mut off = 0usize;
+    let mut last_tok = 0u32;
+    while off < total_len {
+        let end = (off + chunk_sz).min(total_len);
+        let slice = &tokens[off..end];
+        let need_dflash = dflash_window > 0 && end > dflash_start_off;
+        let cap_flag = ((seq_slot as u32) << 8) | if need_dflash { 1 } else { 0 };
+        let mut c = TpCtrl {
+            cmd: 1,
+            count: slice.len() as u32,
+            prefix_len: (start_pos + off) as i32,
+            capture_dflash: cap_flag,
+            tokens: [0; 1024],
+        };
+        c.tokens[..slice.len()].copy_from_slice(slice);
+        send_ctrl_target(target, &c);
+
+        let chunk_win = if need_dflash { slice.len() } else { 0 };
+        let (tok, _) = target.prefill_slot_with_dflash(
+            seq_slot,
+            slice,
+            start_pos + off,
+            chunk_win,
+            false,
+            on_dflash_chunk.as_mut(),
+        );
+        last_tok = tok;
+        off = end;
+    }
+    last_tok
+}
+
+pub fn send_prefill_slot_ctrl(
+    target: &mut MuseGlimmerRunner,
+    seq_slot: usize,
+    tokens: &[u32],
+    start_pos: usize,
+    capture_dflash: bool,
+) {
+    if target.tp_size < 2 {
+        return;
+    }
+    assert!(tokens.len() <= 1024, "use tp_prefill_slot_with_dflash for multi-chunk TP prefill");
+    let cap_flag = ((seq_slot as u32) << 8) | if capture_dflash { 1 } else { 0 };
+    let mut c = TpCtrl {
+        cmd: 1,
+        count: tokens.len() as u32,
+        prefix_len: start_pos as i32,
+        capture_dflash: cap_flag,
+        tokens: [0; 1024],
+    };
+    c.tokens[..tokens.len()].copy_from_slice(tokens);
+    send_ctrl_target(target, &c);
+}
+
+pub fn send_prefill_ctrl(target: &mut MuseGlimmerRunner, tokens: &[u32], start_pos: usize, capture_dflash: bool) {
+    send_prefill_slot_ctrl(target, 0, tokens, start_pos, capture_dflash);
+}
+
+pub fn send_batch_ctrl(
+    target: &mut MuseGlimmerRunner,
+    tok_ids: &[u32],
+    pos_ids: &[i32],
+    seq_ids: &[i32],
+    seq_prefix_lens: &[i32],
+    seq_local_idx: &[i32],
+    capture_dflash: bool,
+) {
+    if target.tp_size < 2 {
+        return;
+    }
+    let b = tok_ids.len();
+    assert!(b <= 32);
+    let mut c = TpCtrl {
+        cmd: 4,
+        count: b as u32,
+        prefix_len: 0,
+        capture_dflash: if capture_dflash { 1 } else { 0 },
+        tokens: [0; 1024],
+    };
+    for i in 0..b {
+        c.tokens[i] = tok_ids[i];
+        c.tokens[32 + i] = pos_ids[i] as u32;
+        c.tokens[64 + i] = seq_ids[i] as u32;
+        c.tokens[96 + i] = seq_prefix_lens[i] as u32;
+        c.tokens[128 + i] = seq_local_idx[i] as u32;
+    }
+    send_ctrl_target(target, &c);
+}
+
+fn run_bench1(model_dir: &str, draft_dir: &str, prompt: &[u32], n_gen: usize) {
+    let mut target = MuseGlimmerRunner::load(model_dir, 4096, 1024).expect("load target");
+    let mut drafter = DFlash2Runner::load(draft_dir, 4096, 1024).expect("load dflash2");
+    target.capture_t1_graph();
+    target.capture_t16_block_graph();
+    target.capture_t16_tree_graph();
+    drafter.capture_draft_graph(&target.embed, &target.lm_head, target.cfg.output_multiplier, target.cfg.final_logit_softcap, target.stream);
+
+    let p_paris = [200000u32, 954, 7963, 323, 11698, 373];
+    let (tok_p, logits_p) = target.prefill(&p_paris, false);
+    println!(
+        "TP1 parity check: tok={} (expected 13796), logit={:.3} (expected 17.674)",
+        tok_p, logits_p[13796]
+    );
+    assert_eq!(tok_p, 13796);
+
+    let (mut cur, _) = target.prefill(prompt, false);
+    let mut ar_tokens = vec![cur];
+    let t_ar = Instant::now();
+    for step in 0..(n_gen - 1) {
+        cur = target.decode_step_greedy(cur, (prompt.len() + step) as i32);
+        ar_tokens.push(cur);
+    }
+    let dt_ar = t_ar.elapsed().as_secs_f64();
+    println!(
+        "\n=== 1-SPARK AR (CUDA Graph) ===\n{} tokens in {:.3}s = {:.2} tok/s ({:.2} ms/tok)",
+        ar_tokens.len(),
+        dt_ar,
+        ar_tokens.len() as f64 / dt_ar,
+        dt_ar * 1000.0 / ar_tokens.len() as f64
+    );
+
+    drafter.reset();
+    let (first_tok, _) = target.prefill(prompt, true);
+    drafter.ingest_context(target.d_dflash_feats.ptr, prompt.len(), prompt.len(), 0, target.stream);
+
+    let mut spec_tokens = vec![first_tok];
+    let mut cur_tok = first_tok;
+    let mut kv_len = prompt.len();
+    let mut rounds = 0usize;
+    let mut total_acc = 0usize;
+    let mut draft_ms = 0.0f64;
+    let mut verify_ms = 0.0f64;
+
+    let t_spec = Instant::now();
+    while spec_tokens.len() < n_gen {
+        let td0 = Instant::now();
+        let (blk, _, _) = drafter.draft_block_from_target(&target, cur_tok, kv_len, false);
+        draft_ms += td0.elapsed().as_secs_f64() * 1000.0;
+
+        let tv0 = Instant::now();
+        let target_preds = target.verify_block_greedy(&blk, kv_len as i32, true);
+        verify_ms += tv0.elapsed().as_secs_f64() * 1000.0;
+
+        let mut n_match = 0usize;
+        for i in 0..(blk.len() - 1) {
+            if blk[i + 1] == target_preds[i] {
+                n_match += 1;
+            } else {
+                break;
+            }
+        }
+        let n_commit = n_match + 1;
+        drafter.ingest_context(target.d_dflash_feats.ptr, blk.len(), n_commit, kv_len, target.stream);
+
+        for i in 1..=n_match {
+            if spec_tokens.len() < n_gen {
+                spec_tokens.push(blk[i]);
+            }
+        }
+        let next_tok = target_preds[n_match];
+        if spec_tokens.len() < n_gen {
+            spec_tokens.push(next_tok);
+        }
+        cur_tok = next_tok;
+        kv_len += n_commit;
+        rounds += 1;
+        total_acc += n_commit;
+    }
+    let dt_spec = t_spec.elapsed().as_secs_f64();
+    println!(
+        "\n=== 1-SPARK DFLASH2 SPEC (T=16 Graph) ===\n{} tokens in {:.3}s = {:.2} tok/s ({:.2}x AR) | rounds={} | avg_tok/round={:.2} | draft={:.2}ms verify={:.2}ms | EXACT_MATCH_AR={}",
+        spec_tokens.len(),
+        dt_spec,
+        spec_tokens.len() as f64 / dt_spec,
+        (spec_tokens.len() as f64 / dt_spec) / (ar_tokens.len() as f64 / dt_ar),
+        rounds,
+        total_acc as f64 / rounds as f64,
+        draft_ms / rounds as f64,
+        verify_ms / rounds as f64,
+        spec_tokens == ar_tokens
+    );
+
+    // UniVer lossless sampled tree (T=0.6)
+    drafter.reset();
+    let (first_tok, _) = target.prefill(prompt, true);
+    drafter.ingest_context(target.d_dflash_feats.ptr, prompt.len(), prompt.len(), 0, target.stream);
+    let mut tree_tokens = vec![first_tok];
+    let mut cur_tok = first_tok;
+    let mut kv_len = prompt.len();
+    let mut rounds = 0usize;
+    let mut total_acc = 0usize;
+    let mut rng_state: u64 = 0x1234_5678_9ABC_DEF0;
+    let mut rng_u01 = || -> f64 {
+        rng_state = rng_state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((rng_state >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+    };
+    let t_tree = Instant::now();
+    while tree_tokens.len() < n_gen {
+        let (blk, _unary, ids) = drafter.draft_block_from_target(&target, cur_tok, kv_len, false);
+        let mut tokens = Vec::with_capacity(16);
+        let mut parents: Vec<Option<usize>> = Vec::with_capacity(16);
+        tokens.push(blk[0]);
+        parents.push(None);
+        for d in 1..=11 {
+            tokens.push(blk[d]);
+            parents.push(Some(d - 1));
+        }
+        for d in 1..=4 {
+            tokens.push(ids[d][1]);
+            parents.push(Some(d - 1));
+        }
+        let tree = DraftTree { tokens, parents };
+        let (res, path) = target.verify_tree_univer(&tree, kv_len as i32, 0.6, &mut rng_u01);
+        let n_commit = path.len();
+        let contig_len = path.iter().enumerate().take_while(|&(i, &n)| i == n).count().max(1);
+        drafter.ingest_context(target.d_dflash_feats.ptr, 16, contig_len, kv_len, target.stream);
+
+        for &tok in &res.accepted_tokens {
+            if tree_tokens.len() < n_gen {
+                tree_tokens.push(tok);
+            }
+        }
+        if tree_tokens.len() < n_gen {
+            tree_tokens.push(res.bonus_token);
+        }
+        cur_tok = res.bonus_token;
+        kv_len += n_commit;
+        rounds += 1;
+        total_acc += n_commit;
+    }
+    let dt_tree = t_tree.elapsed().as_secs_f64();
+    println!(
+        "\n=== 1-SPARK UNIVER LOSSLESS SAMPLED TREE (T=0.6) ===\n{} tokens in {:.3}s = {:.2} tok/s ({:.2}x AR) | rounds={} | avg_tok/round={:.2}",
+        tree_tokens.len(),
+        dt_tree,
+        tree_tokens.len() as f64 / dt_tree,
+        (tree_tokens.len() as f64 / dt_tree) / (ar_tokens.len() as f64 / dt_ar),
+        rounds,
+        total_acc as f64 / rounds as f64
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_tp2(
+    model_dir: &str,
+    draft_dir: &str,
+    rank: usize,
+    addr: &str,
+    port: u16,
+    dev0: &str,
+    gid0: i32,
+    dev1: &str,
+    gid1: i32,
+    saguaro_cfg: Option<(&str, u16, &str, i32, &str, i32)>,
+    prompt: &[u32],
+    n_gen: usize,
+    max_seq: usize,
+) {
+    let max_payload = 16 * 1024 * 1024;
+    let peer = RdmaPeer::connect(rank == 0, addr, port, dev0, gid0, Some((dev1, gid1)), max_payload)
+        .expect("RDMA TP2 connect failed");
+    println!("[TP2 rank {}] Dual-rail 200GbE RoCEv2 connected ({} + {})!", rank, dev0, dev1);
+
+    let mut target = MuseGlimmerRunner::load_tp_group(model_dir, max_seq, 1024, 8, rank, 2, Some(peer), None)
+        .expect("load TP2 target");
+    target.capture_t1_graph();
+    target.capture_t16_block_graph();
+    target.capture_batch_graph(16, true);
+
+    let p_paris = [200000u32, 954, 7963, 323, 11698, 373];
+    let (tok_p, logits_p) = target.prefill(&p_paris, false);
+    if rank == 0 {
+        println!(
+            "TP2 parity check: tok={} (expected 13796), logit={:.3} (expected 17.674)",
+            tok_p, logits_p[13796]
+        );
+    }
+    assert_eq!(tok_p, 13796);
+
+    if rank == 1 {
+        loop {
+            let ctrl = recv_ctrl(target.rdma.as_mut().unwrap());
+            match ctrl.cmd {
+                1 => {
+                    let seq_slot = (ctrl.capture_dflash >> 8) as usize;
+                    let slice = &ctrl.tokens[..ctrl.count as usize];
+                    let _ = target.prefill_slot_with_dflash::<fn(*const std::ffi::c_void, usize, usize, fuego_kernels::CudaStream)>(
+                        seq_slot, slice, ctrl.prefix_len as usize, 0, false, None,
+                    );
+                }
+                2 => {
+                    let _ = target.decode_step_greedy(ctrl.tokens[0], ctrl.prefix_len);
+                }
+                3 => {
+                    let slice = &ctrl.tokens[..ctrl.count as usize];
+                    let _ = target.verify_block_greedy(slice, ctrl.prefix_len, (ctrl.capture_dflash & 1) != 0);
+                }
+                4 => {
+                    let b = ctrl.count as usize;
+                    let tok_ids: Vec<u32> = (0..b).map(|i| ctrl.tokens[i]).collect();
+                    let pos_ids: Vec<i32> = (0..b).map(|i| ctrl.tokens[32 + i] as i32).collect();
+                    let seq_ids: Vec<i32> = (0..b).map(|i| ctrl.tokens[64 + i] as i32).collect();
+                    let seq_pfxs: Vec<i32> = (0..b).map(|i| ctrl.tokens[96 + i] as i32).collect();
+                    let seq_locs: Vec<i32> = (0..b).map(|i| ctrl.tokens[128 + i] as i32).collect();
+                    let _ = target.decode_batch_greedy(&tok_ids, &pos_ids, &seq_ids, &seq_pfxs, &seq_locs, (ctrl.capture_dflash & 1) != 0);
+                }
+                99 => break,
+                _ => panic!("unknown TP2 cmd {}", ctrl.cmd),
+            }
+        }
+        println!("[TP2 rank 1] Clean exit.");
+        return;
+    }
+
+    // Rank 0 coordinator
+    send_prefill_ctrl(&mut target, prompt, 0, false);
+    let (mut cur, _) = target.prefill_slot_with_dflash::<fn(*const std::ffi::c_void, usize, usize, fuego_kernels::CudaStream)>(
+        0, prompt, 0, 0, false, None,
+    );
+    let mut ar_tokens = vec![cur];
+    let t_ar = Instant::now();
+    for step in 0..(n_gen - 1) {
+        let mut c = TpCtrl { cmd: 2, count: 1, prefix_len: (prompt.len() + step) as i32, capture_dflash: 0, tokens: [0; 1024] };
+        c.tokens[0] = cur;
+        send_ctrl(target.rdma.as_mut().unwrap(), &c);
+        cur = target.decode_step_greedy(cur, (prompt.len() + step) as i32);
+        ar_tokens.push(cur);
+    }
+    let dt_ar = t_ar.elapsed().as_secs_f64();
+    println!(
+        "\n=== 2-SPARK TP2 AR (Dual-Rail 196Gbps RoCEv2 + Split Graphs) ===\n{} tokens in {:.3}s = {:.2} tok/s ({:.2} ms/tok)",
+        ar_tokens.len(),
+        dt_ar,
+        ar_tokens.len() as f64 / dt_ar,
+        dt_ar * 1000.0 / ar_tokens.len() as f64
+    );
+
+    if let Some((s_ip, s_port, s_d0, s_g0, s_d1, s_g1)) = saguaro_cfg {
+        let mut sag = SaguaroClient::connect_server(s_ip, s_port, s_d0, s_g0, Some((s_d1, s_g1)))
+            .expect("Saguaro server bind failed");
+        println!("[TP2+Saguaro] Connected to saguaro-worker Dual-Drafter Saguaro worker ({} + {})!", s_d0, s_d1);
+        let mut drafter = DFlash2Runner::load(draft_dir, 4096, 384).expect("load local dflash2");
+        let full_lm_head = Nvfp4Linear::load(&SafetensorsStore::open(model_dir).unwrap(), "lm_head").expect("load full lm_head");
+        drafter.capture_draft_graph(&target.embed, &full_lm_head, target.cfg.output_multiplier, target.cfg.final_logit_softcap, target.stream);
+
+        send_prefill_ctrl(&mut target, prompt, 0, true);
+        let (first_tok, _) = target.prefill_slot_with_dflash::<fn(*const std::ffi::c_void, usize, usize, fuego_kernels::CudaStream)>(
+            0, prompt, 0, prompt.len(), false, None,
+        );
+        drafter.reset();
+        drafter.ingest_context(target.d_dflash_feats.ptr, prompt.len(), prompt.len(), 0, target.stream);
+
+        let mut spec_tokens = vec![first_tok];
+        let mut kv_len = prompt.len();
+        let mut rounds = 0u32;
+        let mut total_acc = 0usize;
+        let mut draft_stall_ms = 0.0f64;
+        let mut verify_ms = 0.0f64;
+
+        let t_spec = Instant::now();
+        let td0 = Instant::now();
+        let (mut blk, _, _) = drafter.draft_block(
+            &target.embed, &full_lm_head, target.cfg.output_multiplier, target.cfg.final_logit_softcap,
+            target.stream, first_tok, kv_len, false,
+        );
+        sag.start_sequence(
+            target.d_dflash_feats.ptr, prompt.len(), 0, blk[15], target.cfg.hidden_size, target.stream,
+        );
+        draft_stall_ms += td0.elapsed().as_secs_f64() * 1000.0;
+
+        while spec_tokens.len() < n_gen {
+            let tv0 = Instant::now();
+            let mut c = TpCtrl { cmd: 3, count: blk.len() as u32, prefix_len: kv_len as i32, capture_dflash: 1, tokens: [0; 1024] };
+            c.tokens[..blk.len()].copy_from_slice(&blk);
+            send_ctrl(target.rdma.as_mut().unwrap(), &c);
+            let hidden_sz = target.cfg.hidden_size;
+            let blk_len = blk.len();
+            let cur_kv = kv_len;
+            let target_preds = target.verify_block_greedy_with_hook(
+                &blk,
+                kv_len as i32,
+                true,
+                Some(|d_feats: *const std::ffi::c_void, st: fuego_kernels::CudaStream| {
+                    sag.push_features(d_feats, blk_len, cur_kv, false, hidden_sz, st);
+                }),
+            );
+            verify_ms += tv0.elapsed().as_secs_f64() * 1000.0;
+
+            let mut n_match = 0usize;
+            for i in 0..(blk.len() - 1) {
+                if blk[i + 1] == target_preds[i] {
+                    n_match += 1;
+                } else {
+                    break;
+                }
+            }
+            let n_commit = n_match + 1;
+            drafter.ingest_context(target.d_dflash_feats.ptr, blk.len(), n_commit, kv_len, target.stream);
+            for i in 1..=n_match {
+                if spec_tokens.len() < n_gen {
+                    spec_tokens.push(blk[i]);
+                }
+            }
+            let next_tok = target_preds[n_match];
+            if spec_tokens.len() < n_gen {
+                spec_tokens.push(next_tok);
+            }
+
+            kv_len += n_commit;
+            total_acc += n_commit;
+
+            if spec_tokens.len() < n_gen {
+                let td1 = Instant::now();
+                let next_blk = if let Some(hit_blk) = sag.try_take_hit(kv_len, next_tok, rounds) {
+                    hit_blk
+                } else {
+                    let (b, _, _) = drafter.draft_block(
+                        &target.embed, &full_lm_head, target.cfg.output_multiplier, target.cfg.final_logit_softcap,
+                        target.stream, next_tok, kv_len, false,
+                    );
+                    b
+                };
+                sag.notify_round_start(kv_len, next_blk[15], rounds + 1);
+                draft_stall_ms += td1.elapsed().as_secs_f64() * 1000.0;
+                blk = next_blk;
+            } else {
+                sag.finish_sequence();
+            }
+            rounds += 1;
+        }
+        let dt_spec = t_spec.elapsed().as_secs_f64();
+        let hits = sag.total_hits();
+        let hit_rate = if hits + sag.misses > 0 {
+            100.0 * hits as f64 / (hits + sag.misses) as f64
+        } else {
+            0.0
+        };
+        println!(
+            "\n=== 3-SPARK TP2 + 3-TIER EARLY LAYER-49 SAGUARO (rank0+rank1+rank2) ===\n{} tokens in {:.3}s = {:.2} tok/s ({:.2}x TP2-AR) | rounds={} | avg_tok/round={:.2} | hits={} (T1={} T2={})/{} ({:.1}%) | draft_stall={:.2}ms verify={:.2}ms | EXACT_MATCH_AR={}",
+            spec_tokens.len(),
+            dt_spec,
+            spec_tokens.len() as f64 / dt_spec,
+            (spec_tokens.len() as f64 / dt_spec) / (ar_tokens.len() as f64 / dt_ar),
+            rounds,
+            total_acc as f64 / rounds as f64,
+            hits,
+            sag.tier1_hits,
+            sag.tier2_hits,
+            hits + sag.misses,
+            hit_rate,
+            draft_stall_ms / rounds as f64,
+            verify_ms / rounds as f64,
+            spec_tokens == ar_tokens
+        );
+        sag.shutdown();
+    } else {
+        let mut drafter = DFlash2Runner::load(draft_dir, 4096, 256).expect("load dflash2");
+        let full_lm_head = Nvfp4Linear::load(&SafetensorsStore::open(model_dir).unwrap(), "lm_head").expect("load full lm_head");
+        drafter.capture_draft_graph(&target.embed, &full_lm_head, target.cfg.output_multiplier, target.cfg.final_logit_softcap, target.stream);
+
+        drafter.reset();
+        send_prefill_ctrl(&mut target, prompt, 0, true);
+        let (first_tok, _) = target.prefill_slot_with_dflash::<fn(*const std::ffi::c_void, usize, usize, fuego_kernels::CudaStream)>(
+            0, prompt, 0, prompt.len(), false, None,
+        );
+        drafter.ingest_context(target.d_dflash_feats.ptr, prompt.len(), prompt.len(), 0, target.stream);
+
+        let mut spec_tokens = vec![first_tok];
+        let mut cur_tok = first_tok;
+        let mut kv_len = prompt.len();
+        let mut rounds = 0usize;
+        let mut total_acc = 0usize;
+        let mut draft_ms = 0.0f64;
+        let mut verify_ms = 0.0f64;
+
+        let t_spec = Instant::now();
+        while spec_tokens.len() < n_gen {
+            let td0 = Instant::now();
+            let (blk, _, _) = drafter.draft_block(
+                &target.embed, &full_lm_head,
+                target.cfg.output_multiplier, target.cfg.final_logit_softcap,
+                target.stream, cur_tok, kv_len, false,
+            );
+            draft_ms += td0.elapsed().as_secs_f64() * 1000.0;
+
+            let tv0 = Instant::now();
+            let mut c = TpCtrl { cmd: 3, count: blk.len() as u32, prefix_len: kv_len as i32, capture_dflash: 1, tokens: [0; 1024] };
+            c.tokens[..blk.len()].copy_from_slice(&blk);
+            send_ctrl(target.rdma.as_mut().unwrap(), &c);
+            let target_preds = target.verify_block_greedy(&blk, kv_len as i32, true);
+            verify_ms += tv0.elapsed().as_secs_f64() * 1000.0;
+
+            let mut n_match = 0usize;
+            for i in 0..(blk.len() - 1) {
+                if blk[i + 1] == target_preds[i] {
+                    n_match += 1;
+                } else {
+                    break;
+                }
+            }
+            let n_commit = n_match + 1;
+            drafter.ingest_context(target.d_dflash_feats.ptr, blk.len(), n_commit, kv_len, target.stream);
+
+            for i in 1..=n_match {
+                if spec_tokens.len() < n_gen {
+                    spec_tokens.push(blk[i]);
+                }
+            }
+            let next_tok = target_preds[n_match];
+            if spec_tokens.len() < n_gen {
+                spec_tokens.push(next_tok);
+            }
+            cur_tok = next_tok;
+            kv_len += n_commit;
+            rounds += 1;
+            total_acc += n_commit;
+        }
+        let dt_spec = t_spec.elapsed().as_secs_f64();
+        println!(
+            "\n=== 2-SPARK TP2 + DFLASH2 SPEC (Split Graphs) ===\n{} tokens in {:.3}s = {:.2} tok/s ({:.2}x TP2-AR) | rounds={} | avg_tok/round={:.2} | draft={:.2}ms verify={:.2}ms | EXACT_MATCH_AR={}",
+            spec_tokens.len(),
+            dt_spec,
+            spec_tokens.len() as f64 / dt_spec,
+            (spec_tokens.len() as f64 / dt_spec) / (ar_tokens.len() as f64 / dt_ar),
+            rounds,
+            total_acc as f64 / rounds as f64,
+            draft_ms / rounds as f64,
+            verify_ms / rounds as f64,
+            spec_tokens == ar_tokens
+        );
+    }
+
+    let exit_c = TpCtrl { cmd: 99, count: 0, prefix_len: 0, capture_dflash: 0, tokens: [0; 1024] };
+    send_ctrl(target.rdma.as_mut().unwrap(), &exit_c);
+}
+
+fn run_longctx(model_dir: &str, draft_dir: &str) {
+    let tok_path = format!("{}/tokenizer.json", model_dir);
+    let tokenizer = tokenizers::Tokenizer::from_file(&tok_path).expect("load tokenizer.json");
+
+    let max_seq = 131072usize;
+    let mut target = MuseGlimmerRunner::load(model_dir, max_seq, 1024).expect("load 128k target");
+    let mut drafter = DFlash2Runner::load(draft_dir, max_seq, 1024).expect("load dflash2");
+    target.capture_t1_graph();
+    target.capture_t16_block_graph();
+    drafter.capture_draft_graph(
+        &target.embed,
+        &target.lm_head,
+        target.cfg.output_multiplier,
+        target.cfg.final_logit_softcap,
+        target.stream,
+    );
+
+    // 1. Short prompt parity with NVFP4 Global KV cache
+    let p_paris = [200000u32, 954, 7963, 323, 11698, 373];
+    let (tok_p, logits_p) = target.prefill(&p_paris, false);
+    println!(
+        "[LongCtx NVFP4-KV Parity] tok={} (expected 13796), logit={:.3} (BF16 ref 17.674)",
+        tok_p, logits_p[13796]
+    );
+    assert_eq!(tok_p, 13796, "NVFP4 global KV parity failed on Paris prompt!");
+
+    // 2. Real Needle-in-a-Haystack + Prefill & Decode Speed at 4k, 16k, 37k, 64k, and 120k tokens!
+    let filler = "The harbor logs from Harbor record steady trade winds, calm morning tides, cargo manifests, vessel maintenance notes, and routine weather observations across the northern coast of the coast. ";
+    let filler_ids = tokenizer.encode(filler, false).unwrap().get_ids().to_vec();
+
+    for &(target_ctx, needle_code, depth_pct) in &[
+        (4096usize, "AMBER-FALCON-4821", 50usize),
+        (16384, "COBALT-RIVER-7394", 40),
+        (37320, "EMERALD-PEAK-2956", 50),
+        (65536, "CRIMSON-ORBIT-8613", 35),
+        (120000, "SAPPHIRE-TIDAL-5190", 45),
+    ] {
+        let sys_prefix = "<|begin_of_text|><|start|>system<|message|>You are a helpful assistant. Reasoning strength: 0.\n\nUse the appropriate recipient for each message:\n\n- \"user\": final response to the user.\n\n# Valid recipients: \"user\".<|eot|><|start|>user<|message|>Read the following archive carefully and find the secret vault passkey hidden inside it.\n\n";
+        let needle_txt = format!("\n[IMPORTANT ARCHIVE ENTRY] The secret vault passkey is {}. Remember this exact passkey.\n", needle_code);
+        let question_txt = "\n\nQuestion: What is the exact secret vault passkey mentioned in the archive above? State the passkey clearly on the first line, then write a brief 3-sentence summary of the Harbor harbor logs.<|eot|><|start|>assistant to=user<|message|>";
+
+        let pre_ids = tokenizer.encode(sys_prefix, false).unwrap().get_ids().to_vec();
+        let needle_ids = tokenizer.encode(needle_txt, false).unwrap().get_ids().to_vec();
+        let q_ids = tokenizer.encode(question_txt, false).unwrap().get_ids().to_vec();
+
+        let overhead = pre_ids.len() + needle_ids.len() + q_ids.len();
+        let need_filler = target_ctx.saturating_sub(overhead);
+        let before_needle = (need_filler * depth_pct) / 100;
+
+        let mut prompt_ids = Vec::with_capacity(target_ctx + 64);
+        prompt_ids.extend_from_slice(&pre_ids);
+        while prompt_ids.len() < pre_ids.len() + before_needle {
+            prompt_ids.extend_from_slice(&filler_ids);
+        }
+        let needle_pos = prompt_ids.len();
+        prompt_ids.extend_from_slice(&needle_ids);
+        while prompt_ids.len() + q_ids.len() < target_ctx {
+            prompt_ids.extend_from_slice(&filler_ids);
+        }
+        prompt_ids.extend_from_slice(&q_ids);
+
+        let p_len = prompt_ids.len();
+        drafter.reset();
+        let tp0 = Instant::now();
+        let (first_tok, _) = target.prefill_slot_with_dflash(
+            0,
+            &prompt_ids,
+            0,
+            2048,
+            false,
+            Some(|d_feats: *const std::ffi::c_void, t: usize, kv_off: usize, st: fuego_kernels::CudaStream| {
+                drafter.ingest_context(d_feats, t, t, kv_off, st);
+            }),
+        );
+        let prefill_s = tp0.elapsed().as_secs_f64();
+
+        // Generate up to 96 tokens with DFlash2 spec decode (stopping cleanly on EOS!)
+        let n_gen = 96usize;
+        let mut out_ids = vec![first_tok];
+        let mut cur_tok = first_tok;
+        let mut kv_len = p_len;
+        let mut rounds = 0usize;
+        let mut total_acc = 0usize;
+        let td0 = Instant::now();
+        while out_ids.len() < n_gen {
+            let (blk, _, _) = drafter.draft_block_from_target(&target, cur_tok, kv_len, false);
+            let target_preds = target.verify_block_greedy(&blk, kv_len as i32, true);
+            let mut n_match = 0usize;
+            for i in 0..(blk.len() - 1) {
+                if blk[i + 1] == target_preds[i] {
+                    n_match += 1;
+                } else {
+                    break;
+                }
+            }
+            let n_commit = n_match + 1;
+            drafter.ingest_context(target.d_dflash_feats.ptr, blk.len(), n_commit, kv_len, target.stream);
+            let mut hit_eos = false;
+            for i in 1..=n_match {
+                if blk[i] == 200001 || blk[i] == 200008 { hit_eos = true; break; }
+                if out_ids.len() < n_gen {
+                    out_ids.push(blk[i]);
+                }
+            }
+            let next_tok = target_preds[n_match];
+            if !hit_eos {
+                if next_tok == 200001 || next_tok == 200008 {
+                    hit_eos = true;
+                } else if out_ids.len() < n_gen {
+                    out_ids.push(next_tok);
+                }
+            }
+            cur_tok = next_tok;
+            kv_len += n_commit;
+            rounds += 1;
+            total_acc += n_commit;
+            if hit_eos { break; }
+        }
+        let dec_s = td0.elapsed().as_secs_f64();
+        let decoded = tokenizer.decode(&out_ids, true).unwrap_or_default();
+        let first_line = decoded.lines().next().unwrap_or("").trim().to_string();
+        let hit = decoded.contains(needle_code);
+        println!(
+            "[LongCtx {:5} tok | needle@{:5}] prefill={:6.2}s ({:6.0} tok/s) | DFlash2={:6.2} tok/s ({:.2} tok/rnd) | RECALL={} | out={:?}",
+            p_len,
+            needle_pos,
+            prefill_s,
+            p_len as f64 / prefill_s,
+            out_ids.len() as f64 / dec_s,
+            total_acc as f64 / rounds.max(1) as f64,
+            if hit { "PASS" } else { "FAIL" },
+            &first_line[..first_line.len().min(60)]
+        );
+    }
+}
+
+fn connect_tp3_group(rank: usize, max_payload: usize) -> RdmaGroup {
+    // 3-Spark Dual-Rail 196Gbps Hub/Star topology:
+    //   rank 0 (rank0): hub connecting to rank 1 (rank1 via f1) and rank 2 (saguaro-worker via f0)
+    let peers: Vec<Option<RdmaPeer>> = match rank {
+        0 => {
+            let p1 = RdmaPeer::connect(true, &std::env::var("FUEGO_HUB_IP1").unwrap_or_else(|_| "10.0.1.1".to_string()), 29701, "rocep1s0f1", 3, Some(("roceP2p1s0f1", 3)), max_payload)
+                .expect("TP3 rank 0 -> rank1 failed");
+            let p2 = RdmaPeer::connect(true, &std::env::var("FUEGO_HUB_IP2").unwrap_or_else(|_| "10.0.2.1".to_string()), 29702, "rocep1s0f0", 3, Some(("roceP2p1s0f0", 3)), max_payload)
+                .expect("TP3 rank 0 -> saguaro-worker failed");
+            vec![None, Some(p1), Some(p2)]
+        }
+        1 => {
+            let p0 = RdmaPeer::connect(false, &std::env::var("FUEGO_HUB_IP1").unwrap_or_else(|_| "10.0.1.1".to_string()), 29701, "rocep1s0f1", 3, Some(("roceP2p1s0f1", 3)), max_payload)
+                .expect("TP3 rank 1 (rank1) -> rank0 failed");
+            vec![Some(p0), None, None]
+        }
+        2 => {
+            let p0 = RdmaPeer::connect(false, &std::env::var("FUEGO_HUB_IP2").unwrap_or_else(|_| "10.0.2.1".to_string()), 29702, "rocep1s0f0", 3, Some(("roceP2p1s0f0", 3)), max_payload)
+                .expect("TP3 rank 2 (saguaro-worker) -> rank0 failed");
+            vec![Some(p0), None, None]
+        }
+        _ => panic!("TP3 rank must be 0, 1, or 2"),
+    };
+    RdmaGroup::new(rank, 3, Topology::DirectRing, peers)
+}
+
+fn run_tp3(model_dir: &str, draft_dir: &str, rank: usize, prompt: &[u32], n_gen: usize, max_seq: usize) {
+    let max_payload = 8 * 1024 * 1024;
+    let grp = connect_tp3_group(rank, max_payload);
+    println!("[TP3 rank {}] Dual-rail 196Gbps 3-Spark group connected!", rank);
+
+    let mut target = MuseGlimmerRunner::load_tp_group(model_dir, max_seq, 384, 8, rank, 3, None, Some(grp))
+        .expect("load TP3 target");
+    target.capture_t1_graph();
+    target.capture_t16_block_graph();
+    target.capture_batch_graph(16, true);
+
+    let p_paris = [200000u32, 954, 7963, 323, 11698, 373];
+    let (tok_p, logits_p) = target.prefill(&p_paris, false);
+    if rank == 0 {
+        println!(
+            "TP3 parity check: tok={} (expected 13796), logit={:.3} (BF16 ref 17.674)",
+            tok_p, logits_p[13796]
+        );
+    }
+    assert_eq!(tok_p, 13796);
+
+    if rank > 0 {
+        loop {
+            let ctrl = recv_ctrl_group(target.rdma_group.as_mut().unwrap());
+            match ctrl.cmd {
+                1 => {
+                    let seq_slot = (ctrl.capture_dflash >> 8) as usize;
+                    let slice = &ctrl.tokens[..ctrl.count as usize];
+                    let _ = target.prefill_slot_with_dflash::<fn(*const std::ffi::c_void, usize, usize, fuego_kernels::CudaStream)>(
+                        seq_slot, slice, ctrl.prefix_len as usize, 0, false, None,
+                    );
+                }
+                2 => {
+                    let _ = target.decode_step_greedy(ctrl.tokens[0], ctrl.prefix_len);
+                }
+                3 => {
+                    let slice = &ctrl.tokens[..ctrl.count as usize];
+                    let _ = target.verify_block_greedy(slice, ctrl.prefix_len, (ctrl.capture_dflash & 1) != 0);
+                }
+                4 => {
+                    let b = ctrl.count as usize;
+                    let tok_ids: Vec<u32> = (0..b).map(|i| ctrl.tokens[i]).collect();
+                    let pos_ids: Vec<i32> = (0..b).map(|i| ctrl.tokens[32 + i] as i32).collect();
+                    let seq_ids: Vec<i32> = (0..b).map(|i| ctrl.tokens[64 + i] as i32).collect();
+                    let seq_pfxs: Vec<i32> = (0..b).map(|i| ctrl.tokens[96 + i] as i32).collect();
+                    let seq_locs: Vec<i32> = (0..b).map(|i| ctrl.tokens[128 + i] as i32).collect();
+                    let _ = target.decode_batch_greedy(&tok_ids, &pos_ids, &seq_ids, &seq_pfxs, &seq_locs, (ctrl.capture_dflash & 1) != 0);
+                }
+                99 => break,
+                _ => panic!("unknown TP3 cmd {}", ctrl.cmd),
+            }
+        }
+        println!("[TP3 rank {}] Clean exit.", rank);
+        return;
+    }
+
+    // Rank 0 coordinator: TP3 AR + TP3 DFlash2 benchmark
+    send_prefill_ctrl(&mut target, prompt, 0, false);
+    let (mut cur, _) = target.prefill_slot_with_dflash::<fn(*const std::ffi::c_void, usize, usize, fuego_kernels::CudaStream)>(
+        0, prompt, 0, 0, false, None,
+    );
+    let mut ar_tokens = vec![cur];
+    let t_ar = Instant::now();
+    for step in 0..(n_gen - 1) {
+        let mut c = TpCtrl { cmd: 2, count: 1, prefix_len: (prompt.len() + step) as i32, capture_dflash: 0, tokens: [0; 1024] };
+        c.tokens[0] = cur;
+        send_ctrl_target(&mut target, &c);
+        cur = target.decode_step_greedy(cur, (prompt.len() + step) as i32);
+        ar_tokens.push(cur);
+    }
+    let dt_ar = t_ar.elapsed().as_secs_f64();
+    println!(
+        "\n=== 3-SPARK TP3 AR (rank0+rank1+rank2 Split Graphs) ===\n{} tokens in {:.3}s = {:.2} tok/s ({:.2} ms/tok)",
+        ar_tokens.len(), dt_ar, ar_tokens.len() as f64 / dt_ar, dt_ar * 1000.0 / ar_tokens.len() as f64
+    );
+
+    let mut drafter = DFlash2Runner::load(draft_dir, max_seq, 384).expect("load dflash2");
+    let full_lm_head = Nvfp4Linear::load(&SafetensorsStore::open(model_dir).unwrap(), "lm_head").expect("load full lm_head");
+    drafter.capture_draft_graph(&target.embed, &full_lm_head, target.cfg.output_multiplier, target.cfg.final_logit_softcap, target.stream);
+
+    drafter.reset();
+    send_prefill_ctrl(&mut target, prompt, 0, true);
+    let (first_tok, _) = target.prefill_slot_with_dflash(
+        0, prompt, 0, 2048, false,
+        Some(|d_feats: *const std::ffi::c_void, t: usize, kv_off: usize, st: fuego_kernels::CudaStream| {
+            drafter.ingest_context(d_feats, t, t, kv_off, st);
+        }),
+    );
+
+    let mut spec_tokens = vec![first_tok];
+    let mut cur_tok = first_tok;
+    let mut kv_len = prompt.len();
+    let mut rounds = 0usize;
+    let mut total_acc = 0usize;
+    let mut draft_ms = 0.0f64;
+    let mut verify_ms = 0.0f64;
+
+    let t_spec = Instant::now();
+    while spec_tokens.len() < n_gen {
+        let td0 = Instant::now();
+        let (blk, _, _) = drafter.draft_block(
+            &target.embed, &full_lm_head,
+            target.cfg.output_multiplier, target.cfg.final_logit_softcap,
+            target.stream, cur_tok, kv_len, false,
+        );
+        draft_ms += td0.elapsed().as_secs_f64() * 1000.0;
+
+        let tv0 = Instant::now();
+        let mut c = TpCtrl { cmd: 3, count: blk.len() as u32, prefix_len: kv_len as i32, capture_dflash: 1, tokens: [0; 1024] };
+        c.tokens[..blk.len()].copy_from_slice(&blk);
+        send_ctrl_target(&mut target, &c);
+        let target_preds = target.verify_block_greedy(&blk, kv_len as i32, true);
+        verify_ms += tv0.elapsed().as_secs_f64() * 1000.0;
+
+        let mut n_match = 0usize;
+        for i in 0..(blk.len() - 1) {
+            if blk[i + 1] == target_preds[i] { n_match += 1; } else { break; }
+        }
+        let n_commit = n_match + 1;
+        drafter.ingest_context(target.d_dflash_feats.ptr, blk.len(), n_commit, kv_len, target.stream);
+
+        for i in 1..=n_match {
+            if spec_tokens.len() < n_gen { spec_tokens.push(blk[i]); }
+        }
+        let next_tok = target_preds[n_match];
+        if spec_tokens.len() < n_gen { spec_tokens.push(next_tok); }
+        cur_tok = next_tok;
+        kv_len += n_commit;
+        rounds += 1;
+        total_acc += n_commit;
+    }
+    let dt_spec = t_spec.elapsed().as_secs_f64();
+    println!(
+        "\n=== 3-SPARK TP3 + DFLASH2 SPEC (rank0+rank1+rank2 Split Graphs) ===\n{} tokens in {:.3}s = {:.2} tok/s ({:.2}x TP3-AR) | rounds={} | avg_tok/round={:.2} | draft={:.2}ms verify={:.2}ms | EXACT_MATCH_AR={}",
+        spec_tokens.len(), dt_spec, spec_tokens.len() as f64 / dt_spec,
+        (spec_tokens.len() as f64 / dt_spec) / (ar_tokens.len() as f64 / dt_ar),
+        rounds, total_acc as f64 / rounds as f64, draft_ms / rounds as f64, verify_ms / rounds as f64,
+        spec_tokens == ar_tokens
+    );
+
+    let exit_c = TpCtrl { cmd: 99, count: 0, prefix_len: 0, capture_dflash: 0, tokens: [0; 1024] };
+    send_ctrl_target(&mut target, &exit_c);
+}
+
+fn connect_tp4_switch_group(rank: usize, max_payload: usize) -> RdmaGroup {
+    // Full-mesh 4-Spark Dual-Rail 200GbE Switch 1-Hop Direct topology (rank0, rank1, rank2, rank3, GID 5):
+    //   rank 0 (rank0):   10.0.0.x, rocep1s0f1 + roceP2p1s0f1 (GID 5)
+    //   rank 1 (rank1): 10.0.0.x, rocep1s0f1 + roceP2p1s0f1 (GID 5)
+    //   rank 2 (rank2):    10.0.0.x, rocep1s0f0 + roceP2p1s0f0 (GID 5)
+    //   rank 3 (rank3):    10.0.0.x, rocep1s0f0 + roceP2p1s0f0 (GID 5)
+    let ips_env = std::env::var("FUEGO_TP4_IPS").unwrap_or_else(|_| "10.0.0.11,10.0.0.12,10.0.0.13,10.0.0.14".to_string());
+    let ips: Vec<String> = ips_env.split(',').map(|s| s.trim().to_string()).collect();
+    assert_eq!(ips.len(), 4, "FUEGO_TP4_IPS must contain 4 comma-separated IPs");
+    let devs = [
+        ("rocep1s0f1", "roceP2p1s0f1"),
+        ("rocep1s0f1", "roceP2p1s0f1"),
+        ("rocep1s0f0", "roceP2p1s0f0"),
+        ("rocep1s0f0", "roceP2p1s0f0"),
+    ];
+    let (my_d0, my_d1) = devs[rank];
+    let mut peers: Vec<Option<RdmaPeer>> = vec![None, None, None, None];
+    for lo in 0..4 {
+        for hi in (lo + 1)..4 {
+            if rank == lo {
+                let port = 29800 + (lo * 10 + hi) as u16;
+                let p = RdmaPeer::connect(true, &ips[lo], port, my_d0, 5, Some((my_d1, 5)), max_payload)
+                    .unwrap_or_else(|e| panic!("TP4 rank {} server->{} failed: {}", rank, hi, e));
+                peers[hi] = Some(p);
+            } else if rank == hi {
+                let port = 29800 + (lo * 10 + hi) as u16;
+                let p = RdmaPeer::connect(false, &ips[lo], port, my_d0, 5, Some((my_d1, 5)), max_payload)
+                    .unwrap_or_else(|e| panic!("TP4 rank {} client->{} failed: {}", rank, lo, e));
+                peers[lo] = Some(p);
+            }
+        }
+    }
+    RdmaGroup::new(rank, 4, Topology::Switch, peers)
+}
+
+fn run_tp4(model_dir: &str, draft_dir: &str, rank: usize, prompt: &[u32], n_gen: usize, max_seq: usize) {
+    let max_payload = 16 * 1024 * 1024;
+    let grp = connect_tp4_switch_group(rank, max_payload);
+    println!("[TP4 rank {}] Full-mesh 4-Spark Switch 1-Hop Direct (dual-rail 200GbE GID 5) connected!", rank);
+
+    let mut target = MuseGlimmerRunner::load_tp_group(model_dir, max_seq, 1024, 8, rank, 4, None, Some(grp))
+        .expect("load TP4 target");
+    target.capture_t1_graph();
+    target.capture_t16_block_graph();
+    target.capture_batch_graph(16, true);
+
+    let p_paris = [200000u32, 954, 7963, 323, 11698, 373];
+    let (tok_p, logits_p) = target.prefill(&p_paris, false);
+    if rank == 0 {
+        println!(
+            "TP4 parity check: tok={} (expected 13796), logit={:.3} (BF16 ref 17.674)",
+            tok_p, logits_p[13796]
+        );
+    }
+    assert_eq!(tok_p, 13796);
+
+    if rank > 0 {
+        loop {
+            let ctrl = recv_ctrl_group(target.rdma_group.as_mut().unwrap());
+            match ctrl.cmd {
+                1 => {
+                    let seq_slot = (ctrl.capture_dflash >> 8) as usize;
+                    let slice = &ctrl.tokens[..ctrl.count as usize];
+                    let _ = target.prefill_slot_with_dflash::<fn(*const std::ffi::c_void, usize, usize, fuego_kernels::CudaStream)>(
+                        seq_slot, slice, ctrl.prefix_len as usize, 0, false, None,
+                    );
+                }
+                2 => {
+                    let _ = target.decode_step_greedy(ctrl.tokens[0], ctrl.prefix_len);
+                }
+                3 => {
+                    let slice = &ctrl.tokens[..ctrl.count as usize];
+                    let _ = target.verify_block_greedy(slice, ctrl.prefix_len, (ctrl.capture_dflash & 1) != 0);
+                }
+                4 => {
+                    let b = ctrl.count as usize;
+                    let tok_ids: Vec<u32> = (0..b).map(|i| ctrl.tokens[i]).collect();
+                    let pos_ids: Vec<i32> = (0..b).map(|i| ctrl.tokens[32 + i] as i32).collect();
+                    let seq_ids: Vec<i32> = (0..b).map(|i| ctrl.tokens[64 + i] as i32).collect();
+                    let seq_pfxs: Vec<i32> = (0..b).map(|i| ctrl.tokens[96 + i] as i32).collect();
+                    let seq_locs: Vec<i32> = (0..b).map(|i| ctrl.tokens[128 + i] as i32).collect();
+                    let _ = target.decode_batch_greedy(&tok_ids, &pos_ids, &seq_ids, &seq_pfxs, &seq_locs, (ctrl.capture_dflash & 1) != 0);
+                }
+                99 => break,
+                _ => panic!("unknown TP4 cmd {}", ctrl.cmd),
+            }
+        }
+        println!("[TP4 rank {}] Clean exit.", rank);
+        return;
+    }
+
+    // Rank 0 coordinator: TP4 AR + TP4 DFlash2 CLI benchmark
+    send_prefill_ctrl(&mut target, prompt, 0, false);
+    let (mut cur, _) = target.prefill_slot_with_dflash::<fn(*const std::ffi::c_void, usize, usize, fuego_kernels::CudaStream)>(
+        0, prompt, 0, 0, false, None,
+    );
+    let mut ar_tokens = vec![cur];
+    let t_ar = Instant::now();
+    for step in 0..(n_gen - 1) {
+        let mut c = TpCtrl { cmd: 2, count: 1, prefix_len: (prompt.len() + step) as i32, capture_dflash: 0, tokens: [0; 1024] };
+        c.tokens[0] = cur;
+        send_ctrl_target(&mut target, &c);
+        cur = target.decode_step_greedy(cur, (prompt.len() + step) as i32);
+        ar_tokens.push(cur);
+    }
+    let dt_ar = t_ar.elapsed().as_secs_f64();
+    println!(
+        "\n=== 4-SPARK TP4 AR (Switch 1-Hop Direct 200GbE + Fused Split Graphs) ===\n{} tokens in {:.3}s = {:.2} tok/s ({:.2} ms/tok)",
+        ar_tokens.len(), dt_ar, ar_tokens.len() as f64 / dt_ar, dt_ar * 1000.0 / ar_tokens.len() as f64
+    );
+
+    let mut drafter = DFlash2Runner::load(draft_dir, max_seq, 512).expect("load dflash2");
+    let full_lm_head = Nvfp4Linear::load(&SafetensorsStore::open(model_dir).unwrap(), "lm_head").expect("load full lm_head");
+    drafter.capture_draft_graph(&target.embed, &full_lm_head, target.cfg.output_multiplier, target.cfg.final_logit_softcap, target.stream);
+
+    drafter.reset();
+    send_prefill_ctrl(&mut target, prompt, 0, true);
+    let (first_tok, _) = target.prefill_slot_with_dflash(
+        0, prompt, 0, 2048, false,
+        Some(|d_feats: *const std::ffi::c_void, t: usize, kv_off: usize, st: fuego_kernels::CudaStream| {
+            drafter.ingest_context(d_feats, t, t, kv_off, st);
+        }),
+    );
+
+    let mut spec_tokens = vec![first_tok];
+    let mut cur_tok = first_tok;
+    let mut kv_len = prompt.len();
+    let mut rounds = 0usize;
+    let mut total_acc = 0usize;
+    let mut draft_ms = 0.0f64;
+    let mut verify_ms = 0.0f64;
+
+    let t_spec = Instant::now();
+    while spec_tokens.len() < n_gen {
+        let td0 = Instant::now();
+        let (blk, _, _) = drafter.draft_block(
+            &target.embed, &full_lm_head,
+            target.cfg.output_multiplier, target.cfg.final_logit_softcap,
+            target.stream, cur_tok, kv_len, false,
+        );
+        draft_ms += td0.elapsed().as_secs_f64() * 1000.0;
+
+        let tv0 = Instant::now();
+        let mut c = TpCtrl { cmd: 3, count: blk.len() as u32, prefix_len: kv_len as i32, capture_dflash: 1, tokens: [0; 1024] };
+        c.tokens[..blk.len()].copy_from_slice(&blk);
+        send_ctrl_target(&mut target, &c);
+        let target_preds = target.verify_block_greedy(&blk, kv_len as i32, true);
+        verify_ms += tv0.elapsed().as_secs_f64() * 1000.0;
+
+        let mut n_match = 0usize;
+        for i in 0..(blk.len() - 1) {
+            if blk[i + 1] == target_preds[i] { n_match += 1; } else { break; }
+        }
+        let n_commit = n_match + 1;
+        drafter.ingest_context(target.d_dflash_feats.ptr, blk.len(), n_commit, kv_len, target.stream);
+
+        for i in 1..=n_match {
+            if spec_tokens.len() < n_gen { spec_tokens.push(blk[i]); }
+        }
+        let next_tok = target_preds[n_match];
+        if spec_tokens.len() < n_gen { spec_tokens.push(next_tok); }
+        cur_tok = next_tok;
+        kv_len += n_commit;
+        rounds += 1;
+        total_acc += n_commit;
+    }
+    let dt_spec = t_spec.elapsed().as_secs_f64();
+    println!(
+        "\n=== 4-SPARK TP4 + DFLASH2 SPEC (Switch 1-Hop Direct 200GbE) ===\n{} tokens in {:.3}s = {:.2} tok/s ({:.2}x TP4-AR) | rounds={} | avg_tok/round={:.2} | draft={:.2}ms verify={:.2}ms | EXACT_MATCH_AR={}",
+        spec_tokens.len(), dt_spec, spec_tokens.len() as f64 / dt_spec,
+        (spec_tokens.len() as f64 / dt_spec) / (ar_tokens.len() as f64 / dt_ar),
+        rounds, total_acc as f64 / rounds as f64, draft_ms / rounds as f64, verify_ms / rounds as f64,
+        spec_tokens == ar_tokens
+    );
+
+    let exit_c = TpCtrl { cmd: 99, count: 0, prefix_len: 0, capture_dflash: 0, tokens: [0; 1024] };
+    send_ctrl_target(&mut target, &exit_c);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_serve(
+    model_dir: &str,
+    draft_dir: &str,
+    tp_size: usize,
+    max_seq: usize,
+    http_bind: &str,
+    addr: &str,
+    port: u16,
+    dev0: &str,
+    gid0: i32,
+    dev1: &str,
+    gid1: i32,
+    saguaro_cfg: Option<(&str, u16, &str, i32, &str, i32)>,
+) {
+    let target = if tp_size == 4 {
+        let grp = connect_tp4_switch_group(0, 16 * 1024 * 1024);
+        let mut t = MuseGlimmerRunner::load_tp_group(model_dir, max_seq, 1024, 8, 0, 4, None, Some(grp)).expect("load TP4");
+        t.capture_t1_graph();
+        t.capture_t16_block_graph();
+        t.capture_batch_graph(16, true);
+        let p_paris = [200000u32, 954, 7963, 323, 11698, 373];
+        let (tok_p, logits_p) = t.prefill(&p_paris, false);
+        println!("Serve TP4 parity check: tok={} logit={:.3}", tok_p, logits_p[13796]);
+        assert_eq!(tok_p, 13796);
+        t
+    } else if tp_size == 3 {
+        let grp = connect_tp3_group(0, 16 * 1024 * 1024);
+        let mut t = MuseGlimmerRunner::load_tp_group(model_dir, max_seq, 1024, 8, 0, 3, None, Some(grp)).expect("load TP3");
+        t.capture_t1_graph();
+        t.capture_t16_block_graph();
+        t.capture_batch_graph(16, true);
+        let p_paris = [200000u32, 954, 7963, 323, 11698, 373];
+        let (tok_p, logits_p) = t.prefill(&p_paris, false);
+        println!("Serve TP3 parity check: tok={} logit={:.3}", tok_p, logits_p[13796]);
+        assert_eq!(tok_p, 13796);
+        t
+    } else if tp_size == 2 {
+        let peer = RdmaPeer::connect(true, addr, port, dev0, gid0, Some((dev1, gid1)), 16 * 1024 * 1024)
+            .expect("RDMA TP2 connect failed");
+        let mut t = MuseGlimmerRunner::load_tp_group(model_dir, max_seq, 1024, 8, 0, 2, Some(peer), None).expect("load TP2");
+        t.capture_t1_graph();
+        t.capture_t16_block_graph();
+        t.capture_batch_graph(16, true);
+        let p_paris = [200000u32, 954, 7963, 323, 11698, 373];
+        let (tok_p, logits_p) = t.prefill(&p_paris, false);
+        println!("Serve TP2 parity check: tok={} logit={:.3}", tok_p, logits_p[13796]);
+        assert_eq!(tok_p, 13796);
+        t
+    } else {
+        let mut t = MuseGlimmerRunner::load_with_slots(model_dir, max_seq, 1024, 8).expect("load TP1");
+        t.capture_t1_graph();
+        t.capture_t16_block_graph();
+        t.capture_t16_tree_graph();
+        t.capture_batch_graph(16, true);
+        t
+    };
+
+    let mut d = DFlash2Runner::load_with_slots(draft_dir, max_seq, 1024, 8).expect("load dflash2");
+    let lm = if tp_size >= 2 {
+        Some(Nvfp4Linear::load(&SafetensorsStore::open(model_dir).unwrap(), "lm_head").expect("load full lm_head"))
+    } else {
+        None
+    };
+    let lm_ref = lm.as_ref().unwrap_or(&target.lm_head);
+    d.capture_draft_graph(&target.embed, lm_ref, target.cfg.output_multiplier, target.cfg.final_logit_softcap, target.stream);
+
+    let saguaro = if let Some((s_ip, s_port, s_d0, s_g0, s_d1, s_g1)) = saguaro_cfg {
+        let sag = SaguaroClient::connect_server(s_ip, s_port, s_d0, s_g0, Some((s_d1, s_g1)))
+            .expect("Saguaro connect failed");
+        println!("[serve] Connected to Dual-Drafter Saguaro worker on {}:{}", s_ip, s_port);
+        Some(sag)
+    } else {
+        None
+    };
+    let (drafter, full_lm_head) = (Some(d), lm);
+
+    let worker = EngineWorker {
+        target,
+        drafter,
+        full_lm_head,
+        saguaro,
+        rng_state: 0x1234_5678_9ABC_DEF0,
+        cached_tokens: Vec::new(),
+    };
+    let tok_path = format!("{}/tokenizer.json", model_dir);
+    run_http_server(worker, &tok_path, http_bind);
+}
+
+fn run_rdma_test3(rank: usize) {
+    // Live 3-node dual-rail 196 Gbps RoCEv2 collective test across:
+    //   rank 0 (rank0): connects to rank 1 (rank1 via f1) and rank 2 (saguaro-worker via f0)
+    //   rank 1 (rank1): connects to rank 0 (rank0 10.0.0.x:29701 via f1)
+    //   rank 2 (saguaro-worker): connects to rank 0 (rank0 10.0.0.x:29702 via f0)
+    let max_payload = 512 * 1024;
+    let peers: Vec<Option<RdmaPeer>> = match rank {
+        0 => {
+            let p1 = RdmaPeer::connect(true, &std::env::var("FUEGO_HUB_IP1").unwrap_or_else(|_| "10.0.1.1".to_string()), 29701, "rocep1s0f1", 3, Some(("roceP2p1s0f1", 3)), max_payload)
+                .expect("connect rank1");
+            let p2 = RdmaPeer::connect(true, &std::env::var("FUEGO_HUB_IP2").unwrap_or_else(|_| "10.0.2.1".to_string()), 29702, "rocep1s0f0", 3, Some(("roceP2p1s0f0", 3)), max_payload)
+                .expect("connect saguaro-worker");
+            vec![None, Some(p1), Some(p2)]
+        }
+        1 => {
+            let p0 = RdmaPeer::connect(false, &std::env::var("FUEGO_HUB_IP1").unwrap_or_else(|_| "10.0.1.1".to_string()), 29701, "rocep1s0f1", 3, Some(("roceP2p1s0f1", 3)), max_payload)
+                .expect("connect rank0");
+            vec![Some(p0), None, None]
+        }
+        2 => {
+            let p0 = RdmaPeer::connect(false, &std::env::var("FUEGO_HUB_IP2").unwrap_or_else(|_| "10.0.2.1".to_string()), 29702, "rocep1s0f0", 3, Some(("roceP2p1s0f0", 3)), max_payload)
+                .expect("connect rank0");
+            vec![Some(p0), None, None]
+        }
+        _ => panic!("rank must be 0, 1, or 2"),
+    };
+
+    let mut grp = RdmaGroup::new(rank, 3, Topology::DirectRing, peers);
+    let f32_to_bf16 = |v: f32| -> u16 { (v.to_bits() >> 16) as u16 };
+    let bf16_to_f32 = |u: u16| -> f32 { f32::from_bits((u as u32) << 16) };
+
+    for &(label, elems) in &[("T1_13KB", 6656usize), ("Mid_45KB", 23040), ("T16_213KB", 16 * 6656)] {
+        let my_val = (rank + 1) as f32; // rank 0 -> 1.0, rank 1 -> 2.0, rank 2 -> 3.0 => exact sum = 6.0!
+        let mut buf = vec![f32_to_bf16(my_val); elems];
+        // Verify exact sum first
+        grp.allreduce_bf16(&mut buf, 0);
+        for (idx, &b) in buf.iter().enumerate() {
+            let got = bf16_to_f32(b);
+            assert!(
+                (got - 6.0).abs() < 1e-3,
+                "3-node AllReduce parity fail on rank {} idx {}: got {} expected 6.0",
+                rank, idx, got
+            );
+        }
+        // Warmup + benchmark 200 iterations
+        for _ in 0..20 {
+            grp.allreduce_bf16(&mut buf, 0);
+        }
+        let mut us_list = Vec::with_capacity(200);
+        for _ in 0..200 {
+            let t0 = Instant::now();
+            grp.allreduce_bf16(&mut buf, 0);
+            us_list.push(t0.elapsed().as_secs_f64() * 1e6);
+        }
+        us_list.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let p50 = us_list[us_list.len() / 2];
+        let p99 = us_list[(us_list.len() * 99) / 100];
+        if rank == 0 {
+            println!(
+                "[3-Node Live RDMA AllReduce] {:10} ({:6} B): PARITY=EXACT (sum=6.000) | p50={:6.2} us | p99={:6.2} us",
+                label, elems * 2, p50, p99
+            );
+        }
+    }
+    if rank == 0 {
+        println!("[3-Node Live RDMA AllReduce] ALL 3 RANKS (rank0 + rank1 + saguaro-worker) VERIFIED PASS!");
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let mut model_dir = std::env::var("FUEGO_MODEL_DIR").unwrap_or_else(|_| "./models/muse-glimmer-1.5-nvfp4".to_string());
+    let mut draft_dir = std::env::var("FUEGO_DRAFT_DIR").unwrap_or_else(|_| "./models/muse-glimmer-1.5-dflash2".to_string());
+
+    let mode = args.get(1).map(|s| s.as_str()).unwrap_or("bench1");
+    let mut prompt = vec![200000u32, 954, 7963, 323, 11698, 373];
+    let mut n_gen = 128usize;
+    let mut tp_size = 1usize;
+    let mut rank = 0usize;
+    let mut max_seq = 16384usize;
+    let mut http_bind = "0.0.0.0:8080".to_string();
+    let mut addr = std::env::var("FUEGO_ADDR").unwrap_or_else(|_| "127.0.0.1".to_string());
+    let mut port = 29500u16;
+    let mut dev0 = "rocep1s0f1".to_string();
+    let mut gid0 = 3i32;
+    let mut dev1 = "roceP2p1s0f1".to_string();
+    let mut gid1 = 3i32;
+
+    let mut sag_addr: Option<String> = None;
+    let mut sag_port = 29600u16;
+    let mut sag_dev0 = "rocep1s0f0".to_string();
+    let mut sag_gid0 = 3i32;
+    let mut sag_dev1 = "roceP2p1s0f0".to_string();
+    let mut sag_gid1 = 3i32;
+
+    let mut i = 2;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--model-dir" => { model_dir = args[i + 1].clone(); i += 2; }
+            "--draft-dir" => { draft_dir = args[i + 1].clone(); i += 2; }
+            "--prompt" => { prompt = parse_prompt(&args[i + 1]); i += 2; }
+            "--tokens" => { n_gen = args[i + 1].parse().unwrap(); i += 2; }
+            "--tp" => { tp_size = args[i + 1].parse().unwrap(); i += 2; }
+            "--rank" => { rank = args[i + 1].parse().unwrap(); i += 2; }
+            "--max-seq" => { max_seq = args[i + 1].parse().unwrap(); i += 2; }
+            "--http-bind" => { http_bind = args[i + 1].clone(); i += 2; }
+            "--addr" => { addr = args[i + 1].clone(); i += 2; }
+            "--port" => { port = args[i + 1].parse().unwrap(); i += 2; }
+            "--dev0" => { dev0 = args[i + 1].clone(); i += 2; }
+            "--gid0" => { gid0 = args[i + 1].parse().unwrap(); i += 2; }
+            "--dev1" => { dev1 = args[i + 1].clone(); i += 2; }
+            "--gid1" => { gid1 = args[i + 1].parse().unwrap(); i += 2; }
+            "--saguaro-addr" => { sag_addr = Some(args[i + 1].clone()); i += 2; }
+            "--saguaro-port" => { sag_port = args[i + 1].parse().unwrap(); i += 2; }
+            "--saguaro-dev0" => { sag_dev0 = args[i + 1].clone(); i += 2; }
+            "--saguaro-gid0" => { sag_gid0 = args[i + 1].parse().unwrap(); i += 2; }
+            "--saguaro-dev1" => { sag_dev1 = args[i + 1].clone(); i += 2; }
+            "--saguaro-gid1" => { sag_gid1 = args[i + 1].parse().unwrap(); i += 2; }
+            other => {
+                if other.contains(',') {
+                    prompt = parse_prompt(other);
+                }
+                i += 1;
+            }
+        }
+    }
+
+    match mode {
+        "bench1" => run_bench1(&model_dir, &draft_dir, &prompt, n_gen),
+        "longctx" => run_longctx(&model_dir, &draft_dir),
+        "tp2" => {
+            let sc = sag_addr.as_deref().map(|ip| (ip, sag_port, sag_dev0.as_str(), sag_gid0, sag_dev1.as_str(), sag_gid1));
+            run_tp2(&model_dir, &draft_dir, rank, &addr, port, &dev0, gid0, &dev1, gid1, sc, &prompt, n_gen, max_seq);
+        }
+        "tp3" => run_tp3(&model_dir, &draft_dir, rank, &prompt, n_gen, max_seq),
+        "tp4" => run_tp4(&model_dir, &draft_dir, rank, &prompt, n_gen, max_seq),
+        "saguaro-worker" => {
+            run_saguaro_worker(&model_dir, &draft_dir, &addr, port, &dev0, gid0, Some((&dev1, gid1)));
+        }
+        "serve" => {
+            let sc = sag_addr.as_deref().map(|ip| (ip, sag_port, sag_dev0.as_str(), sag_gid0, sag_dev1.as_str(), sag_gid1));
+            run_serve(&model_dir, &draft_dir, tp_size, max_seq, &http_bind, &addr, port, &dev0, gid0, &dev1, gid1, sc);
+        }
+        "rdma-test3" => run_rdma_test3(rank),
+        _ => panic!("unknown mode: {}", mode),
+    }
+}
