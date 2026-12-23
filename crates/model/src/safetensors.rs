@@ -95,4 +95,13 @@ impl SafetensorsStore {
         }
         Ok(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
+
+    /// Return `(full_file_path, byte_offset_in_file, TensorMeta)` for zero-RAM `pread()` access (e.g. Engram tables).
+    pub fn locate(&self, name: &str) -> Result<(PathBuf, u64, TensorMeta), String> {
+        let (fname, base, meta) = self
+            .entries
+            .get(name)
+            .ok_or_else(|| format!("missing tensor: {}", name))?;
+        Ok((self.dir.join(fname), base + meta.data_offsets[0] as u64, meta.clone()))
+    }
 }

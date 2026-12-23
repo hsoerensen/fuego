@@ -1,4 +1,7 @@
+pub mod arch;
+pub mod deepseek_v41;
 pub mod dflash2;
+pub mod engram;
 pub mod muse;
 pub mod safetensors;
 

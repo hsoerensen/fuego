@@ -1,7 +1,13 @@
 use std::process::Command;
 
 fn main() {
-    let srcs = ["csrc/nvfp4_gemm.cu", "csrc/muse_ops.cu", "csrc/dflash2_ops.cu", "csrc/muse_v3_kv.cu"];
+    let srcs = [
+        "csrc/nvfp4_gemm.cu",
+        "csrc/muse_ops.cu",
+        "csrc/dflash2_ops.cu",
+        "csrc/muse_v3_kv.cu",
+        "csrc/ds_kernels.cu",
+    ];
     let out_dir = std::env::var("OUT_DIR").unwrap();
     let mut objs = Vec::new();
     for src in srcs {

@@ -169,6 +169,95 @@ extern "C" {
         m: i32, k: i32, out_max_rel_err: *mut f32,
         out_ms_t1: *mut f32, out_ms_t8: *mut f32, out_ms_t16: *mut f32, out_gbs_t1: *mut f32,
     ) -> i32;
+
+    // ---- DeepSeek-V4.1-Flash (DS1214) Blackwell sm_121a kernels ----
+    pub fn fuego_launch_ds_fp8_ue8m0_gemm(
+        w: *const c_void, s: *const u8, x: *const c_void, y: *mut c_void,
+        m: i32, k: i32, t: i32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_mxfp4_moe(
+        w1_all: *const u8, s1_all: *const u8,
+        w3_all: *const u8, s3_all: *const u8,
+        w2_all: *const u8, s2_all: *const u8,
+        x: *const c_void, topk_ids: *const i32, topk_weights: *const f32,
+        mid_buf: *mut c_void, out: *mut c_void,
+        t: i32, top_k: i32, hidden: i32, inter_local: i32, swiglu_limit: f32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_mhc_mix_sinkhorn(
+        x: *const c_void, hc_fn: *const f32, hc_scale: *const f32, hc_base: *const f32,
+        out_pre: *mut f32, out_post: *mut f32, out_comb: *mut f32,
+        t: i32, hc_dim: i32, sinkhorn_iters: i32, norm_eps: f32, hc_eps: f32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_mhc_pre_norm(
+        x: *const c_void, pre_mix: *const f32, norm_w: *const c_void, y: *mut c_void,
+        t: i32, dim: i32, norm_eps: f32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_mhc_post_combine(
+        sub_out: *const c_void, res_in: *const c_void, post: *const f32, comb: *const f32, res_out: *mut c_void,
+        t: i32, dim: i32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_moe_gate(
+        raw_scores: *const f32, bias: *const f32, out_ids: *mut i32, out_weights: *mut f32,
+        t: i32, e: i32, top_k: i32, gate_temp: f32, route_scale: f32, norm_topk_prob: i32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_sparse_mla_attn(
+        q: *const c_void, kv_all: *const c_void, attn_sink: *const f32, topk_idxs: *const i32, out: *mut c_void,
+        t: i32, n_heads: i32, topk: i32, softmax_scale: f32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_engram_gate(
+        h: *mut c_void, kv: *const c_void, qk_w: *const c_void,
+        t: i32, dim: i32, norm_eps: f32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_rope_complex(
+        x: *mut c_void, cos_tab: *const f32, sin_tab: *const f32, pos_ids: *const i32,
+        t: i32, n_heads: i32, head_dim: i32, rope_dim: i32, inverse: i32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_act_quant_fp8_inplace(x: *mut c_void, total_elems: i32, stream: CudaStream);
+    pub fn fuego_launch_ds_act_quant_fp4_inplace(
+        x: *mut c_void, total_elems: i32, group_size: i32, use_e4m3_scale: i32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_grouped_wo_a_fp8(
+        w: *const c_void, s: *const u8, o: *const c_void, out: *mut c_void,
+        t: i32, n_groups: i32, o_lora_rank: i32, group_in: i32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_bf16_linear(
+        w: *const c_void, x: *const c_void, y_f32: *mut f32, y_bf16: *mut c_void,
+        m: i32, k: i32, t: i32, scale: f32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_clamped_swiglu(
+        gate: *const c_void, up: *const c_void, out: *mut c_void,
+        total: i32, swiglu_limit: f32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_compressor_pool2(
+        kv_pair: *const f32, score_pair: *const f32, out_bf16: *mut c_void,
+        n_pairs: i32, head_dim: i32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_rmsnorm(
+        x: *const c_void, w: *const c_void, y: *mut c_void,
+        t: i32, dim: i32, eps: f32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_hc_expand(x: *const c_void, h: *mut c_void, t: i32, dim: i32, stream: CudaStream);
+    pub fn fuego_launch_ds_hc_collapse(
+        h: *const c_void, pre_mix: *const f32, y: *mut c_void,
+        t: i32, dim: i32, use_mean: i32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_bf16_add_inplace(dst: *mut c_void, src: *const c_void, total: i32, stream: CudaStream);
+    pub fn fuego_launch_ds_engram_dequant(
+        w_fp8: *const c_void, s_u8: *const u8, out_bf16: *mut c_void,
+        n_rows: i32, head_dim: i32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_indexer_score(
+        q_idx: *const c_void, k_idx: *const c_void, weights: *const f32, scores_out: *mut f32,
+        t: i32, n_heads: i32, cmp_len: i32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_argmax_f32(
+        logits: *const f32, v: i32, out_id: *mut i32, out_val: *mut f32, stream: CudaStream,
+    );
+    #[allow(dead_code)]
+    fn fuego_ds_kernels_self_test(
+        out_fp8_err: *mut f32, out_moe_err: *mut f32, out_mhc_err: *mut f32, out_attn_err: *mut f32,
+        out_moe_us_t1: *mut f32, out_fp8_gbs_t1: *mut f32,
+    ) -> i32;
 }
 
 pub struct DeviceBuf {
@@ -244,5 +333,22 @@ mod tests {
             );
             assert!(r.max_rel_err < 1e-2);
         }
+    }
+
+    #[test]
+    fn test_ds1214_kernels_on_gb10() {
+        let (mut fp8_e, mut moe_e, mut mhc_e, mut attn_e, mut moe_us, mut fp8_gbs) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        let rc = unsafe {
+            fuego_ds_kernels_self_test(&mut fp8_e, &mut moe_e, &mut mhc_e, &mut attn_e, &mut moe_us, &mut fp8_gbs)
+        };
+        assert_eq!(rc, 0, "DS1214 kernel self-test failed rc={}", rc);
+        println!(
+            "DS1214 GB10 Kernels: FP8_ue8m0 err={:.2e} ({:.1} GB/s) | MXFP4_MoE_top6 err={:.2e} ({:.1} us/layer) | mHC_Sinkhorn dev={:.2e} | SparseMLA_512 err={:.2e}",
+            fp8_e, fp8_gbs, moe_e, moe_us, mhc_e, attn_e
+        );
+        assert!(fp8_e < 1e-2, "FP8 ue8m0 error too high: {}", fp8_e);
+        assert!(moe_e < 1e-2, "MXFP4 MoE error too high: {}", moe_e);
+        assert!(mhc_e < 1e-4, "mHC Sinkhorn doubly-stochastic dev too high: {}", mhc_e);
+        assert!(attn_e < 5e-3, "Sparse MLA 512 error too high: {}", attn_e);
     }
 }
