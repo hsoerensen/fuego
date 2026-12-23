@@ -233,8 +233,10 @@ impl RdmaGroup {
     /// - Hub/Star (world_size == 3 daisy-chain): leaves push to hub (rank 0), hub reduces & fans out.
     pub fn allreduce_bf16(&mut self, buf: &mut [u16], slot: usize) {
         let bytes = buf.len() * 2;
+        let force_1hop = std::env::var("FUEGO_RDMA_ALGO").ok().as_deref() == Some("1hop");
+        let use_bidir_2hop = self.world_size == 4 && (self.topo == Topology::DirectRing || !force_1hop);
 
-        if self.topo == Topology::DirectRing && self.world_size == 4 {
+        if use_bidir_2hop {
             let left = (self.rank + 3) % 4;
             let right = (self.rank + 1) % 4;
             if self.peers[left].is_some() && self.peers[right].is_some() {

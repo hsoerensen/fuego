@@ -265,33 +265,48 @@ impl DsLayerWeights {
         let hc_ffn_base = upload_bytes(&store.read_bytes(&format!("{}.hc_ffn_base", prefix))?);
         let hc_ffn_scale = upload_bytes(&store.read_bytes(&format!("{}.hc_ffn_scale", prefix))?);
 
-        // Attention sink shard [q_head_start .. q_head_start + n_q_local]
+        let pre_sharded = store.has(&format!("{}.ffn.experts_packed.w1.weight", prefix));
         let sink_all = store.read_bytes(&format!("{}.attn.attn_sink", prefix))?;
-        let sink_shard = &sink_all[layout.q_head_start * 4..(layout.q_head_start + layout.n_q_local) * 4];
-        let attn_sink = upload_bytes(sink_shard);
+        let attn_sink = if pre_sharded {
+            upload_bytes(&sink_all)
+        } else {
+            upload_bytes(&sink_all[layout.q_head_start * 4..(layout.q_head_start + layout.n_q_local) * 4])
+        };
 
         let wq_a = DsFp8Weight::load_full(store, &format!("{}.attn.wq_a", prefix))?;
         let q_norm = upload_bytes(&store.read_bytes(&format!("{}.attn.q_norm.weight", prefix))?);
-        let wq_b = DsFp8Weight::load_row_shard(
-            store,
-            &format!("{}.attn.wq_b", prefix),
-            layout.q_head_start * cfg.head_dim,
-            layout.n_q_local * cfg.head_dim,
-        )?;
+        let wq_b = if pre_sharded {
+            DsFp8Weight::load_full(store, &format!("{}.attn.wq_b", prefix))?
+        } else {
+            DsFp8Weight::load_row_shard(
+                store,
+                &format!("{}.attn.wq_b", prefix),
+                layout.q_head_start * cfg.head_dim,
+                layout.n_q_local * cfg.head_dim,
+            )?
+        };
         let wkv = DsFp8Weight::load_full(store, &format!("{}.attn.wkv", prefix))?;
         let kv_norm = upload_bytes(&store.read_bytes(&format!("{}.attn.kv_norm.weight", prefix))?);
-        let wo_a = DsFp8Weight::load_row_shard(
-            store,
-            &format!("{}.attn.wo_a", prefix),
-            layout.o_group_start * cfg.o_lora_rank,
-            layout.n_o_groups_local * cfg.o_lora_rank,
-        )?;
-        let wo_b = DsFp8Weight::load_col_shard(
-            store,
-            &format!("{}.attn.wo_b", prefix),
-            layout.o_group_start * cfg.o_lora_rank,
-            layout.n_o_groups_local * cfg.o_lora_rank,
-        )?;
+        let wo_a = if pre_sharded {
+            DsFp8Weight::load_full(store, &format!("{}.attn.wo_a", prefix))?
+        } else {
+            DsFp8Weight::load_row_shard(
+                store,
+                &format!("{}.attn.wo_a", prefix),
+                layout.o_group_start * cfg.o_lora_rank,
+                layout.n_o_groups_local * cfg.o_lora_rank,
+            )?
+        };
+        let wo_b = if pre_sharded {
+            DsFp8Weight::load_full(store, &format!("{}.attn.wo_b", prefix))?
+        } else {
+            DsFp8Weight::load_col_shard(
+                store,
+                &format!("{}.attn.wo_b", prefix),
+                layout.o_group_start * cfg.o_lora_rank,
+                layout.n_o_groups_local * cfg.o_lora_rank,
+            )?
+        };
 
         let compressor = if is_kv_source {
             let cwkv = upload_bytes(&store.read_bytes(&format!("{}.attn.compressor.wkv.weight", prefix))?);
@@ -316,14 +331,22 @@ impl DsLayerWeights {
         let indexer = if is_index_source {
             let n_idx_local = cfg.index_n_heads / layout.tp_size;
             let idx_head_start = layout.tp_rank * n_idx_local;
-            let iwq_b = DsFp8Weight::load_row_shard(
-                store,
-                &format!("{}.attn.indexer.wq_b", prefix),
-                idx_head_start * cfg.index_head_dim,
-                n_idx_local * cfg.index_head_dim,
-            )?;
+            let iwq_b = if pre_sharded {
+                DsFp8Weight::load_full(store, &format!("{}.attn.indexer.wq_b", prefix))?
+            } else {
+                DsFp8Weight::load_row_shard(
+                    store,
+                    &format!("{}.attn.indexer.wq_b", prefix),
+                    idx_head_start * cfg.index_head_dim,
+                    n_idx_local * cfg.index_head_dim,
+                )?
+            };
             let wp_all = store.read_bytes(&format!("{}.attn.indexer.weights_proj.weight", prefix))?;
-            let wp_shard = slice_rows(&wp_all, cfg.hidden_size * 2, idx_head_start, n_idx_local);
+            let wp_shard = if pre_sharded {
+                wp_all
+            } else {
+                slice_rows(&wp_all, cfg.hidden_size * 2, idx_head_start, n_idx_local)
+            };
             let (wk, k_norm) = if is_kv_source {
                 (
                     Some(upload_bytes(&store.read_bytes(&format!("{}.attn.indexer.wk.weight", prefix))?)),
@@ -381,68 +404,91 @@ impl DsLayerWeights {
             None
         };
 
-        // MoE router + experts packed contiguously!
+        // MoE router + experts packed contiguously (fast path for pre-sharded TP packs!)
         let gate_w = upload_bytes(&store.read_bytes(&format!("{}.ffn.gate.weight", prefix))?);
         let gate_bias = upload_bytes(&store.read_bytes(&format!("{}.ffn.gate.bias", prefix))?);
 
-        let h = cfg.hidden_size;
-        let il = layout.inter_local;
-        let i0 = layout.inter_start;
-        let mut w1_host = vec![0u8; n_routed_experts * il * (h / 2)];
-        let mut s1_host = vec![0u8; n_routed_experts * il * (h / 32)];
-        let mut w3_host = vec![0u8; n_routed_experts * il * (h / 2)];
-        let mut s3_host = vec![0u8; n_routed_experts * il * (h / 32)];
-        let mut w2_host = Vec::with_capacity(n_routed_experts * h * (il / 2));
-        let mut s2_host = Vec::with_capacity(n_routed_experts * h * (il / 32));
+        let (w1_all, s1_all, w3_all, s3_all, w2_all, s2_all, sh_w1, sh_w3, sh_w2) = if pre_sharded {
+            let pp = format!("{}.ffn.experts_packed", prefix);
+            (
+                upload_bytes(&store.read_bytes(&format!("{}.w1.weight", pp))?),
+                upload_bytes(&store.read_bytes(&format!("{}.w1.scale", pp))?),
+                upload_bytes(&store.read_bytes(&format!("{}.w3.weight", pp))?),
+                upload_bytes(&store.read_bytes(&format!("{}.w3.scale", pp))?),
+                upload_bytes(&store.read_bytes(&format!("{}.w2.weight", pp))?),
+                upload_bytes(&store.read_bytes(&format!("{}.w2.scale", pp))?),
+                DsFp8Weight::load_full(store, &format!("{}.ffn.shared_experts.w1", prefix))?,
+                DsFp8Weight::load_full(store, &format!("{}.ffn.shared_experts.w3", prefix))?,
+                DsFp8Weight::load_full(store, &format!("{}.ffn.shared_experts.w2", prefix))?,
+            )
+        } else {
+            let h = cfg.hidden_size;
+            let il = layout.inter_local;
+            let i0 = layout.inter_start;
+            let mut w1_host = vec![0u8; n_routed_experts * il * (h / 2)];
+            let mut s1_host = vec![0u8; n_routed_experts * il * (h / 32)];
+            let mut w3_host = vec![0u8; n_routed_experts * il * (h / 2)];
+            let mut s3_host = vec![0u8; n_routed_experts * il * (h / 32)];
+            let mut w2_host = Vec::with_capacity(n_routed_experts * h * (il / 2));
+            let mut s2_host = Vec::with_capacity(n_routed_experts * h * (il / 32));
 
-        let full_inter = cfg.moe_intermediate_size;
-        for e in 0..n_routed_experts {
-            let ep = format!("{}.ffn.experts.{}", prefix, e);
-            let w1_stride = il * (h / 2);
-            let s1_stride = il * (h / 32);
-            store.read_rows_into(
-                &format!("{}.w1.weight", ep),
-                h / 2,
-                i0,
-                il,
-                &mut w1_host[e * w1_stride..(e + 1) * w1_stride],
-            )?;
-            store.read_rows_into(
-                &format!("{}.w1.scale", ep),
-                h / 32,
-                i0,
-                il,
-                &mut s1_host[e * s1_stride..(e + 1) * s1_stride],
-            )?;
-            store.read_rows_into(
-                &format!("{}.w3.weight", ep),
-                h / 2,
-                i0,
-                il,
-                &mut w3_host[e * w1_stride..(e + 1) * w1_stride],
-            )?;
-            store.read_rows_into(
-                &format!("{}.w3.scale", ep),
-                h / 32,
-                i0,
-                il,
-                &mut s3_host[e * s1_stride..(e + 1) * s1_stride],
-            )?;
+            let full_inter = cfg.moe_intermediate_size;
+            for e in 0..n_routed_experts {
+                let ep = format!("{}.ffn.experts.{}", prefix, e);
+                let w1_stride = il * (h / 2);
+                let s1_stride = il * (h / 32);
+                store.read_rows_into(
+                    &format!("{}.w1.weight", ep),
+                    h / 2,
+                    i0,
+                    il,
+                    &mut w1_host[e * w1_stride..(e + 1) * w1_stride],
+                )?;
+                store.read_rows_into(
+                    &format!("{}.w1.scale", ep),
+                    h / 32,
+                    i0,
+                    il,
+                    &mut s1_host[e * s1_stride..(e + 1) * s1_stride],
+                )?;
+                store.read_rows_into(
+                    &format!("{}.w3.weight", ep),
+                    h / 2,
+                    i0,
+                    il,
+                    &mut w3_host[e * w1_stride..(e + 1) * w1_stride],
+                )?;
+                store.read_rows_into(
+                    &format!("{}.w3.scale", ep),
+                    h / 32,
+                    i0,
+                    il,
+                    &mut s3_host[e * s1_stride..(e + 1) * s1_stride],
+                )?;
 
-            let b_w2 = store.read_bytes(&format!("{}.w2.weight", ep))?;
-            let b_s2 = store.read_bytes(&format!("{}.w2.scale", ep))?;
-            if layout.tp_size == 1 {
-                w2_host.extend_from_slice(&b_w2);
-                s2_host.extend_from_slice(&b_s2);
-            } else {
-                w2_host.extend_from_slice(&slice_cols(&b_w2, h, full_inter / 2, i0 / 2, il / 2));
-                s2_host.extend_from_slice(&slice_cols(&b_s2, h, full_inter / 32, i0 / 32, il / 32));
+                let b_w2 = store.read_bytes(&format!("{}.w2.weight", ep))?;
+                let b_s2 = store.read_bytes(&format!("{}.w2.scale", ep))?;
+                if layout.tp_size == 1 {
+                    w2_host.extend_from_slice(&b_w2);
+                    s2_host.extend_from_slice(&b_s2);
+                } else {
+                    w2_host.extend_from_slice(&slice_cols(&b_w2, h, full_inter / 2, i0 / 2, il / 2));
+                    s2_host.extend_from_slice(&slice_cols(&b_s2, h, full_inter / 32, i0 / 32, il / 32));
+                }
             }
-        }
 
-        let sh_w1 = DsFp8Weight::load_row_shard(store, &format!("{}.ffn.shared_experts.w1", prefix), i0, il)?;
-        let sh_w3 = DsFp8Weight::load_row_shard(store, &format!("{}.ffn.shared_experts.w3", prefix), i0, il)?;
-        let sh_w2 = DsFp8Weight::load_col_shard(store, &format!("{}.ffn.shared_experts.w2", prefix), i0, il)?;
+            (
+                upload_bytes(&w1_host),
+                upload_bytes(&s1_host),
+                upload_bytes(&w3_host),
+                upload_bytes(&s3_host),
+                upload_bytes(&w2_host),
+                upload_bytes(&s2_host),
+                DsFp8Weight::load_row_shard(store, &format!("{}.ffn.shared_experts.w1", prefix), i0, il)?,
+                DsFp8Weight::load_row_shard(store, &format!("{}.ffn.shared_experts.w3", prefix), i0, il)?,
+                DsFp8Weight::load_col_shard(store, &format!("{}.ffn.shared_experts.w2", prefix), i0, il)?,
+            )
+        };
 
         Ok(Self {
             layer_id,
@@ -472,12 +518,12 @@ impl DsLayerWeights {
             engram,
             gate_w,
             gate_bias,
-            w1_all: upload_bytes(&w1_host),
-            s1_all: upload_bytes(&s1_host),
-            w3_all: upload_bytes(&w3_host),
-            s3_all: upload_bytes(&s3_host),
-            w2_all: upload_bytes(&w2_host),
-            s2_all: upload_bytes(&s2_host),
+            w1_all,
+            s1_all,
+            w3_all,
+            s3_all,
+            w2_all,
+            s2_all,
             sh_w1,
             sh_w3,
             sh_w2,
@@ -654,8 +700,13 @@ impl DeepSeekV41Runner {
         };
         let head_w = if load_embed_and_head && store.has("head.weight") {
             let hb = store.read_bytes("head.weight")?;
-            let hs = slice_rows(&hb, cfg.hidden_size * 2, layout.vocab_start, layout.vocab_local);
-            Some(upload_bytes(&hs))
+            let meta = store.meta("head.weight")?;
+            if meta.shape[0] == layout.vocab_local {
+                Some(upload_bytes(&hb))
+            } else {
+                let hs = slice_rows(&hb, cfg.hidden_size * 2, layout.vocab_start, layout.vocab_local);
+                Some(upload_bytes(&hs))
+            }
         } else {
             None
         };
@@ -1913,7 +1964,12 @@ impl DSparkDrafter {
         let final_norm = upload_bytes(&store.read_bytes(&format!("mtp.{}.norm.weight", last))?);
         let markov_embed = upload_bytes(&store.read_bytes(&format!("mtp.{}.markov_head.embed.weight", last))?);
         let mh_all = store.read_bytes(&format!("mtp.{}.markov_head.head.weight", last))?;
-        let mh_shard = slice_rows(&mh_all, cfg.dspark_markov_rank * 2, layout.vocab_start, layout.vocab_local);
+        let mh_meta = store.meta(&format!("mtp.{}.markov_head.head.weight", last))?;
+        let mh_shard = if mh_meta.shape[0] == layout.vocab_local {
+            mh_all
+        } else {
+            slice_rows(&mh_all, cfg.dspark_markov_rank * 2, layout.vocab_start, layout.vocab_local)
+        };
         let conf_proj = upload_bytes(&store.read_bytes(&format!("mtp.{}.confidence_head.proj.weight", last))?);
 
         Ok(Self {

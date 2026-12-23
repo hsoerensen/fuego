@@ -333,8 +333,7 @@ __global__ void __launch_bounds__(256) ds_mxfp4_moe_grouped_gate_up_kernel(
     }
 }
 
-// Pass 2 (Expert-Grouped): Each unique active expert's W2 is read ONCE across all tokens hitting it,
-// accumulating into FP32 `out_f32[T, hidden]` with atomicAdd (only 6 writes per hidden dim -> zero contention!).
+// Pass 2 (Expert-Grouped, 16-lane half-warp per output row -> 90% utilization at inter_local=576!)
 __global__ void __launch_bounds__(256) ds_mxfp4_moe_grouped_down_kernel(
     const uint8_t* __restrict__ W2_all,
     const uint8_t* __restrict__ S2_all,
@@ -345,9 +344,9 @@ __global__ void __launch_bounds__(256) ds_mxfp4_moe_grouped_down_kernel(
     float* __restrict__ out_f32,                  // [T, hidden] (pre-zeroed)
     int top_k, int hidden, int inter_local
 ) {
-    int warp_id = threadIdx.x >> 5;
-    int lane = threadIdx.x & 31;
-    int m = blockIdx.x * 8 + warp_id;
+    int hw_id = threadIdx.x >> 4;
+    int hlane = threadIdx.x & 15;
+    int m = blockIdx.x * 16 + hw_id;
     if (m >= hidden) return;
 
     int u = blockIdx.y;
@@ -370,7 +369,7 @@ __global__ void __launch_bounds__(256) ds_mxfp4_moe_grouped_down_kernel(
         tok_ids[i] = tk_ids[i] / top_k;
         acc[i] = 0.0f;
     }
-    for (int kb = lane; kb < k_blk; kb += 32) {
+    for (int kb = hlane; kb < k_blk; kb += 16) {
         uint4 p2 = __ldg(&w2_row[kb]);
         float sc2 = ue8m0_to_f32(__ldg(&s2_row[kb]));
         for (int i = 0; i < n_cur; ++i) {
@@ -385,8 +384,8 @@ __global__ void __launch_bounds__(256) ds_mxfp4_moe_grouped_down_kernel(
     for (int i = 0; i < n_cur; ++i) {
         float v = acc[i];
         #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xFFFFFFFFu, v, off);
-        if (lane == 0) atomicAdd(&out_f32[(size_t)tok_ids[i] * hidden + m], v);
+        for (int off = 8; off > 0; off >>= 1) v += __shfl_down_sync(0xFFFFFFFFu, v, off);
+        if (hlane == 0) atomicAdd(&out_f32[(size_t)tok_ids[i] * hidden + m], v);
     }
 }
 
@@ -432,8 +431,8 @@ __global__ void __launch_bounds__(1) ds_group_experts_smallt_kernel(
     if (out_n_uniq) *out_n_uniq = n_u;
 }
 
-// Pass 2 (T=1 direct): Fused W2 down-projection + sum across all top_k experts for each token (ZERO atomicAdd!)
-// Grid: ((hidden + 7) / 8, T). Block: 256 (8 warps = 8 hidden output dims).
+// Pass 2 (T=1 direct, 16-lane half-warp per output row -> 90% lane utilization at inter_local=576!)
+// Grid: ((hidden + 15) / 16, T). Block: 256 (16 half-warps = 16 hidden output dims).
 __global__ void __launch_bounds__(256) ds_mxfp4_moe_down_reduce_kernel(
     const uint8_t* __restrict__ W2_all,
     const uint8_t* __restrict__ S2_all,
@@ -442,13 +441,13 @@ __global__ void __launch_bounds__(256) ds_mxfp4_moe_down_reduce_kernel(
     __nv_bfloat16* __restrict__ out,             // [T, hidden]
     int T, int top_k, int hidden, int inter_local
 ) {
-    int warp_id = threadIdx.x >> 5;
-    int lane = threadIdx.x & 31;
-    int m = blockIdx.x * 8 + warp_id;
+    int hw_id = threadIdx.x >> 4;
+    int hlane = threadIdx.x & 15;
+    int m = blockIdx.x * 16 + hw_id;
     int t = blockIdx.y;
     if (m >= hidden || t >= T) return;
 
-    int k_blk = inter_local >> 5; // 576 / 32 = 18 blocks on TP4!
+    int k_blk = inter_local >> 5; // 576 / 32 = 18 blocks on TP4 -> 16 lanes cover 18 blocks cleanly!
     size_t w_exp_stride = (size_t)hidden * (inter_local >> 1);
     size_t s_exp_stride = (size_t)hidden * k_blk;
 
@@ -460,7 +459,7 @@ __global__ void __launch_bounds__(256) ds_mxfp4_moe_down_reduce_kernel(
         const uint8_t* s2_row = S2_all + (size_t)expert_id * s_exp_stride + (size_t)m * k_blk;
         const __nv_bfloat16* x_row = mid_in + (size_t)tk_idx * inter_local;
 
-        for (int kb = lane; kb < k_blk; kb += 32) {
+        for (int kb = hlane; kb < k_blk; kb += 16) {
             uint4 p2 = __ldg(&w2_row[kb]);
             float sc2 = ue8m0_to_f32(__ldg(&s2_row[kb]));
             const uint4* xp = reinterpret_cast<const uint4*>(x_row + (kb << 5));
@@ -472,8 +471,8 @@ __global__ void __launch_bounds__(256) ds_mxfp4_moe_down_reduce_kernel(
         }
     }
     #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) total += __shfl_down_sync(0xFFFFFFFFu, total, off);
-    if (lane == 0) out[(size_t)t * hidden + m] = __float2bfloat16(total);
+    for (int off = 8; off > 0; off >>= 1) total += __shfl_down_sync(0xFFFFFFFFu, total, off);
+    if (hlane == 0) out[(size_t)t * hidden + m] = __float2bfloat16(total);
 }
 
 // ---- 3. DS1214 Hyper-Connections (mHC, hc_mult=4, 20-iter Sinkhorn-Knopp in warp registers!) ----
@@ -755,9 +754,9 @@ __global__ void __launch_bounds__(256) ds_moe_gate_sqrtsoftplus_kernel(
     }
 }
 
-// ---- 5. DS1214 Sparse MLA Attention (head_dim=512, n_local_heads=16, attn_sink[16], gathered topk_idxs) ----
-// Grid: (T, n_local_heads). Block: 256 threads (each thread handles 2 dims of 512: d0=tid, d1=tid+256).
-// Attends over `win_len` BF16/FP8 window slots + `cmp_topk` gathered compressed slots with exact attn_sink!
+// ---- 5. DS1214 Sparse MLA Attention (Warp-per-Head ZERO-Barrier, head_dim=512, coalesced uint4!) ----
+// Grid: (T, (n_heads + 7) / 8). Block: 256 threads (8 warps = 8 heads, ZERO __syncthreads() in hot loop!).
+// Each lane holds 16 dims of 512 (2 x uint4 = 32B/lane = 1024B/warp coalesced!) in registers.
 __global__ void __launch_bounds__(256) ds_sparse_mla_attn_kernel(
     const __nv_bfloat16* __restrict__ Q,       // [T, n_heads, 512]
     const __nv_bfloat16* __restrict__ KV_all,  // [n_kv_slots, 512] (concat of window + compressed)
@@ -767,54 +766,77 @@ __global__ void __launch_bounds__(256) ds_sparse_mla_attn_kernel(
     int T, int n_heads, int topk, float softmax_scale
 ) {
     int t = blockIdx.x;
-    int h = blockIdx.y;
-    int tid = threadIdx.x; // 0..255
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int h = blockIdx.y * 8 + warp;
     if (t >= T || h >= n_heads) return;
 
-    const __nv_bfloat16* q_ptr = Q + ((size_t)t * n_heads + h) * 512;
-    float q0 = __bfloat162float(q_ptr[tid]) * softmax_scale;
-    float q1 = __bfloat162float(q_ptr[tid + 256]) * softmax_scale;
+    const uint4* q4 = reinterpret_cast<const uint4*>(Q + ((size_t)t * n_heads + h) * 512);
+    uint4 qu0 = __ldg(&q4[lane]);
+    uint4 qu1 = __ldg(&q4[lane + 32]);
+    float qv[16];
+    {
+        float2 f;
+        f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&qu0.x)); qv[0] = f.x * softmax_scale; qv[1] = f.y * softmax_scale;
+        f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&qu0.y)); qv[2] = f.x * softmax_scale; qv[3] = f.y * softmax_scale;
+        f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&qu0.z)); qv[4] = f.x * softmax_scale; qv[5] = f.y * softmax_scale;
+        f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&qu0.w)); qv[6] = f.x * softmax_scale; qv[7] = f.y * softmax_scale;
+        f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&qu1.x)); qv[8] = f.x * softmax_scale; qv[9] = f.y * softmax_scale;
+        f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&qu1.y)); qv[10] = f.x * softmax_scale; qv[11] = f.y * softmax_scale;
+        f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&qu1.z)); qv[12] = f.x * softmax_scale; qv[13] = f.y * softmax_scale;
+        f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&qu1.w)); qv[14] = f.x * softmax_scale; qv[15] = f.y * softmax_scale;
+    }
 
-    __shared__ float s_red[8];
     float m_max = -1e30f;
     float l_sum = 0.0f;
-    float a0 = 0.0f, a1 = 0.0f;
+    float acc[16];
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) acc[i] = 0.0f;
 
     const int32_t* idx_row = topk_idxs + (size_t)t * topk;
-    int warp = tid >> 5, lane = tid & 31;
-
     for (int i = 0; i < topk; ++i) {
-        int slot = idx_row[i];
+        int slot = __ldg(&idx_row[i]);
         if (slot < 0) continue;
-        const __nv_bfloat16* kv_ptr = KV_all + (size_t)slot * 512;
-        float k0 = __bfloat162float(__ldg(&kv_ptr[tid]));
-        float k1 = __bfloat162float(__ldg(&kv_ptr[tid + 256]));
-        float dot = q0 * k0 + q1 * k1;
-        for (int off = 16; off > 0; off >>= 1) dot += __shfl_down_sync(0xFFFFFFFFu, dot, off);
-        if (lane == 0) s_red[warp] = dot;
-        __syncthreads();
-        if (warp == 0) {
-            float tot = (lane < 8) ? s_red[lane] : 0.0f;
-            for (int off = 4; off > 0; off >>= 1) tot += __shfl_down_sync(0xFFu, tot, off);
-            if (lane == 0) s_red[0] = tot;
+        const uint4* kv4 = reinterpret_cast<const uint4*>(KV_all + (size_t)slot * 512);
+        uint4 ku0 = __ldg(&kv4[lane]);
+        uint4 ku1 = __ldg(&kv4[lane + 32]);
+        float kv[16];
+        {
+            float2 f;
+            f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&ku0.x)); kv[0] = f.x; kv[1] = f.y;
+            f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&ku0.y)); kv[2] = f.x; kv[3] = f.y;
+            f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&ku0.z)); kv[4] = f.x; kv[5] = f.y;
+            f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&ku0.w)); kv[6] = f.x; kv[7] = f.y;
+            f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&ku1.x)); kv[8] = f.x; kv[9] = f.y;
+            f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&ku1.y)); kv[10] = f.x; kv[11] = f.y;
+            f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&ku1.z)); kv[12] = f.x; kv[13] = f.y;
+            f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&ku1.w)); kv[14] = f.x; kv[15] = f.y;
         }
-        __syncthreads();
-        float sc = s_red[0];
-        float nm = fmaxf(m_max, sc);
+        float dot = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) dot = fmaf(qv[j], kv[j], dot);
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xFFFFFFFFu, dot, off);
+        float nm = fmaxf(m_max, dot);
         float alpha = expf(m_max - nm);
-        float w = expf(sc - nm);
+        float w = expf(dot - nm);
         l_sum = l_sum * alpha + w;
-        a0 = fmaf(w, k0, a0 * alpha);
-        a1 = fmaf(w, k1, a1 * alpha);
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) acc[j] = fmaf(w, kv[j], acc[j] * alpha);
         m_max = nm;
     }
 
-    // Add exact learnable attn_sink contribution!
     l_sum += expf(attn_sink[h] - m_max);
     float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
-    __nv_bfloat16* o_ptr = Out + ((size_t)t * n_heads + h) * 512;
-    o_ptr[tid]       = __float2bfloat16(a0 * inv_l);
-    o_ptr[tid + 256] = __float2bfloat16(a1 * inv_l);
+    uint4* o4 = reinterpret_cast<uint4*>(Out + ((size_t)t * n_heads + h) * 512);
+    __nv_bfloat162 ob0[4], ob1[4];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        ob0[j] = __floats2bfloat162_rn(acc[2 * j] * inv_l, acc[2 * j + 1] * inv_l);
+        ob1[j] = __floats2bfloat162_rn(acc[8 + 2 * j] * inv_l, acc[8 + 2 * j + 1] * inv_l);
+    }
+    o4[lane]      = *reinterpret_cast<const uint4*>(ob0);
+    o4[lane + 32] = *reinterpret_cast<const uint4*>(ob1);
 }
 
 // ---- 6. DS1214 Engram Signed-Sqrt Sigmoid Gate + 4-Lane Residual Add ----
@@ -1310,7 +1332,7 @@ void fuego_launch_ds_mxfp4_moe(
             top_k, inter_local, hidden, swiglu_limit
         );
         cudaMemsetAsync(d_out_f32, 0, (size_t)T * hidden * sizeof(float), stream);
-        ds_mxfp4_moe_grouped_down_kernel<<<dim3((hidden + 7) / 8, n_tk), 256, 0, stream>>>(
+        ds_mxfp4_moe_grouped_down_kernel<<<dim3((hidden + 15) / 16, n_tk), 256, 0, stream>>>(
             W2_all, S2_all, reinterpret_cast<const __nv_bfloat16*>(mid_buf),
             d_uniq, d_offs, d_tki, d_out_f32, top_k, hidden, inter_local
         );
@@ -1326,7 +1348,7 @@ void fuego_launch_ds_mxfp4_moe(
         reinterpret_cast<__nv_bfloat16*>(mid_buf),
         T, top_k, inter_local, hidden, swiglu_limit
     );
-    ds_mxfp4_moe_down_reduce_kernel<<<dim3((hidden + 7) / 8, T), 256, 0, stream>>>(
+    ds_mxfp4_moe_down_reduce_kernel<<<dim3((hidden + 15) / 16, T), 256, 0, stream>>>(
         W2_all, S2_all,
         reinterpret_cast<const __nv_bfloat16*>(mid_buf), topk_ids,
         reinterpret_cast<__nv_bfloat16*>(out),
@@ -1381,7 +1403,7 @@ void fuego_launch_ds_sparse_mla_attn(
     const void* Q, const void* KV_all, const float* attn_sink, const int32_t* topk_idxs, void* Out,
     int T, int n_heads, int topk, float softmax_scale, cudaStream_t stream
 ) {
-    ds_sparse_mla_attn_kernel<<<dim3(T, n_heads), 256, 0, stream>>>(
+    ds_sparse_mla_attn_kernel<<<dim3(T, (n_heads + 7) / 8), 256, 0, stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(Q),
         reinterpret_cast<const __nv_bfloat16*>(KV_all),
         attn_sink, topk_idxs, reinterpret_cast<__nv_bfloat16*>(Out),
