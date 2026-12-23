@@ -1037,9 +1037,76 @@ __global__ void __launch_bounds__(256) ds_grouped_wo_a_fp8_kernel(
     if (lane == 0) Out[((size_t)t * n_groups + g) * o_lora_rank + r] = __float2bfloat16(acc);
 }
 
-// ---- 10. General BF16 GEMV/GEMM (FP32 or BF16 output) for Router, Head, Compressor, Indexer ----
-// W: [M, K] bf16, X: [T, K] bf16, Y: [T, M] f32 (if out_f32 != 0) or bf16 (if out_bf16 != 0).
-__global__ void __launch_bounds__(256) ds_bf16_linear_kernel(
+// ---- 10. General BF16 GEMV/GEMM (4 rows/warp for T=1; W-reusing multi-T for T=2..8!) ----
+// Cuts lm_head verify DRAM reads by 6x (reads 331 MB head.weight ONCE across all 6 verify tokens!).
+__global__ void __launch_bounds__(256) ds_bf16_linear_t1_kernel(
+    const __nv_bfloat16* __restrict__ W,
+    const __nv_bfloat16* __restrict__ X,
+    float* __restrict__ Y_f32,
+    __nv_bfloat16* __restrict__ Y_bf16,
+    int M, int K, float scale
+) {
+    int warp_id = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int m0 = (blockIdx.x * 8 + warp_id) * 4;
+    if (m0 >= M) return;
+
+    int n8 = K >> 3;
+    const uint4* w0 = reinterpret_cast<const uint4*>(W + (size_t)(m0 + 0) * K);
+    const uint4* w1 = reinterpret_cast<const uint4*>(W + (size_t)(m0 + 1) * K);
+    const uint4* w2 = reinterpret_cast<const uint4*>(W + (size_t)(m0 + 2) * K);
+    const uint4* w3 = reinterpret_cast<const uint4*>(W + (size_t)(m0 + 3) * K);
+    const uint4* x4 = reinterpret_cast<const uint4*>(X);
+
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    for (int vi = lane; vi < n8; vi += 32) {
+        uint4 xu = __ldg(&x4[vi]);
+        float2 x0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xu.x));
+        float2 x1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xu.y));
+        float2 x2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xu.z));
+        float2 x3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xu.w));
+
+        #define DOT_ROW(WP, ACC) do { \
+            uint4 wu = __ldg(&(WP)[vi]); \
+            float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wu.x)); \
+            float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wu.y)); \
+            float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wu.z)); \
+            float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wu.w)); \
+            ACC = fmaf(f0.x, x0.x, fmaf(f0.y, x0.y, fmaf(f1.x, x1.x, fmaf(f1.y, x1.y, \
+                  fmaf(f2.x, x2.x, fmaf(f2.y, x2.y, fmaf(f3.x, x3.x, fmaf(f3.y, x3.y, ACC)))))))); \
+        } while (0)
+
+        DOT_ROW(w0, a0);
+        if (m0 + 1 < M) { DOT_ROW(w1, a1); }
+        if (m0 + 2 < M) { DOT_ROW(w2, a2); }
+        if (m0 + 3 < M) { DOT_ROW(w3, a3); }
+        #undef DOT_ROW
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        a0 += __shfl_down_sync(0xFFFFFFFFu, a0, off);
+        a1 += __shfl_down_sync(0xFFFFFFFFu, a1, off);
+        a2 += __shfl_down_sync(0xFFFFFFFFu, a2, off);
+        a3 += __shfl_down_sync(0xFFFFFFFFu, a3, off);
+    }
+    if (lane == 0) {
+        a0 *= scale; a1 *= scale; a2 *= scale; a3 *= scale;
+        if (Y_f32) {
+            Y_f32[m0] = a0;
+            if (m0 + 1 < M) Y_f32[m0 + 1] = a1;
+            if (m0 + 2 < M) Y_f32[m0 + 2] = a2;
+            if (m0 + 3 < M) Y_f32[m0 + 3] = a3;
+        }
+        if (Y_bf16) {
+            Y_bf16[m0] = __float2bfloat16(a0);
+            if (m0 + 1 < M) Y_bf16[m0 + 1] = __float2bfloat16(a1);
+            if (m0 + 2 < M) Y_bf16[m0 + 2] = __float2bfloat16(a2);
+            if (m0 + 3 < M) Y_bf16[m0 + 3] = __float2bfloat16(a3);
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256) ds_bf16_linear_smallt_kernel(
     const __nv_bfloat16* __restrict__ W,
     const __nv_bfloat16* __restrict__ X,
     float* __restrict__ Y_f32,
@@ -1049,30 +1116,41 @@ __global__ void __launch_bounds__(256) ds_bf16_linear_kernel(
     int warp_id = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
     int m = blockIdx.x * 8 + warp_id;
-    int t = blockIdx.y;
-    if (m >= M || t >= T) return;
+    if (m >= M) return;
 
     int n8 = K >> 3;
     const uint4* w4 = reinterpret_cast<const uint4*>(W + (size_t)m * K);
-    const uint4* x4 = reinterpret_cast<const uint4*>(X + (size_t)t * K);
-    float acc = 0.0f;
+    float acc[8];
+    #pragma unroll
+    for (int t = 0; t < 8; ++t) acc[t] = 0.0f;
+
     for (int vi = lane; vi < n8; vi += 32) {
         uint4 wu = __ldg(&w4[vi]);
-        uint4 xu = __ldg(&x4[vi]);
-        const __nv_bfloat162* wb = reinterpret_cast<const __nv_bfloat162*>(&wu);
-        const __nv_bfloat162* xb = reinterpret_cast<const __nv_bfloat162*>(&xu);
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            float2 wf = __bfloat1622float2(wb[j]);
-            float2 xf = __bfloat1622float2(xb[j]);
-            acc = fmaf(wf.x, xf.x, fmaf(wf.y, xf.y, acc));
+        float2 w0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wu.x));
+        float2 w1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wu.y));
+        float2 w2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wu.z));
+        float2 w3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wu.w));
+        for (int t = 0; t < T; ++t) {
+            uint4 xu = __ldg(&reinterpret_cast<const uint4*>(X + (size_t)t * K)[vi]);
+            float2 x0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xu.x));
+            float2 x1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xu.y));
+            float2 x2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xu.z));
+            float2 x3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xu.w));
+            float a = acc[t];
+            a = fmaf(w0.x, x0.x, fmaf(w0.y, x0.y, fmaf(w1.x, x1.x, fmaf(w1.y, x1.y,
+                fmaf(w2.x, x2.x, fmaf(w2.y, x2.y, fmaf(w3.x, x3.x, fmaf(w3.y, x3.y, a))))))));
+            acc[t] = a;
         }
     }
-    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
-    if (lane == 0) {
-        acc *= scale;
-        if (Y_f32) Y_f32[(size_t)t * M + m] = acc;
-        if (Y_bf16) Y_bf16[(size_t)t * M + m] = __float2bfloat16(acc);
+    for (int t = 0; t < T; ++t) {
+        float v = acc[t];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xFFFFFFFFu, v, off);
+        if (lane == 0) {
+            v *= scale;
+            if (Y_f32) Y_f32[(size_t)t * M + m] = v;
+            if (Y_bf16) Y_bf16[(size_t)t * M + m] = __float2bfloat16(v);
+        }
     }
 }
 
@@ -1464,12 +1542,27 @@ void fuego_launch_ds_bf16_linear(
     const void* W, const void* X, float* Y_f32, void* Y_bf16,
     int M, int K, int T, float scale, cudaStream_t stream
 ) {
-    ds_bf16_linear_kernel<<<dim3((M + 7) / 8, T), 256, 0, stream>>>(
-        reinterpret_cast<const __nv_bfloat16*>(W),
-        reinterpret_cast<const __nv_bfloat16*>(X),
-        Y_f32, reinterpret_cast<__nv_bfloat16*>(Y_bf16),
-        M, K, T, scale
-    );
+    if (T == 1) {
+        ds_bf16_linear_t1_kernel<<<(M + 31) / 32, 256, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(W),
+            reinterpret_cast<const __nv_bfloat16*>(X),
+            Y_f32, reinterpret_cast<__nv_bfloat16*>(Y_bf16),
+            M, K, scale
+        );
+    } else {
+        int off = 0;
+        while (off < T) {
+            int tc = min(8, T - off);
+            ds_bf16_linear_smallt_kernel<<<(M + 7) / 8, 256, 0, stream>>>(
+                reinterpret_cast<const __nv_bfloat16*>(W),
+                reinterpret_cast<const __nv_bfloat16*>(X) + (size_t)off * K,
+                Y_f32 ? (Y_f32 + (size_t)off * M) : nullptr,
+                Y_bf16 ? (reinterpret_cast<__nv_bfloat16*>(Y_bf16) + (size_t)off * M) : nullptr,
+                M, K, tc, scale
+            );
+            off += tc;
+        }
+    }
 }
 
 void fuego_launch_ds_clamped_swiglu(
