@@ -847,12 +847,6 @@ impl DeepSeekV41Runner {
         let hc_dim = (self.cfg.hc_mult * h_dim) as i32;
         let stream = self.stream;
 
-        // Upload pos_ids [start_pos .. start_pos + t]
-        let pos_ids: Vec<i32> = (start_pos..start_pos + t).map(|p| p as i32).collect();
-        self.scratch.pos_ids_dev.copy_from_slice(unsafe {
-            std::slice::from_raw_parts(pos_ids.as_ptr() as *const u8, pos_ids.len() * 4)
-        });
-
         let layer = &self.layers[idx];
         let kv_st = &self.kv_states[idx];
         let compress_ratio = layer.compress_ratio;
@@ -1012,7 +1006,7 @@ impl DeepSeekV41Runner {
             }
         }
 
-        // Build exact window topk_idxs matching `model.py:get_window_topk_idxs`
+        // Build exact causal sliding-window topk_idxs (handles multi-token verify T>1 with start_pos>0 cleanly!)
         let win_kv_slots = if start_pos == 0 { t } else { win };
         let win_topk = if start_pos == 0 { t.min(win) } else { win };
         let mut win_idxs = vec![-1i32; t * win_topk];
@@ -1025,16 +1019,26 @@ impl DeepSeekV41Runner {
                 }
             }
         } else {
+            // Each ring slot `s` currently holds the most recent token written to `s` in `0..=last_end`.
+            // Query `qi` at `q_pos = start_pos + qi` may ONLY attend to slots whose token position `<= q_pos`!
+            let last_end = start_pos + t - 1;
             for qi in 0..t {
-                let p = start_pos + qi;
-                let oldest = p % win + 1;
+                let q_pos = start_pos + qi;
+                let oldest = q_pos % win + 1;
                 let mut col = 0;
-                for s in oldest..win {
-                    win_idxs[qi * win_topk + col] = if s <= p { s as i32 } else { -1 };
-                    col += 1;
-                }
-                for s in 0..oldest {
-                    win_idxs[qi * win_topk + col] = if s <= p { s as i32 } else { -1 };
+                for s in (oldest..win).chain(0..oldest) {
+                    let slot_pos = if s <= last_end {
+                        // Largest p <= last_end with p % win == s
+                        let rem = last_end % win;
+                        if s <= rem { last_end - (rem - s) } else { last_end - rem - (win - s) }
+                    } else {
+                        usize::MAX
+                    };
+                    win_idxs[qi * win_topk + col] = if slot_pos <= q_pos && q_pos - slot_pos < win {
+                        s as i32
+                    } else {
+                        -1
+                    };
                     col += 1;
                 }
             }
@@ -1468,10 +1472,15 @@ impl DeepSeekV41Runner {
             }
         }
 
-        // Upload combined_idxs & run Sparse MLA Attention + inverse RoPE + act_quant + grouped wo_a + wo_b!
-        self.scratch.topk_idxs_dev.copy_from_slice(unsafe {
-            std::slice::from_raw_parts(combined_idxs.as_ptr() as *const u8, combined_idxs.len() * 4)
-        });
+        // Upload combined_idxs asynchronously (no host-device sync stall!)
+        unsafe {
+            spark_cuda_memcpy_h2d_async(
+                self.scratch.topk_idxs_dev.ptr,
+                combined_idxs.as_ptr() as *const c_void,
+                combined_idxs.len() * 4,
+                stream,
+            );
+        }
         let softmax_scale = (head_dim as f32).powf(-0.5);
         let group_in = (self.cfg.num_attention_heads / self.cfg.o_groups) * head_dim; // 8 * 512 = 4096
         let (cos_p, sin_p) = if compress_ratio > 0 {
@@ -1707,9 +1716,21 @@ impl DeepSeekV41Runner {
         for ti in 0..t {
             init_pre[ti * self.cfg.hc_mult] = 1.0;
         }
-        self.scratch.pre_mix.copy_from_slice(unsafe {
-            std::slice::from_raw_parts(init_pre.as_ptr() as *const u8, init_pre.len() * 4)
-        });
+        let pos_ids: Vec<i32> = (start_pos..start_pos + t).map(|p| p as i32).collect();
+        unsafe {
+            spark_cuda_memcpy_h2d_async(
+                self.scratch.pre_mix.ptr,
+                init_pre.as_ptr() as *const c_void,
+                init_pre.len() * 4,
+                stream,
+            );
+            spark_cuda_memcpy_h2d_async(
+                self.scratch.pos_ids_dev.ptr,
+                pos_ids.as_ptr() as *const c_void,
+                pos_ids.len() * 4,
+                stream,
+            );
+        }
 
         let mut shared = DsSharedAttnState {
             compress_kv_ptr: std::ptr::null(),
