@@ -1,0 +1,1120 @@
+//! Production OpenAI-compatible HTTP/SSE server for DeepSeek-V4.1-Flash (DS1214) on 4 DGX Sparks
+//! (Switch 1-Hop Direct AND Switchless Ring 2-Hop):
+//! - `GET /health`, `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/completions`
+//! - True token-by-token SSE streaming (`stream: true`) + full JSON mode (`stream: false`)
+//! - Exact multi-turn Prefix KV Cache reuse (aligned to even ratio-2 Compressor boundary!)
+//! - Official DS1214 chat template + optional `<think>` mode + OpenAI `tools` prompt injection
+//! - DSpark 3-layer block-diffusion speculative decode with raw-logit confidence gating + copy-window
+
+use crate::server::{ChatCompletionReq, ChatMessage, CompletionReq, StreamItem, Timings};
+use axum::extract::State;
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use fuego_model::deepseek_v41::{DSparkDrafter, DeepSeekV41Runner};
+use fuego_rdma::{RdmaGroup, Topology};
+use serde::Serialize;
+use std::convert::Infallible;
+use std::sync::{mpsc, Arc};
+use std::time::Instant;
+use tokenizers::Tokenizer;
+use tokio_stream::wrappers::UnboundedReceiverStream;
+use tokio_stream::StreamExt;
+
+const DS_BOS: u32 = 0; // <｜begin▁of▁sentence｜>
+const DS_EOS: u32 = 1; // <｜end▁of▁sentence｜>
+const DS_USER: u32 = 128803; // <｜User｜>
+const DS_ASSISTANT: u32 = 128804; // <｜Assistant｜>
+const DS_THINK_START: u32 = 128821; // <think>
+const DS_THINK_END: u32 = 128822; // </think>
+
+const DS_MODEL_ID: &str = "deepseek-v4.1-flash";
+
+struct DsJob {
+    prompt_ids: Vec<u32>,
+    max_tokens: usize,
+    use_spec: bool,
+    stream_tx: Option<tokio::sync::mpsc::UnboundedSender<StreamItem>>,
+    reply_tx: Option<tokio::sync::oneshot::Sender<DsGenOut>>,
+}
+
+struct DsGenOut {
+    token_ids: Vec<u32>,
+    finish_reason: String,
+    timings: Timings,
+}
+
+#[derive(Clone)]
+struct DsAppState {
+    job_tx: mpsc::Sender<DsJob>,
+    tokenizer: Arc<Tokenizer>,
+    topo_label: String,
+}
+
+#[derive(Serialize)]
+struct Usage {
+    prompt_tokens: usize,
+    completion_tokens: usize,
+    total_tokens: usize,
+}
+
+#[derive(Serialize)]
+struct ChatChoiceMsg {
+    role: String,
+    content: String,
+}
+
+#[derive(Serialize)]
+struct ChatChoice {
+    index: usize,
+    message: ChatChoiceMsg,
+    finish_reason: String,
+}
+
+#[derive(Serialize)]
+struct ChatResp {
+    id: String,
+    object: String,
+    model: String,
+    choices: Vec<ChatChoice>,
+    usage: Usage,
+    timings: Timings,
+}
+
+#[derive(Serialize)]
+struct CompletionChoice {
+    index: usize,
+    text: String,
+    finish_reason: String,
+}
+
+#[derive(Serialize)]
+struct CompletionResp {
+    id: String,
+    object: String,
+    model: String,
+    choices: Vec<CompletionChoice>,
+    usage: Usage,
+    timings: Timings,
+}
+
+fn format_ds1214_chat(
+    tok: &Tokenizer,
+    messages: &[ChatMessage],
+    tools: &Option<Vec<serde_json::Value>>,
+    enable_thinking: bool,
+) -> Vec<u32> {
+    let mut ids = Vec::with_capacity(256);
+    ids.push(DS_BOS);
+
+    let mut sys_parts: Vec<String> = Vec::new();
+    for m in messages {
+        if m.role == "system" {
+            if let Some(ref c) = m.content {
+                if !c.is_empty() {
+                    sys_parts.push(c.clone());
+                }
+            }
+        }
+    }
+    if let Some(ref tlist) = tools {
+        if !tlist.is_empty() {
+            let tools_json = serde_json::to_string(tlist).unwrap_or_default();
+            sys_parts.push(format!(
+                "You have access to the following tools (JSON schema):\n{}\nWhen calling a tool, respond with a JSON object {{\"name\": ..., \"arguments\": ...}}.",
+                tools_json
+            ));
+        }
+    }
+    if !sys_parts.is_empty() {
+        let sys_text = sys_parts.join("\n\n");
+        if let Ok(enc) = tok.encode(sys_text, false) {
+            ids.extend_from_slice(enc.get_ids());
+        }
+    }
+
+    for m in messages {
+        let content = m.content.as_deref().unwrap_or("");
+        match m.role.as_str() {
+            "system" => {}
+            "user" | "tool" => {
+                ids.push(DS_USER);
+                if let Ok(enc) = tok.encode(content, false) {
+                    ids.extend_from_slice(enc.get_ids());
+                }
+            }
+            "assistant" => {
+                ids.push(DS_ASSISTANT);
+                ids.push(DS_THINK_END);
+                if let Ok(enc) = tok.encode(content, false) {
+                    ids.extend_from_slice(enc.get_ids());
+                }
+                ids.push(DS_EOS);
+            }
+            _ => {
+                ids.push(DS_USER);
+                if let Ok(enc) = tok.encode(content, false) {
+                    ids.extend_from_slice(enc.get_ids());
+                }
+            }
+        }
+    }
+
+    ids.push(DS_ASSISTANT);
+    if enable_thinking {
+        ids.push(DS_THINK_START);
+    } else {
+        ids.push(DS_THINK_END);
+    }
+    ids
+}
+
+fn rdma_bcast_bytes(grp: &mut RdmaGroup, data: &mut [u8], slot: usize) {
+    let use_1hop = fuego_model::tp::use_switch_1hop_uma(grp);
+    const MAX_CHUNK: usize = 4 * 1024 * 1024;
+    let mut off = 0usize;
+    while off < data.len() {
+        let end = (off + MAX_CHUNK).min(data.len());
+        if use_1hop {
+            grp.broadcast_bytes_1hop(0, &mut data[off..end], slot);
+        } else {
+            grp.broadcast_bytes(0, &mut data[off..end], slot);
+        }
+        // Barrier between chunks so root never overwrites a slot before peers finish reading!
+        if end < data.len() {
+            let _ = grp.allreduce_argmax_f32(0, 0.0, 6);
+        }
+        off = end;
+    }
+}
+
+/// Broadcast `(prompt_len, max_tokens, use_spec, reuse_len)` + `prompt_ids` from rank 0 to ranks 1..3.
+fn sync_job_header(
+    rdma: &mut RdmaGroup,
+    rank: usize,
+    prompt_ids: &mut Vec<u32>,
+    max_tokens: &mut usize,
+    use_spec: &mut bool,
+    reuse_len: &mut usize,
+) -> bool {
+    let mut hdr = [0u8; 16];
+    if rank == 0 {
+        hdr[0..4].copy_from_slice(&(prompt_ids.len() as u32).to_le_bytes());
+        hdr[4..8].copy_from_slice(&(*max_tokens as u32).to_le_bytes());
+        hdr[8..12].copy_from_slice(&(if *use_spec { 1u32 } else { 0u32 }).to_le_bytes());
+        hdr[12..16].copy_from_slice(&(*reuse_len as u32).to_le_bytes());
+    }
+    rdma_bcast_bytes(rdma, &mut hdr, 4);
+    let _ = rdma.allreduce_argmax_f32(0, 0.0, 6);
+    let plen = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+    if plen == 0 {
+        return false; // shutdown sentinel
+    }
+    *max_tokens = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
+    *use_spec = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) != 0;
+    *reuse_len = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]) as usize;
+
+    let mut pbytes = vec![0u8; plen * 4];
+    if rank == 0 {
+        for (i, &t) in prompt_ids.iter().enumerate() {
+            pbytes[i * 4..i * 4 + 4].copy_from_slice(&t.to_le_bytes());
+        }
+    }
+    rdma_bcast_bytes(rdma, &mut pbytes, 5);
+    // 12us all-rank barrier so slots 4/5 are 100% drained before Engram uses them during prefill!
+    let _ = rdma.allreduce_argmax_f32(0, 0.0, 6);
+    if rank != 0 {
+        prompt_ids.clear();
+        prompt_ids.reserve(plen);
+        for i in 0..plen {
+            prompt_ids.push(u32::from_le_bytes([
+                pbytes[i * 4],
+                pbytes[i * 4 + 1],
+                pbytes[i * 4 + 2],
+                pbytes[i * 4 + 3],
+            ]));
+        }
+    }
+    true
+}
+
+fn compute_even_prefix_reuse(
+    cached: &[u32],
+    snap_prompt: &[u32],
+    prompt: &[u32],
+    win: usize,
+    has_dspark: bool,
+) -> (usize, bool) {
+    // 1. Prefer exact prompt-end window_kv snapshot if prompt shares a substantial prefix (>= 16 tok)
+    //    with the snapshotted prompt (100% immune to sliding-window ring wrap from Turn 1 decode!).
+    if snap_prompt.len() >= 16 && prompt.len() > 16 {
+        let lim = (prompt.len() - 1).min(snap_prompt.len());
+        let mut n = 0usize;
+        while n < lim && snap_prompt[n] == prompt[n] {
+            n += 1;
+        }
+        n &= !1usize;
+        if n >= 16 && snap_prompt.len().saturating_sub(n) <= 2 {
+            if has_dspark && n > 0 && prompt.len() - n == 0 {
+                n = n.saturating_sub(2);
+            }
+            if n >= 16 {
+                return (n, true);
+            }
+        }
+    }
+    // 2. Otherwise reuse live KV ONLY if >= 16 tokens match AND the entire trailing sliding window
+    //    [n.saturating_sub(win)..n] is STILL unoverwritten in the ring buffer (cached.len() <= n + win
+    //    and cached.len().saturating_sub(win) <= n.saturating_sub(win) -> i.e. cached.len() <= n!).
+    if prompt.len() <= 16 || cached.is_empty() {
+        return (0, false);
+    }
+    let lim = (prompt.len() - 1).min(cached.len());
+    let mut n = 0usize;
+    while n < lim && cached[n] == prompt[n] {
+        n += 1;
+    }
+    n &= !1usize;
+    if n < 16 {
+        return (0, false);
+    }
+    // Ring-buffer safety: slots [n.saturating_sub(win)..n] are intact iff cached.len().saturating_sub(win) <= n.saturating_sub(win)
+    if cached.len().saturating_sub(win) > n.saturating_sub(win) {
+        return (0, false);
+    }
+    if has_dspark && n > 0 && prompt.len() - n == 0 {
+        n = n.saturating_sub(2);
+    }
+    if n >= 16 { (n, false) } else { (0, false) }
+}
+
+fn emit_tok(stream_tx: &Option<tokio::sync::mpsc::UnboundedSender<StreamItem>>, tok: u32) {
+    if let Some(ref tx) = stream_tx {
+        let _ = tx.send(StreamItem::Token(tok));
+    }
+}
+
+fn run_ds1214_worker_loop(
+    mut runner: DeepSeekV41Runner,
+    mut dspark: Option<DSparkDrafter>,
+    rank: usize,
+    topo_label: String,
+    job_rx: Option<mpsc::Receiver<DsJob>>,
+) {
+    let conf_thresh: f32 = std::env::var("FUEGO_DSPARK_CONF_THRESH")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(-0.45);
+    let enable_copy_ext = std::env::var("FUEGO_DSPARK_COPY").map(|v| v != "0").unwrap_or(true);
+    let enable_tree = std::env::var("FUEGO_TREE_DSPARK").map(|v| v != "0").unwrap_or(true);
+    let tree_margin: f32 = std::env::var("FUEGO_TREE_MARGIN")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(2.5);
+    let tree_max_nodes: usize = std::env::var("FUEGO_TREE_MAX_NODES")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(8);
+    let max_t_chunk = runner.scratch.max_t;
+    let mh_stride = runner.cfg.dspark_target_layer_ids.len() * runner.cfg.hidden_size * 2;
+    let win_size = runner.cfg.sliding_window;
+    let win_layer_bytes = win_size * runner.cfg.head_dim * 2;
+    let snap_backbone_win: Vec<fuego_kernels::DeviceBuf> = (0..runner.kv_states.len())
+        .map(|_| fuego_kernels::DeviceBuf::alloc_zeroed(win_layer_bytes))
+        .collect();
+    let snap_dspark_win: Vec<fuego_kernels::DeviceBuf> = dspark
+        .as_ref()
+        .map(|ds| (0..ds.kv_windows.len()).map(|_| fuego_kernels::DeviceBuf::alloc_zeroed(win_layer_bytes)).collect())
+        .unwrap_or_default();
+    let mut cached_tokens: Vec<u32> = Vec::new();
+    let mut snap_prompt_tokens: Vec<u32> = Vec::new();
+
+    loop {
+        let mut prompt_ids: Vec<u32> = Vec::new();
+        let mut max_tokens: usize = 256;
+        let mut use_spec: bool = true;
+        let mut reuse_len: usize = 0;
+        let mut restore_snap: bool = false;
+        let mut stream_tx = None;
+        let mut reply_tx = None;
+
+        if rank == 0 {
+            match job_rx.as_ref().unwrap().recv() {
+                Ok(job) => {
+                    let cap_p = runner.max_seq.saturating_sub(job.max_tokens.min(2048) + 16);
+                    prompt_ids = if job.prompt_ids.len() > cap_p {
+                        job.prompt_ids[job.prompt_ids.len() - cap_p..].to_vec()
+                    } else {
+                        job.prompt_ids
+                    };
+                    if prompt_ids.is_empty() {
+                        prompt_ids.push(DS_BOS);
+                    }
+                    max_tokens = job.max_tokens.max(1);
+                    use_spec = job.use_spec && dspark.is_some();
+                    let (rl, rsnap) = compute_even_prefix_reuse(
+                        &cached_tokens,
+                        &snap_prompt_tokens,
+                        &prompt_ids,
+                        win_size,
+                        dspark.is_some(),
+                    );
+                    reuse_len = rl;
+                    restore_snap = rsnap;
+                    stream_tx = job.stream_tx;
+                    reply_tx = job.reply_tx;
+                }
+                Err(_) => {
+                    if let Some(ref mut grp) = runner.rdma {
+                        let mut empty = Vec::new();
+                        let _ = sync_job_header(grp, 0, &mut empty, &mut max_tokens, &mut use_spec, &mut reuse_len);
+                    }
+                    break;
+                }
+            }
+        }
+
+        // Encode restore_snap in bit 31 of reuse_len for zero-extra-RDMA broadcast across ranks!
+        if rank == 0 && restore_snap {
+            reuse_len |= 1usize << 30;
+        }
+        if let Some(ref mut grp) = runner.rdma {
+            if !sync_job_header(grp, rank, &mut prompt_ids, &mut max_tokens, &mut use_spec, &mut reuse_len) {
+                break;
+            }
+        }
+        restore_snap = (reuse_len & (1usize << 30)) != 0;
+        reuse_len &= !(1usize << 30);
+
+        // 1. Prefill suffix [reuse_len..prompt_ids.len()] in <= max_t_chunk chunks!
+        let t_pf = Instant::now();
+        if restore_snap && reuse_len > 0 {
+            unsafe {
+                for (kv_st, snap) in runner.kv_states.iter().zip(snap_backbone_win.iter()) {
+                    fuego_kernels::spark_cuda_memcpy_d2d_async(kv_st.window_kv.ptr, snap.ptr, win_layer_bytes, runner.stream);
+                }
+                if let Some(ref ds) = dspark {
+                    for (kw, snap) in ds.kv_windows.iter().zip(snap_dspark_win.iter()) {
+                        fuego_kernels::spark_cuda_memcpy_d2d_async(kw.ptr, snap.ptr, win_layer_bytes, runner.stream);
+                    }
+                }
+            }
+        }
+        if reuse_len == 0 {
+            if let Some(ref mut eh) = runner.engram_hash {
+                eh.reset();
+            }
+        } else if let Some(ref mut eh) = runner.engram_hash {
+            eh.truncate(reuse_len);
+        }
+
+        let suffix = &prompt_ids[reuse_len..];
+        let mut off = 0usize;
+        let mut last_chunk_len = 0usize;
+        while off < suffix.len() {
+            let end = (off + max_t_chunk).min(suffix.len());
+            let chunk = &suffix[off..end];
+            let pos = reuse_len + off;
+            last_chunk_len = runner.forward_tokens_gpu(chunk, pos).expect("ds1214 server prefill failed");
+            if let Some(ref mut ds) = dspark {
+                if pos == 0 {
+                    ds.seed_prefill_kv(
+                        runner.scratch.main_hiddens.ptr,
+                        chunk.len(),
+                        runner.cos_win.ptr as *const f32,
+                        runner.sin_win.ptr as *const f32,
+                        &mut runner.scratch,
+                        runner.stream,
+                    );
+                } else {
+                    ds.append_accepted_kv(
+                        runner.scratch.main_hiddens.ptr,
+                        chunk.len(),
+                        pos,
+                        runner.cos_win.ptr as *const f32,
+                        runner.sin_win.ptr as *const f32,
+                        &mut runner.scratch,
+                        runner.stream,
+                    );
+                }
+            }
+            off = end;
+        }
+        let (first_tok, _) = runner.greedy_head_last_token(last_chunk_len).expect("prefill head failed");
+        // Snapshot prompt-end window_kv (~10.5 MB GPU D2D, ~0.04 ms) so multi-turn prefix cache
+        // stays 100% bit-exact even after Turn 1 generates hundreds of tokens and wraps the 256-slot ring!
+        if prompt_ids.len() >= 64 {
+            unsafe {
+                for (kv_st, snap) in runner.kv_states.iter().zip(snap_backbone_win.iter()) {
+                    fuego_kernels::spark_cuda_memcpy_d2d_async(snap.ptr, kv_st.window_kv.ptr, win_layer_bytes, runner.stream);
+                }
+                if let Some(ref ds) = dspark {
+                    for (kw, snap) in ds.kv_windows.iter().zip(snap_dspark_win.iter()) {
+                        fuego_kernels::spark_cuda_memcpy_d2d_async(snap.ptr, kw.ptr, win_layer_bytes, runner.stream);
+                    }
+                }
+            }
+            snap_prompt_tokens = prompt_ids.clone();
+        }
+        let prefill_ms = t_pf.elapsed().as_secs_f64() * 1e3;
+
+        // 2. Decode loop (DSpark speculative OR Plain AR)
+        let t_dec = Instant::now();
+        let mut out_ids: Vec<u32> = Vec::with_capacity(max_tokens);
+        let mut finish_reason = "length".to_string();
+        let mut rounds = 0usize;
+        let mut total_acc = 0usize;
+        let mut draft_ms = 0.0f64;
+        let mut verify_ms = 0.0f64;
+
+        let mut full_seq: Vec<u32> = Vec::with_capacity(prompt_ids.len() + max_tokens + 8);
+        full_seq.extend_from_slice(&prompt_ids);
+
+        if first_tok == DS_EOS {
+            finish_reason = "stop".to_string();
+        } else {
+            out_ids.push(first_tok);
+            full_seq.push(first_tok);
+            if rank == 0 {
+                emit_tok(&stream_tx, first_tok);
+            }
+
+            let mut cur_tok = first_tok;
+            let mut kv_len = prompt_ids.len();
+            let mut last_mh_idx = last_chunk_len - 1;
+
+            if use_spec {
+                let ds = dspark.as_mut().unwrap();
+                let mut pending_prev_n: usize = 0;
+                while out_ids.len() < max_tokens && kv_len + 16 < runner.max_seq {
+                    let td0 = Instant::now();
+                    let mh_ptr = unsafe {
+                        if pending_prev_n > 0 {
+                            runner.scratch.main_hiddens.ptr as *const std::ffi::c_void
+                        } else {
+                            (runner.scratch.main_hiddens.ptr as *const u8).add(last_mh_idx * mh_stride)
+                                as *const std::ffi::c_void
+                        }
+                    };
+                    if enable_tree {
+                        let draft = ds.draft_block_tree(
+                            cur_tok,
+                            mh_ptr,
+                            pending_prev_n,
+                            kv_len - 1,
+                            runner.embed_w.as_ref().unwrap(),
+                            runner.head_w.as_ref().unwrap(),
+                            runner.cos_win.ptr as *const f32,
+                            runner.sin_win.ptr as *const f32,
+                            &mut runner.scratch,
+                            runner.rdma.as_mut(),
+                            runner.stream,
+                            conf_thresh,
+                            tree_margin,
+                            tree_max_nodes,
+                            enable_copy_ext,
+                            &full_seq,
+                        );
+                        draft_ms += td0.elapsed().as_secs_f64() * 1e3;
+
+                        let tv0 = Instant::now();
+                        let preds = runner
+                            .verify_block_tree_greedy(&draft.tokens, &draft.parents, kv_len)
+                            .expect("tree verify failed");
+                        verify_ms += tv0.elapsed().as_secs_f64() * 1e3;
+
+                        let mut accepted_nodes: Vec<usize> = Vec::with_capacity(draft.tokens.len());
+                        let mut accepted_tokens: Vec<u32> = Vec::with_capacity(draft.tokens.len());
+                        accepted_nodes.push(0);
+                        accepted_tokens.push(draft.tokens[0]);
+                        let mut cur_node = 0usize;
+                        let mut hit_eos = false;
+                        loop {
+                            let pred_tok = preds[cur_node].0;
+                            if pred_tok == DS_EOS {
+                                finish_reason = "stop".to_string();
+                                hit_eos = true;
+                                break;
+                            }
+                            if let Some(child_idx) = (cur_node + 1..draft.tokens.len())
+                                .find(|&j| draft.parents[j] == cur_node as i32 && draft.tokens[j] == pred_tok)
+                            {
+                                full_seq.push(pred_tok);
+                                if out_ids.len() < max_tokens {
+                                    out_ids.push(pred_tok);
+                                    if rank == 0 {
+                                        emit_tok(&stream_tx, pred_tok);
+                                    }
+                                }
+                                accepted_nodes.push(child_idx);
+                                accepted_tokens.push(pred_tok);
+                                cur_node = child_idx;
+                                if out_ids.len() >= max_tokens {
+                                    break;
+                                }
+                            } else {
+                                full_seq.push(pred_tok);
+                                if out_ids.len() < max_tokens {
+                                    out_ids.push(pred_tok);
+                                    if rank == 0 {
+                                        emit_tok(&stream_tx, pred_tok);
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                        let next_tok = preds[cur_node].0;
+                        let n_commit = accepted_nodes.len();
+                        runner.commit_verify_tree_state(kv_len, &draft.parents, &accepted_nodes, &accepted_tokens);
+                        // Defer DSpark KV append so next round's single main_proj projects ALL n_commit rows at once!
+                        pending_prev_n = n_commit - 1;
+                        last_mh_idx = n_commit - 1;
+                        cur_tok = next_tok;
+                        kv_len += n_commit;
+                        rounds += 1;
+                        total_acc += n_commit;
+                        if hit_eos {
+                            break;
+                        }
+                        continue;
+                    }
+                    let (draft_toks, confs) = ds.draft_block_greedy(
+                        cur_tok,
+                        mh_ptr,
+                        kv_len - 1,
+                        runner.embed_w.as_ref().unwrap(),
+                        runner.head_w.as_ref().unwrap(),
+                        runner.cos_win.ptr as *const f32,
+                        runner.sin_win.ptr as *const f32,
+                        &mut runner.scratch,
+                        runner.rdma.as_mut(),
+                        runner.stream,
+                    );
+                    draft_ms += td0.elapsed().as_secs_f64() * 1e3;
+
+                    let mut k_ver = draft_toks.len();
+                    if conf_thresh > -1e8 {
+                        for j in 1..draft_toks.len() {
+                            if confs[j] < conf_thresh {
+                                k_ver = j;
+                                break;
+                            }
+                        }
+                    }
+                    let mut blk = Vec::with_capacity(8);
+                    blk.push(cur_tok);
+                    blk.extend_from_slice(&draft_toks[..k_ver]);
+                    if enable_copy_ext && k_ver == draft_toks.len() && blk.len() >= 4 && blk.len() < 8 && full_seq.len() >= 6 {
+                        let tail3 = &blk[blk.len() - 3..];
+                        let h_end = full_seq.len() - 3;
+                        for pos in (0..h_end).rev() {
+                            if full_seq[pos..pos + 3] == *tail3 {
+                                let avail = (full_seq.len() - (pos + 3)).min(8 - blk.len()).min(2);
+                                for j in 0..avail {
+                                    blk.push(full_seq[pos + 3 + j]);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    let draft_slice = &blk[1..];
+
+                    let tv0 = Instant::now();
+                    let preds = runner.verify_block_greedy(&blk, kv_len).expect("verify failed");
+                    verify_ms += tv0.elapsed().as_secs_f64() * 1e3;
+
+                    let mut n_match = 0usize;
+                    for i in 0..draft_slice.len() {
+                        if draft_slice[i] == preds[i].0 {
+                            n_match += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    let mut hit_eos = false;
+                    let mut emitted_match = 0usize;
+                    for i in 0..n_match {
+                        let tk = draft_slice[i];
+                        if tk == DS_EOS {
+                            finish_reason = "stop".to_string();
+                            hit_eos = true;
+                            break;
+                        }
+                        emitted_match += 1;
+                        full_seq.push(tk);
+                        if out_ids.len() < max_tokens {
+                            out_ids.push(tk);
+                            if rank == 0 {
+                                emit_tok(&stream_tx, tk);
+                            }
+                        }
+                    }
+                    let next_tok = preds[n_match].0;
+                    if !hit_eos {
+                        if next_tok == DS_EOS {
+                            finish_reason = "stop".to_string();
+                            hit_eos = true;
+                        } else if out_ids.len() < max_tokens {
+                            full_seq.push(next_tok);
+                            out_ids.push(next_tok);
+                            if rank == 0 {
+                                emit_tok(&stream_tx, next_tok);
+                            }
+                        }
+                    }
+                    let n_commit = if hit_eos { emitted_match + 1 } else { n_match + 1 };
+                    runner.commit_verify_state(kv_len, n_commit);
+                    if n_commit > 1 {
+                        ds.append_accepted_kv(
+                            runner.scratch.main_hiddens.ptr,
+                            n_commit - 1,
+                            kv_len,
+                            runner.cos_win.ptr as *const f32,
+                            runner.sin_win.ptr as *const f32,
+                            &mut runner.scratch,
+                            runner.stream,
+                        );
+                    }
+                    last_mh_idx = n_commit - 1;
+                    cur_tok = next_tok;
+                    kv_len += n_commit;
+                    rounds += 1;
+                    total_acc += n_commit;
+                    if hit_eos {
+                        break;
+                    }
+                }
+                // Flush any deferred DSpark KV rows at end of response so multi-turn prefix reuse stays 100% exact!
+                if pending_prev_n > 0 {
+                    ds.append_accepted_kv(
+                        runner.scratch.main_hiddens.ptr,
+                        pending_prev_n + 1,
+                        kv_len - (pending_prev_n + 1),
+                        runner.cos_win.ptr as *const f32,
+                        runner.sin_win.ptr as *const f32,
+                        &mut runner.scratch,
+                        runner.stream,
+                    );
+                }
+                // Keep exact materialized prefix cached for instant multi-turn TTFT!
+                // Note: kv_len tokens are materialized in both backbone & DSpark KV caches.
+                cached_tokens = full_seq[..full_seq.len().min(kv_len)].to_vec();
+            } else {
+                while out_ids.len() < max_tokens && kv_len + 2 < runner.max_seq {
+                    let tv0 = Instant::now();
+                    let _ = runner.forward_tokens_gpu(&[cur_tok], kv_len).expect("ar step failed");
+                    let (nt, _) = runner.greedy_head_last_token(1).expect("ar head failed");
+                    verify_ms += tv0.elapsed().as_secs_f64() * 1e3;
+                    kv_len += 1;
+                    rounds += 1;
+                    total_acc += 1;
+                    if nt == DS_EOS {
+                        finish_reason = "stop".to_string();
+                        break;
+                    }
+                    full_seq.push(nt);
+                    out_ids.push(nt);
+                    if rank == 0 {
+                        emit_tok(&stream_tx, nt);
+                    }
+                    cur_tok = nt;
+                }
+                cached_tokens.clear(); // DSpark KV wasn't updated during plain AR
+            }
+        }
+
+        let decode_ms = t_dec.elapsed().as_secs_f64() * 1e3;
+        let tps = if decode_ms > 0.0 {
+            out_ids.len() as f64 / (decode_ms * 1e-3)
+        } else {
+            0.0
+        };
+        if rank == 0 {
+            let timings = Timings {
+                prompt_tokens: prompt_ids.len(),
+                cached_prefix_tokens: reuse_len,
+                completion_tokens: out_ids.len(),
+                prefill_ms,
+                decode_ms,
+                tok_per_sec: tps,
+                rounds,
+                avg_tok_per_round: if rounds > 0 { total_acc as f64 / rounds as f64 } else { 1.0 },
+                draft_ms_avg: if rounds > 0 { draft_ms / rounds as f64 } else { 0.0 },
+                verify_ms_avg: if rounds > 0 { verify_ms / rounds as f64 } else { 0.0 },
+                saguaro_hits: 0,
+                saguaro_misses: 0,
+                mode: format!(
+                    "ds1214-tp4-{}-{}",
+                    topo_label,
+                    if use_spec { "dspark" } else { "ar" }
+                ),
+            };
+            let gen_out = DsGenOut {
+                token_ids: out_ids,
+                finish_reason,
+                timings,
+            };
+            if let Some(tx) = stream_tx {
+                let _ = tx.send(StreamItem::Done(crate::server::GenerateOut {
+                    token_ids: gen_out.token_ids,
+                    finish_reason: gen_out.finish_reason,
+                    timings: gen_out.timings,
+                }));
+            } else if let Some(tx) = reply_tx {
+                let _ = tx.send(gen_out);
+            }
+        }
+    }
+}
+
+async fn handle_health(State(st): State<DsAppState>) -> impl IntoResponse {
+    Json(serde_json::json!({
+        "status": "ok",
+        "engine": "fuego-ds1214",
+        "tp_size": 4,
+        "topology": st.topo_label,
+        "model": DS_MODEL_ID,
+    }))
+}
+
+async fn handle_models() -> impl IntoResponse {
+    Json(serde_json::json!({
+        "object": "list",
+        "data": [{
+            "id": DS_MODEL_ID,
+            "object": "model",
+            "owned_by": "fuego",
+        }]
+    }))
+}
+
+async fn handle_chat(State(st): State<DsAppState>, Json(req): Json<ChatCompletionReq>) -> Response {
+    let enable_thinking = matches!(
+        req.reasoning_effort.as_deref(),
+        Some("low") | Some("medium") | Some("high")
+    );
+    let prompt_ids = format_ds1214_chat(&st.tokenizer, &req.messages, &req.tools, enable_thinking);
+    let model_name = req.model.unwrap_or_else(|| DS_MODEL_ID.to_string());
+    let req_id = format!(
+        "chatcmpl-fuego-ds-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+    );
+
+    if req.stream {
+        let (stx, srx) = tokio::sync::mpsc::unbounded_channel::<StreamItem>();
+        let job = DsJob {
+            prompt_ids,
+            max_tokens: req.max_tokens,
+            use_spec: req.use_spec,
+            stream_tx: Some(stx),
+            reply_tx: None,
+        };
+        let _ = st.job_tx.send(job);
+        let tok = st.tokenizer.clone();
+        let mut acc_ids: Vec<u32> = Vec::new();
+        let mut prev_len: usize = 0;
+
+        let stream = UnboundedReceiverStream::new(srx).map(move |item| {
+            let payload = match item {
+                StreamItem::Token(id) => {
+                    acc_ids.push(id);
+                    let decoded = tok.decode(&acc_ids, true).unwrap_or_default();
+                    let delta = if decoded.len() >= prev_len {
+                        let d = decoded[prev_len..].to_string();
+                        prev_len = decoded.len();
+                        d
+                    } else {
+                        String::new()
+                    };
+                    serde_json::json!({
+                        "id": req_id,
+                        "object": "chat.completion.chunk",
+                        "model": model_name,
+                        "choices": [{
+                            "index": 0,
+                            "delta": { "content": delta },
+                            "finish_reason": null,
+                        }]
+                    })
+                    .to_string()
+                }
+                StreamItem::Done(out) => serde_json::json!({
+                    "id": req_id,
+                    "object": "chat.completion.chunk",
+                    "model": model_name,
+                    "choices": [{
+                        "index": 0,
+                        "delta": {},
+                        "finish_reason": out.finish_reason,
+                    }],
+                    "usage": {
+                        "prompt_tokens": out.timings.prompt_tokens,
+                        "completion_tokens": out.timings.completion_tokens,
+                        "total_tokens": out.timings.prompt_tokens + out.timings.completion_tokens,
+                    },
+                    "timings": out.timings,
+                })
+                .to_string(),
+            };
+            Ok::<Event, Infallible>(Event::default().data(payload))
+        });
+        let done_stream = tokio_stream::once(Ok::<Event, Infallible>(Event::default().data("[DONE]")));
+        return Sse::new(stream.chain(done_stream))
+            .keep_alive(KeepAlive::default())
+            .into_response();
+    }
+
+    let (rtx, rrx) = tokio::sync::oneshot::channel::<DsGenOut>();
+    let job = DsJob {
+        prompt_ids,
+        max_tokens: req.max_tokens,
+        use_spec: req.use_spec,
+        stream_tx: None,
+        reply_tx: Some(rtx),
+    };
+    let _ = st.job_tx.send(job);
+    let out = rrx.await.expect("ds worker dropped");
+    let text = st.tokenizer.decode(&out.token_ids, true).unwrap_or_default();
+    let usage = Usage {
+        prompt_tokens: out.timings.prompt_tokens,
+        completion_tokens: out.timings.completion_tokens,
+        total_tokens: out.timings.prompt_tokens + out.timings.completion_tokens,
+    };
+    Json(ChatResp {
+        id: req_id,
+        object: "chat.completion".to_string(),
+        model: model_name,
+        choices: vec![ChatChoice {
+            index: 0,
+            message: ChatChoiceMsg {
+                role: "assistant".to_string(),
+                content: text,
+            },
+            finish_reason: out.finish_reason,
+        }],
+        usage,
+        timings: out.timings,
+    })
+    .into_response()
+}
+
+async fn handle_completions(State(st): State<DsAppState>, Json(req): Json<CompletionReq>) -> Response {
+    let mut prompt_ids = vec![DS_BOS];
+    if let Ok(enc) = st.tokenizer.encode(req.prompt, false) {
+        prompt_ids.extend_from_slice(enc.get_ids());
+    }
+    let model_name = req.model.unwrap_or_else(|| DS_MODEL_ID.to_string());
+    let req_id = format!(
+        "cmpl-fuego-ds-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+    );
+
+    if req.stream {
+        let (stx, srx) = tokio::sync::mpsc::unbounded_channel::<StreamItem>();
+        let job = DsJob {
+            prompt_ids,
+            max_tokens: req.max_tokens,
+            use_spec: req.use_spec,
+            stream_tx: Some(stx),
+            reply_tx: None,
+        };
+        let _ = st.job_tx.send(job);
+        let tok = st.tokenizer.clone();
+        let mut acc_ids: Vec<u32> = Vec::new();
+        let mut prev_len: usize = 0;
+
+        let stream = UnboundedReceiverStream::new(srx).map(move |item| {
+            let payload = match item {
+                StreamItem::Token(id) => {
+                    acc_ids.push(id);
+                    let decoded = tok.decode(&acc_ids, true).unwrap_or_default();
+                    let delta = if decoded.len() >= prev_len {
+                        let d = decoded[prev_len..].to_string();
+                        prev_len = decoded.len();
+                        d
+                    } else {
+                        String::new()
+                    };
+                    serde_json::json!({
+                        "id": req_id,
+                        "object": "text_completion",
+                        "model": model_name,
+                        "choices": [{
+                            "index": 0,
+                            "text": delta,
+                            "finish_reason": null,
+                        }]
+                    })
+                    .to_string()
+                }
+                StreamItem::Done(out) => serde_json::json!({
+                    "id": req_id,
+                    "object": "text_completion",
+                    "model": model_name,
+                    "choices": [{
+                        "index": 0,
+                        "text": "",
+                        "finish_reason": out.finish_reason,
+                    }],
+                    "usage": {
+                        "prompt_tokens": out.timings.prompt_tokens,
+                        "completion_tokens": out.timings.completion_tokens,
+                        "total_tokens": out.timings.prompt_tokens + out.timings.completion_tokens,
+                    },
+                    "timings": out.timings,
+                })
+                .to_string(),
+            };
+            Ok::<Event, Infallible>(Event::default().data(payload))
+        });
+        let done_stream = tokio_stream::once(Ok::<Event, Infallible>(Event::default().data("[DONE]")));
+        return Sse::new(stream.chain(done_stream))
+            .keep_alive(KeepAlive::default())
+            .into_response();
+    }
+
+    let (rtx, rrx) = tokio::sync::oneshot::channel::<DsGenOut>();
+    let job = DsJob {
+        prompt_ids,
+        max_tokens: req.max_tokens,
+        use_spec: req.use_spec,
+        stream_tx: None,
+        reply_tx: Some(rtx),
+    };
+    let _ = st.job_tx.send(job);
+    let out = rrx.await.expect("ds worker dropped");
+    let text = st.tokenizer.decode(&out.token_ids, true).unwrap_or_default();
+    let usage = Usage {
+        prompt_tokens: out.timings.prompt_tokens,
+        completion_tokens: out.timings.completion_tokens,
+        total_tokens: out.timings.prompt_tokens + out.timings.completion_tokens,
+    };
+    Json(CompletionResp {
+        id: req_id,
+        object: "text_completion".to_string(),
+        model: model_name,
+        choices: vec![CompletionChoice {
+            index: 0,
+            text,
+            finish_reason: out.finish_reason,
+        }],
+        usage,
+        timings: out.timings,
+    })
+    .into_response()
+}
+
+struct DsWorkerSend(DeepSeekV41Runner, Option<DSparkDrafter>);
+unsafe impl Send for DsWorkerSend {}
+impl DsWorkerSend {
+    fn run(self, topo_label: String, rx: mpsc::Receiver<DsJob>) {
+        run_ds1214_worker_loop(self.0, self.1, 0, topo_label, Some(rx));
+    }
+}
+
+pub fn run_serve_ds1214(
+    model_dir: &str,
+    rank: usize,
+    topo_str: &str,
+    max_seq: usize,
+    http_bind: &str,
+    use_dspark: bool,
+    use_engram: bool,
+) {
+    let topo = if topo_str == "ring" {
+        Topology::DirectRing
+    } else {
+        Topology::Switch
+    };
+    let topo_label = if topo == Topology::DirectRing {
+        "ring".to_string()
+    } else {
+        "switch".to_string()
+    };
+    let grp = crate::connect_tp4_flex_group(rank, topo, 8 * 1024 * 1024);
+    if rank == 0 {
+        println!(
+            "[Fuego serve-ds1214 TP4 {}] Connected 4 Sparks! Loading 40 backbone layers{}...",
+            topo_label,
+            if use_dspark { " + 3 DSpark layers" } else { "" }
+        );
+    }
+    let t0 = Instant::now();
+    let all_layers: Vec<usize> = (0..40).collect();
+    let max_t_alloc: usize = std::env::var("FUEGO_DS1214_MAX_T")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(4352);
+    let runner = DeepSeekV41Runner::load_layers(
+        model_dir,
+        &all_layers,
+        rank,
+        4,
+        max_seq,
+        max_t_alloc,
+        true,
+        use_engram,
+        Some(grp),
+    )
+    .expect("DeepSeekV41Runner load failed");
+    let dspark = if use_dspark {
+        let mut ds = DSparkDrafter::load(model_dir, rank, 4, max_t_alloc).expect("DSpark load failed");
+        ds.init_mxfp4_head(runner.head_w.as_ref().unwrap(), runner.stream);
+        Some(ds)
+    } else {
+        None
+    };
+
+    if rank != 0 {
+        run_ds1214_worker_loop(runner, dspark, rank, topo_label, None);
+        return;
+    }
+
+    let tok_path = format!("{}/tokenizer.json", model_dir);
+    let tokenizer = Arc::new(Tokenizer::from_file(&tok_path).expect("load DS1214 tokenizer.json"));
+    println!(
+        "[Fuego serve-ds1214 TP4 {}] Loaded in {:.2}s! Listening on http://{} (max_seq={}, DSpark={}, Engram={})",
+        topo_label,
+        t0.elapsed().as_secs_f64(),
+        http_bind,
+        max_seq,
+        use_dspark,
+        use_engram
+    );
+
+    let (tx, rx) = mpsc::channel::<DsJob>();
+    let tl_worker = topo_label.clone();
+    let worker_send = DsWorkerSend(runner, dspark);
+    std::thread::spawn(move || {
+        worker_send.run(tl_worker, rx);
+    });
+
+    let state = DsAppState {
+        job_tx: tx,
+        tokenizer,
+        topo_label,
+    };
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio rt");
+
+    rt.block_on(async move {
+        let app = Router::new()
+            .route("/health", get(handle_health))
+            .route("/v1/models", get(handle_models))
+            .route("/v1/chat/completions", post(handle_chat))
+            .route("/v1/completions", post(handle_completions))
+            .with_state(state);
+
+        let listener = tokio::net::TcpListener::bind(http_bind).await.expect("bind HTTP");
+        axum::serve(listener, app).await.expect("axum serve");
+    });
+}

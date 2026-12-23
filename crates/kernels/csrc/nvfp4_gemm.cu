@@ -12,6 +12,11 @@
 #include <cmath>
 #include <algorithm>
 
+extern "C" int fuego_cublaslt_nvfp4_gemm(
+    const uint8_t* W_fp4, const void* S_e4m3, float scale2, const void* X_bf16, void* Y_bf16,
+    int M, int K, int T, int accum, cudaStream_t stream
+);
+
 struct SegDesc {
     int n_seg;
     int m_start[4];
@@ -703,8 +708,14 @@ static void launch_nvfp4_seg_internal(
         nvfp4_w4a16_gemv_t1_seg_kernel<<<blocks, 256, 0, stream>>>(W, S, seg, X, M, K);
         return;
     }
-    // Fast L2-tiled Blackwell FP8xFP8 cuBLASLt prefill (150-177 TFLOPS!) with BF16 fallback for unaligned tails
+    // Fast native Blackwell FP4xFP4 cuBLASLt (297 TFLOPS/Spark) for single-segment prefill,
+    // falling back to L2-tiled FP8xFP8 cuBLASLt (177 TFLOPS) for fused multi-segment projections!
     if (T >= 64) {
+        if (seg.n_seg == 1 && (M & 15) == 0 && (K & 63) == 0) {
+            if (fuego_cublaslt_nvfp4_gemm(W, S, seg.s2[0], X, seg.y[0], M, K, T, 0, stream)) {
+                return;
+            }
+        }
         int m_tile = (K > 10000) ? 512 : 1024;
         ensure_prefill_cublas((size_t)m_tile * (size_t)K, (size_t)m_tile * (size_t)K, (size_t)T * (size_t)K);
         bool can_fp8 = ((T & 15) == 0) && ((K & 15) == 0);

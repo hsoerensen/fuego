@@ -6,7 +6,9 @@ fn main() {
         "csrc/muse_ops.cu",
         "csrc/dflash2_ops.cu",
         "csrc/muse_v3_kv.cu",
+        "csrc/fuego_cublaslt.cu",
         "csrc/ds_kernels.cu",
+        "csrc/fuego_fitq.cu",
     ];
     let out_dir = std::env::var("OUT_DIR").unwrap();
     let mut objs = Vec::new();

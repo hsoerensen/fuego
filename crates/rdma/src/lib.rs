@@ -430,6 +430,173 @@ impl RdmaGroup {
         best
     }
 
+    /// Exact global Top-2 `(best1, best2)` across all ranks in ONE 16-byte RDMA round-trip!
+    /// Powers zero-extra-forward-pass Markov-Branching Tree-DSpark on both Switch and Ring!
+    pub fn allreduce_top2_f32(
+        &mut self,
+        local_1: (u32, f32),
+        local_2: (u32, f32),
+        slot: usize,
+    ) -> ((u32, f32), (u32, f32)) {
+        if self.world_size <= 1 {
+            return (local_1, local_2);
+        }
+        let mut best = (local_1, local_2);
+        let push = |st: &mut ((u32, f32), (u32, f32)), c: (u32, f32)| {
+            let gt = |a: (u32, f32), b: (u32, f32)| a.1 > b.1 || (a.1 == b.1 && a.0 < b.0);
+            if c.0 == st.0.0 {
+                if gt(c, st.0) { st.0 = c; }
+            } else if gt(c, st.0) {
+                st.1 = st.0;
+                st.0 = c;
+            } else if c.0 != st.1.0 && gt(c, st.1) {
+                st.1 = c;
+            }
+        };
+        let pack = |st: ((u32, f32), (u32, f32))| -> [u8; 16] {
+            let mut b = [0u8; 16];
+            b[0..4].copy_from_slice(&st.0.0.to_le_bytes());
+            b[4..8].copy_from_slice(&st.0.1.to_le_bytes());
+            b[8..12].copy_from_slice(&st.1.0.to_le_bytes());
+            b[12..16].copy_from_slice(&st.1.1.to_le_bytes());
+            b
+        };
+        let unpack = |ptr: *const c_void| -> ((u32, f32), (u32, f32)) {
+            let mut b = [0u8; 16];
+            unsafe { std::ptr::copy_nonoverlapping(ptr as *const u8, b.as_mut_ptr(), 16) };
+            (
+                (u32::from_le_bytes([b[0], b[1], b[2], b[3]]), f32::from_le_bytes([b[4], b[5], b[6], b[7]])),
+                (u32::from_le_bytes([b[8], b[9], b[10], b[11]]), f32::from_le_bytes([b[12], b[13], b[14], b[15]])),
+            )
+        };
+
+        if self.topo == Topology::DirectRing && self.world_size == 4 {
+            let left = (self.rank + 3) % 4;
+            let right = (self.rank + 1) % 4;
+            if self.peers[left].is_some() && self.peers[right].is_some() {
+                let pl = self.peers[left].as_ref().unwrap();
+                let pr = self.peers[right].as_ref().unwrap();
+                let slot2 = (slot + 1) & 7;
+                let s1 = self.seq;
+                self.seq += 1;
+                let raw = pack(best);
+                unsafe {
+                    std::ptr::copy_nonoverlapping(raw.as_ptr(), pl.tx_slot(slot) as *mut u8, 16);
+                    std::ptr::copy_nonoverlapping(raw.as_ptr(), pr.tx_slot(slot) as *mut u8, 16);
+                }
+                pl.write_slot(slot, 16, s1);
+                pr.write_slot(slot, 16, s1);
+                pl.wait_slot(slot, 16, s1);
+                pr.wait_slot(slot, 16, s1);
+                let lv = unpack(pl.rx_slot(slot));
+                let rv = unpack(pr.rx_slot(slot));
+                let s2 = self.seq;
+                self.seq += 1;
+                let fwd = pack(lv);
+                unsafe { std::ptr::copy_nonoverlapping(fwd.as_ptr(), pr.tx_slot(slot2) as *mut u8, 16) };
+                pr.write_slot(slot2, 16, s2);
+                push(&mut best, lv.0); push(&mut best, lv.1);
+                push(&mut best, rv.0); push(&mut best, rv.1);
+                pl.wait_slot(slot2, 16, s2);
+                let ov = unpack(pl.rx_slot(slot2));
+                push(&mut best, ov.0); push(&mut best, ov.1);
+                return best;
+            }
+        }
+
+        let s = self.seq;
+        self.seq += 1;
+        let raw = pack(best);
+        for r in 0..self.world_size {
+            if r == self.rank { continue; }
+            let p = self.peers[r].as_ref().unwrap();
+            unsafe { std::ptr::copy_nonoverlapping(raw.as_ptr(), p.tx_slot(slot) as *mut u8, 16) };
+            p.write_slot(slot, 16, s);
+        }
+        for r in 0..self.world_size {
+            if r == self.rank { continue; }
+            let p = self.peers[r].as_ref().unwrap();
+            p.wait_slot(slot, 16, s);
+            let pv = unpack(p.rx_slot(slot));
+            push(&mut best, pv.0); push(&mut best, pv.1);
+        }
+        best
+    }
+
+    /// Batched exact argmax reduction across all ranks in ONE single RDMA round-trip (T*8 bytes)!
+    pub fn allreduce_argmax_batch_f32(&mut self, local: &[(u32, f32)], slot: usize) -> Vec<(u32, f32)> {
+        let t = local.len();
+        if t == 0 || self.world_size <= 1 {
+            return local.to_vec();
+        }
+        let bytes = t * 8;
+        let merge = |a: (u32, f32), b: (u32, f32)| -> (u32, f32) {
+            if b.1 > a.1 || (b.1 == a.1 && b.0 < a.0) { b } else { a }
+        };
+        let mut best = local.to_vec();
+        let mut raw = vec![0u8; bytes];
+        for (i, &(id, val)) in local.iter().enumerate() {
+            raw[i * 8..i * 8 + 4].copy_from_slice(&id.to_le_bytes());
+            raw[i * 8 + 4..i * 8 + 8].copy_from_slice(&val.to_le_bytes());
+        }
+        let unpack_into = |ptr: *const c_void, dst: &mut [(u32, f32)]| {
+            let b = unsafe { std::slice::from_raw_parts(ptr as *const u8, bytes) };
+            for i in 0..t {
+                let id = u32::from_le_bytes([b[i * 8], b[i * 8 + 1], b[i * 8 + 2], b[i * 8 + 3]]);
+                let val = f32::from_le_bytes([b[i * 8 + 4], b[i * 8 + 5], b[i * 8 + 6], b[i * 8 + 7]]);
+                dst[i] = merge(dst[i], (id, val));
+            }
+        };
+
+        if self.topo == Topology::DirectRing && self.world_size == 4 {
+            let left = (self.rank + 3) % 4;
+            let right = (self.rank + 1) % 4;
+            if self.peers[left].is_some() && self.peers[right].is_some() {
+                let pl = self.peers[left].as_ref().unwrap();
+                let pr = self.peers[right].as_ref().unwrap();
+                let slot2 = (slot + 1) & 7;
+                let s1 = self.seq;
+                self.seq += 1;
+                unsafe {
+                    std::ptr::copy_nonoverlapping(raw.as_ptr(), pl.tx_slot(slot) as *mut u8, bytes);
+                    std::ptr::copy_nonoverlapping(raw.as_ptr(), pr.tx_slot(slot) as *mut u8, bytes);
+                }
+                pl.write_slot(slot, bytes, s1);
+                pr.write_slot(slot, bytes, s1);
+                pl.wait_slot(slot, bytes, s1);
+                pr.wait_slot(slot, bytes, s1);
+                let s2 = self.seq;
+                self.seq += 1;
+                unsafe {
+                    std::ptr::copy_nonoverlapping(pl.rx_slot(slot) as *const u8, pr.tx_slot(slot2) as *mut u8, bytes);
+                }
+                pr.write_slot(slot2, bytes, s2);
+                unpack_into(pl.rx_slot(slot), &mut best);
+                unpack_into(pr.rx_slot(slot), &mut best);
+                pl.wait_slot(slot2, bytes, s2);
+                unpack_into(pl.rx_slot(slot2), &mut best);
+                return best;
+            }
+        }
+
+        // Switch 1-Hop Direct (or 2-rank direct)
+        let s = self.seq;
+        self.seq += 1;
+        for r in 0..self.world_size {
+            if r == self.rank { continue; }
+            let p = self.peers[r].as_ref().unwrap();
+            unsafe { std::ptr::copy_nonoverlapping(raw.as_ptr(), p.tx_slot(slot) as *mut u8, bytes) };
+            p.write_slot(slot, bytes, s);
+        }
+        for r in 0..self.world_size {
+            if r == self.rank { continue; }
+            let p = self.peers[r].as_ref().unwrap();
+            p.wait_slot(slot, bytes, s);
+            unpack_into(p.rx_slot(slot), &mut best);
+        }
+        best
+    }
+
     /// Return the 2 UMA TX slot pointers `(tx_left, tx_right)` for zero-copy 4-rank GPU broadcast.
     #[inline]
     pub fn uma_2hop_tx_slots(&self, slot: usize) -> (*mut c_void, *mut c_void) {

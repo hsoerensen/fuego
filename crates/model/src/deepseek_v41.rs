@@ -409,7 +409,11 @@ impl DsLayerWeights {
                 let emb_w = format!("{}.engram.embed.weight", prefix);
                 let emb_s = format!("{}.engram.embed.scale", prefix);
                 let table = if store.has(&emb_w) && store.has(&emb_s) {
-                    Some(EngramNvmeTable::open(store, &emb_w, &emb_s, cfg.engram_head_dim, 262144)?)
+                    let cache_rows: usize = std::env::var("FUEGO_ENGRAM_CACHE_ROWS")
+                        .ok()
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(4_194_304); // ~1.07 GB/layer hot unified-RAM Engram cache!
+                    Some(EngramNvmeTable::open(store, &emb_w, &emb_s, cfg.engram_head_dim, cache_rows)?)
                 } else {
                     None
                 };
@@ -572,8 +576,48 @@ pub struct DsSharedAttnState {
     pub index_k_ptr: *const c_void,
     pub last_topk_idxs: Vec<i32>, // [T * topk]
     pub last_topk_len: usize,
+    pub last_topk_gpu_len: usize,
     pub l20_candidates: Vec<bool>, // [T * cmp_len]
     pub l20_cmp_len: usize,
+    pub tree_stage_owners: Vec<usize>, // for Tree-DSpark: tree node index that produced staging slot k
+    pub tree_base_cmp_len: usize,
+}
+
+/// Tree metadata for exact Markov-Branching Tree-DSpark verification (`T <= 8`, zero cross-branch leakage).
+pub struct DsTreeMeta {
+    pub parents: Vec<i32>,
+    pub depths: Vec<usize>,
+    pub pos_ids: Vec<i32>,
+    pub anc_mask: Vec<u16>,
+    pub max_depth: usize,
+    pub is_linear: bool,
+}
+
+impl DsTreeMeta {
+    pub fn new(parents: &[i32], start_pos: usize) -> Self {
+        let t = parents.len();
+        let mut depths = vec![0usize; t];
+        let mut pos_ids = vec![0i32; t];
+        let mut anc_mask = vec![0u16; t];
+        let mut max_depth = 0usize;
+        let mut is_linear = true;
+        for i in 0..t {
+            let p = parents[i];
+            if i == 0 {
+                if p != -1 { is_linear = false; }
+                depths[0] = 0;
+                anc_mask[0] = 1u16;
+            } else {
+                if p != (i as i32 - 1) { is_linear = false; }
+                let pu = p as usize;
+                depths[i] = depths[pu] + 1;
+                anc_mask[i] = anc_mask[pu] | (1u16 << i);
+                if depths[i] > max_depth { max_depth = depths[i]; }
+            }
+            pos_ids[i] = (start_pos + depths[i]) as i32;
+        }
+        Self { parents: parents.to_vec(), depths, pos_ids, anc_mask, max_depth, is_linear }
+    }
 }
 
 /// Reusable GPU scratch buffers for a DS1214 forward pass (up to `max_t` tokens per call).
@@ -582,6 +626,7 @@ pub struct DsScratch {
     pub h_stream: DeviceBuf,       // [max_t, 4, 5120] BF16
     pub h_stream_alt: DeviceBuf,   // [max_t, 4, 5120] BF16
     pub x_norm: DeviceBuf,         // [max_t, 5120] BF16
+    pub x_norm_f16: DeviceBuf,     // [max_t, 5120] FP16 (dual-written by pre_norm -> kills 160 bf16_to_f16 launches/step!)
     pub sub_out: DeviceBuf,        // [max_t, 5120] BF16
     pub shared_out: DeviceBuf,     // [max_t, 5120] BF16
     pub pre_mix: DeviceBuf,        // [max_t, 4] F32
@@ -609,7 +654,9 @@ pub struct DsScratch {
     pub idx_q: DeviceBuf,          // [max_t, n_idx_local, 128] BF16
     pub idx_k_tmp: DeviceBuf,      // [max_t, 128] BF16
     pub idx_w: DeviceBuf,          // [max_t, n_idx_local] F32
-    pub idx_scores: DeviceBuf,     // [max_t, max_seq] F32
+    pub idx_scores: DeviceBuf,        // [max_t, max_seq] F32
+    pub idx_scores_bf16: DeviceBuf,   // [max_t, max_seq] BF16
+    pub last_cmp_topk_dev: DeviceBuf, // [max_t, index_topk] i32
     pub logits_local: DeviceBuf,   // [vocab_local] F32
     pub argmax_id: DeviceBuf,      // [1] i32
     pub argmax_val: DeviceBuf,     // [1] F32
@@ -632,6 +679,7 @@ impl DsScratch {
             h_stream: DeviceBuf::alloc_zeroed(max_t * cfg.hc_mult * h * 2),
             h_stream_alt: DeviceBuf::alloc_zeroed(max_t * cfg.hc_mult * h * 2),
             x_norm: DeviceBuf::alloc_zeroed(max_t * h * 2),
+            x_norm_f16: DeviceBuf::alloc_zeroed(max_t * h * 2),
             sub_out: DeviceBuf::alloc_zeroed(max_t * h * 2),
             shared_out: DeviceBuf::alloc_zeroed(max_t * h * 2),
             pre_mix: DeviceBuf::alloc_zeroed(max_t * cfg.hc_mult * 4),
@@ -660,16 +708,18 @@ impl DsScratch {
             idx_k_tmp: DeviceBuf::alloc_zeroed(max_t * cfg.index_head_dim * 2),
             idx_w: DeviceBuf::alloc_zeroed(max_t * n_idx_local * 4),
             idx_scores: DeviceBuf::alloc_zeroed(max_t * max_seq.max(256) * 4),
-            logits_local: DeviceBuf::alloc_zeroed(8 * layout.vocab_local * 4),
-            argmax_id: DeviceBuf::alloc_zeroed(4),
-            argmax_val: DeviceBuf::alloc_zeroed(4),
+            idx_scores_bf16: DeviceBuf::alloc_zeroed(max_t * max_seq.max(256) * 2),
+            last_cmp_topk_dev: DeviceBuf::alloc_zeroed(max_t * cfg.index_topk * 4),
+            logits_local: DeviceBuf::alloc_zeroed(12 * layout.vocab_local * 4),
+            argmax_id: DeviceBuf::alloc_zeroed(16 * 4),
+            argmax_val: DeviceBuf::alloc_zeroed(16 * 4),
             engram_w_tmp: DeviceBuf::alloc_zeroed(max_t * 24 * cfg.engram_head_dim),
             engram_s_tmp: DeviceBuf::alloc_zeroed(max_t * 24 * (cfg.engram_head_dim / 32)),
             engram_emb: DeviceBuf::alloc_zeroed(max_t * 24 * cfg.engram_head_dim * 2),
             engram_kv: DeviceBuf::alloc_zeroed(max_t * (cfg.hc_mult + 1) * h * 2),
             main_hiddens: DeviceBuf::alloc_zeroed(max_t * cfg.dspark_target_layer_ids.len().max(3) * h * 2),
             main_h_tmp: DeviceBuf::alloc_zeroed(max_t * h * 2),
-            step_meta_dev: DeviceBuf::alloc_zeroed(32),
+            step_meta_dev: DeviceBuf::alloc_zeroed(64),
             rdma_scratch: vec![0u16; max_t * h],
         }
     }
@@ -698,12 +748,10 @@ pub struct DeepSeekV41Runner {
     pub profile_enabled: bool,
     pub prof_calls: usize,
     pub prof_us: [f64; 12], // 0:mhc_a 1:qkv 2:comp 3:idx 4:mla 5:wo 6:rdma_a 7:mhc_f 8:moe 9:shared 10:rdma_f 11:other
-    pub attn_graphs_t1: Vec<Option<CudaGraphExec>>,
-    pub attn_graphs_t6: Vec<Option<CudaGraphExec>>,
-    pub ffn_graphs_t1: Vec<Option<CudaGraphExec>>,
-    pub ffn_graphs_t6: Vec<Option<CudaGraphExec>>,
-    pub ffn_warmed_t1: bool,
-    pub ffn_warmed_t6: bool,
+    pub attn_graphs: Vec<Vec<Option<CudaGraphExec>>>,      // [t_idx 0..12][layer_idx] for ALL T=1..12!
+    pub tree_attn_graphs: Vec<Vec<Option<CudaGraphExec>>>, // [t_idx 0..12][layer_idx] for Tree-DSpark T=1..12!
+    pub ffn_graphs: Vec<Vec<Option<CudaGraphExec>>>,       // [t_idx 0..12][layer_idx] for ALL T=1..12!
+    pub ffn_warmed: [bool; 12],
 }
 
 impl DeepSeekV41Runner {
@@ -769,14 +817,14 @@ impl DeepSeekV41Runner {
             )?;
             let ratio = lw.compress_ratio;
             let kv_state = DsLayerKvState {
-                window_kv: DeviceBuf::alloc_zeroed(cfg.sliding_window * cfg.head_dim * 2),
+                window_kv: DeviceBuf::alloc_zeroed((cfg.sliding_window + 12) * cfg.head_dim * 2),
                 compress_kv: if lw.is_kv_source {
-                    Some(DeviceBuf::alloc_zeroed((max_seq / ratio.max(1) + 4) * cfg.head_dim * 2))
+                    Some(DeviceBuf::alloc_zeroed((max_seq / ratio.max(1) + 16) * cfg.head_dim * 2))
                 } else {
                     None
                 },
                 index_k: if lw.is_kv_source {
-                    Some(DeviceBuf::alloc_zeroed((max_seq / ratio.max(1) + 4) * cfg.index_head_dim * 2))
+                    Some(DeviceBuf::alloc_zeroed((max_seq / ratio.max(1) + 16) * cfg.index_head_dim * 2))
                 } else {
                     None
                 },
@@ -874,12 +922,10 @@ impl DeepSeekV41Runner {
             profile_enabled: std::env::var("FUEGO_DS_PROFILE").map(|v| v == "1").unwrap_or(false),
             prof_calls: 0,
             prof_us: [0.0; 12],
-            attn_graphs_t1: vec![None; layer_ids.len()],
-            attn_graphs_t6: vec![None; layer_ids.len()],
-            ffn_graphs_t1: vec![None; layer_ids.len()],
-            ffn_graphs_t6: vec![None; layer_ids.len()],
-            ffn_warmed_t1: false,
-            ffn_warmed_t6: false,
+            attn_graphs: (0..12).map(|_| vec![None; layer_ids.len()]).collect(),
+            tree_attn_graphs: (0..12).map(|_| vec![None; layer_ids.len()]).collect(),
+            ffn_graphs: (0..12).map(|_| vec![None; layer_ids.len()]).collect(),
+            ffn_warmed: [false; 12],
         })
     }
 
@@ -913,11 +959,26 @@ impl DeepSeekV41Runner {
     }
 
     fn allreduce_bf16_inplace_slot(&mut self, buf_ptr: *mut c_void, n_elems: usize, slot: usize) {
-        if self.layout.tp_size <= 1 {
+        if self.layout.tp_size <= 1 || n_elems == 0 {
+            return;
+        }
+        let stream = self.stream;
+        if self.layout.tp_size == 4 {
+            let rdma = self.rdma.as_mut().expect("TP > 1 requires RdmaGroup");
+            if n_elems >= 64 * 5120 {
+                // Zero-copy GPU-UMA Bandwidth-Optimal Ring Reduce-Scatter + AllGather (kills 420 MB CPU copy at 4k!)
+                crate::tp::uma_allreduce_4_ring_bw_inplace(rdma, buf_ptr, n_elems, stream);
+            } else {
+                // Zero-copy GPU-UMA 1-Hop Switch / 2-Hop Ring exchange + GPU BF16 sum (kills D2H+H2D on Decode!)
+                let (rx1, rx2, rx3) = crate::tp::uma_allreduce_4_exchange(rdma, buf_ptr, slot, n_elems, stream);
+                unsafe {
+                    fuego_launch_ds_bf16_add4_inplace(buf_ptr, rx1, rx2, rx3, n_elems as i32, stream);
+                }
+            }
             return;
         }
         let rdma = self.rdma.as_mut().expect("TP > 1 requires RdmaGroup");
-        unsafe { spark_cuda_stream_sync(self.stream) };
+        unsafe { spark_cuda_stream_sync(stream) };
         if self.scratch.rdma_scratch.len() < n_elems {
             self.scratch.rdma_scratch.resize(n_elems, 0);
         }
@@ -925,7 +986,13 @@ impl DeepSeekV41Runner {
         unsafe {
             spark_cuda_memcpy_d2h(host.as_mut_ptr() as *mut c_void, buf_ptr, n_elems * 2);
         }
-        rdma.allreduce_bf16(host, slot);
+        const MAX_CHUNK_ELEMS: usize = 2 * 1024 * 1024;
+        let mut off = 0usize;
+        while off < n_elems {
+            let end = (off + MAX_CHUNK_ELEMS).min(n_elems);
+            rdma.allreduce_bf16(&mut host[off..end], slot);
+            off = end;
+        }
         unsafe {
             spark_cuda_memcpy_h2d(buf_ptr, host.as_ptr() as *const c_void, n_elems * 2);
         }
@@ -940,6 +1007,18 @@ impl DeepSeekV41Runner {
         start_pos: usize,
         shared: &mut DsSharedAttnState,
     ) {
+        self.forward_single_layer_inner(idx, t, start_pos, shared, None);
+    }
+
+    fn forward_single_layer_inner(
+        &mut self,
+        idx: usize,
+        t: usize,
+        start_pos: usize,
+        shared: &mut DsSharedAttnState,
+        tree: Option<&DsTreeMeta>,
+    ) {
+        let is_tree = tree.map(|m| !m.is_linear).unwrap_or(false);
         let h_dim = self.cfg.hidden_size;
         let head_dim = self.cfg.head_dim;
         let rope_dim = self.cfg.qk_rope_head_dim;
@@ -972,21 +1051,38 @@ impl DeepSeekV41Runner {
             };
         }
 
-        // --- 1. Attention sublayer: full CUDA Graph fast path for 36/40 non-kv-source layers (short_ctx_gpu && start_pos > 0)! ---
+        // --- 1. Attention sublayer: full CUDA Graph fast path for 36/40 non-kv-source layers across ALL T=1..8! ---
+        // Supports BOTH Linear (attn_graphs) AND Markov-Branching Tree-DSpark (tree_attn_graphs, zero CPU sync!)
         let end_pos_fast = start_pos + t;
         let cmp_len_fast = if compress_ratio > 0 { end_pos_fast / compress_ratio } else { 0 };
         let short_ctx_fast = compress_ratio == 0 || cmp_len_fast <= self.cfg.index_topk;
-        let use_attn_graph = !self.profile_enabled
+        let t_slot = if t >= 1 && t <= 12 { Some(t - 1) } else { None };
+        let use_linear_attn_graph = !is_tree
+            && !self.profile_enabled
             && self.layout.tp_size == 4
             && self.rdma.is_some()
             && !is_kv_source
             && short_ctx_fast
             && start_pos > 0
-            && ((t == 1 && self.ffn_warmed_t1) || (t == 6 && self.ffn_warmed_t6));
+            && t_slot.map(|ts| self.ffn_warmed[ts]).unwrap_or(false);
+        let use_tree_attn_graph = is_tree
+            && !self.profile_enabled
+            && self.layout.tp_size == 4
+            && self.rdma.is_some()
+            && !is_kv_source
+            && !(is_index_source && !short_ctx_fast)
+            && start_pos > 0
+            && t_slot.map(|ts| self.ffn_warmed[ts]).unwrap_or(false);
+        let use_attn_graph = use_linear_attn_graph || use_tree_attn_graph;
 
         let mut attn_staged_in_graph = false;
         if use_attn_graph {
-            let existing_a = if t == 1 { self.attn_graphs_t1[idx] } else { self.attn_graphs_t6[idx] };
+            let ts = t_slot.unwrap();
+            let existing_a = if use_tree_attn_graph {
+                self.tree_attn_graphs[ts][idx]
+            } else {
+                self.attn_graphs[ts][idx]
+            };
             if let Some(exec) = existing_a {
                 unsafe {
                     assert_eq!(spark_cuda_graph_launch(exec, stream), 0);
@@ -1013,21 +1109,22 @@ impl DeepSeekV41Runner {
                         self.scratch.comb_mix.ptr as *mut f32,
                         t as i32, hc_dim, hc_iters, norm_eps, hc_eps, stream,
                     );
-                    fuego_launch_ds_mhc_pre_norm(
+                    fuego_launch_ds_mhc_pre_norm_dual(
                         self.scratch.h_stream.ptr, self.scratch.pre_mix.ptr as *const f32,
-                        layer.attn_norm.ptr, self.scratch.x_norm.ptr,
+                        layer.attn_norm.ptr, self.scratch.x_norm.ptr, self.scratch.x_norm_f16.ptr,
                         t as i32, h_dim as i32, norm_eps, stream,
                     );
-                    fuego_launch_ds_fp8_ue8m0_gemm(
+                    fuego_launch_ds_fp8_ue8m0_fused_qkv_a_f16in(
                         layer.wq_a.w.ptr, layer.wq_a.s.ptr as *const u8,
-                        self.scratch.x_norm.ptr, self.scratch.qr.ptr,
-                        layer.wq_a.m as i32, layer.wq_a.k as i32, t as i32, stream,
+                        layer.wkv.w.ptr, layer.wkv.s.ptr as *const u8,
+                        self.scratch.x_norm_f16.ptr, self.scratch.qr.ptr, self.scratch.kv_cur.ptr,
+                        layer.wq_a.m as i32, layer.wkv.m as i32, layer.wq_a.k as i32, t as i32, stream,
                     );
-                    fuego_launch_ds_rmsnorm(
+                    fuego_launch_ds_rmsnorm_f16out(
                         self.scratch.qr.ptr, layer.q_norm.ptr, self.scratch.qr.ptr,
                         t as i32, self.cfg.q_lora_rank as i32, norm_eps, stream,
                     );
-                    fuego_launch_ds_fp8_ue8m0_gemm(
+                    fuego_launch_ds_fp8_ue8m0_gemm_f16in(
                         layer.wq_b.w.ptr, layer.wq_b.s.ptr as *const u8,
                         self.scratch.qr.ptr, self.scratch.q.ptr,
                         layer.wq_b.m as i32, layer.wq_b.k as i32, t as i32, stream,
@@ -1035,11 +1132,6 @@ impl DeepSeekV41Runner {
                     fuego_launch_ds_rope_complex(
                         self.scratch.q.ptr, cos_p, sin_p, self.scratch.pos_ids_dev.ptr as *const i32,
                         t as i32, self.layout.n_q_local as i32, head_dim as i32, rope_dim as i32, 0, stream,
-                    );
-                    fuego_launch_ds_fp8_ue8m0_gemm(
-                        layer.wkv.w.ptr, layer.wkv.s.ptr as *const u8,
-                        self.scratch.x_norm.ptr, self.scratch.kv_cur.ptr,
-                        layer.wkv.m as i32, layer.wkv.k as i32, t as i32, stream,
                     );
                     fuego_launch_ds_rmsnorm(
                         self.scratch.kv_cur.ptr, layer.kv_norm.ptr, self.scratch.kv_cur.ptr,
@@ -1050,33 +1142,50 @@ impl DeepSeekV41Runner {
                         t as i32, 1, head_dim as i32, rope_dim as i32, 0, stream,
                     );
                     fuego_launch_ds_act_quant_fp8_inplace(self.scratch.kv_cur.ptr, (t * head_dim) as i32, stream);
-                    fuego_launch_ds_scatter_window_kv_meta(
-                        self.scratch.kv_cur.ptr, kv_st.window_kv.ptr,
-                        self.scratch.step_meta_dev.ptr as *const i32,
-                        t as i32, win as i32, head_dim as i32, stream,
-                    );
-                    fuego_launch_ds_fill_short_topk_idxs_meta(
-                        self.scratch.topk_idxs_dev.ptr as *mut i32,
-                        self.scratch.step_meta_dev.ptr as *const i32,
-                        t as i32, win as i32, compress_ratio as i32, max_total_topk as i32, stream,
-                    );
-                    fuego_launch_ds_sparse_mla_attn_dual_fused_meta(
-                        self.scratch.q.ptr, kv_st.window_kv.ptr, kv_cmp_ptr,
-                        layer.attn_sink.ptr as *const f32,
-                        self.scratch.topk_idxs_dev.ptr as *const i32,
-                        cos_p, sin_p, self.scratch.pos_ids_dev.ptr as *const i32,
-                        self.scratch.step_meta_dev.ptr as *const i32,
-                        self.scratch.attn_out.ptr,
-                        t as i32, self.layout.n_q_local as i32, win as i32,
-                        compress_ratio as i32, rope_dim as i32, softmax_scale, stream,
-                    );
-                    fuego_launch_ds_grouped_wo_a_fp8(
+                    if use_tree_attn_graph {
+                        fuego_launch_ds_tree_stage_window_kv(
+                            self.scratch.kv_cur.ptr, kv_st.window_kv.ptr,
+                            t as i32, win as i32, head_dim as i32, stream,
+                        );
+                        fuego_launch_ds_sparse_mla_attn_dual_fused_meta(
+                            self.scratch.q.ptr, kv_st.window_kv.ptr, kv_cmp_ptr,
+                            layer.attn_sink.ptr as *const f32,
+                            self.scratch.topk_idxs_dev.ptr as *const i32,
+                            cos_p, sin_p, self.scratch.pos_ids_dev.ptr as *const i32,
+                            self.scratch.step_meta_dev.ptr as *const i32,
+                            self.scratch.attn_out.ptr,
+                            t as i32, self.layout.n_q_local as i32, (win + 8) as i32,
+                            compress_ratio as i32, rope_dim as i32, softmax_scale, stream,
+                        );
+                    } else {
+                        fuego_launch_ds_scatter_window_kv_meta(
+                            self.scratch.kv_cur.ptr, kv_st.window_kv.ptr,
+                            self.scratch.step_meta_dev.ptr as *const i32,
+                            t as i32, win as i32, head_dim as i32, stream,
+                        );
+                        fuego_launch_ds_fill_short_topk_idxs_meta(
+                            self.scratch.topk_idxs_dev.ptr as *mut i32,
+                            self.scratch.step_meta_dev.ptr as *const i32,
+                            t as i32, win as i32, compress_ratio as i32, max_total_topk as i32, stream,
+                        );
+                        fuego_launch_ds_sparse_mla_attn_dual_fused_meta(
+                            self.scratch.q.ptr, kv_st.window_kv.ptr, kv_cmp_ptr,
+                            layer.attn_sink.ptr as *const f32,
+                            self.scratch.topk_idxs_dev.ptr as *const i32,
+                            cos_p, sin_p, self.scratch.pos_ids_dev.ptr as *const i32,
+                            self.scratch.step_meta_dev.ptr as *const i32,
+                            self.scratch.attn_out.ptr,
+                            t as i32, self.layout.n_q_local as i32, win as i32,
+                            compress_ratio as i32, rope_dim as i32, softmax_scale, stream,
+                        );
+                    }
+                    fuego_launch_ds_grouped_wo_a_fp8_f16out(
                         layer.wo_a.w.ptr, layer.wo_a.s.ptr as *const u8,
                         self.scratch.attn_out.ptr, self.scratch.wo_a_out.ptr,
                         t as i32, self.layout.n_o_groups_local as i32,
                         self.cfg.o_lora_rank as i32, group_in as i32, stream,
                     );
-                    fuego_launch_ds_fp8_ue8m0_gemm(
+                    fuego_launch_ds_fp8_ue8m0_gemm_f16in(
                         layer.wo_b.w.ptr, layer.wo_b.s.ptr as *const u8,
                         self.scratch.wo_a_out.ptr, self.scratch.sub_out.ptr,
                         layer.wo_b.m as i32, layer.wo_b.k as i32, t as i32, stream,
@@ -1092,7 +1201,11 @@ impl DeepSeekV41Runner {
                     assert_eq!(spark_cuda_graph_end_instantiate(stream, &mut exec), 0);
                     assert_eq!(spark_cuda_graph_launch(exec, stream), 0);
                     spark_cuda_stream_sync(stream);
-                    if t == 1 { self.attn_graphs_t1[idx] = Some(exec); } else { self.attn_graphs_t6[idx] = Some(exec); }
+                    if use_tree_attn_graph {
+                        self.tree_attn_graphs[ts][idx] = Some(exec);
+                    } else {
+                        self.attn_graphs[ts][idx] = Some(exec);
+                    }
                 }
             }
             attn_staged_in_graph = true;
@@ -1219,7 +1332,15 @@ impl DeepSeekV41Runner {
 
             // Update sliding-window ring buffer & stage window KV into `kv_concat`
             let row_bytes = head_dim * 2;
-            if start_pos == 0 {
+            if is_tree {
+                // Tree-DSpark: stage all T tree nodes into non-destructive slots [win .. win + t]
+                spark_cuda_memcpy_d2d_async(
+                    (kv_st.window_kv.ptr as *mut u8).add(win * row_bytes) as *mut c_void,
+                    self.scratch.kv_cur.ptr,
+                    t * row_bytes,
+                    stream,
+                );
+            } else if start_pos == 0 {
                 if t <= win {
                     spark_cuda_memcpy_d2d_async(kv_st.window_kv.ptr, self.scratch.kv_cur.ptr, t * row_bytes, stream);
                 } else {
@@ -1245,30 +1366,44 @@ impl DeepSeekV41Runner {
                     }
                 }
             } else {
-                for ti in 0..t {
-                    let slot = (start_pos + ti) % win;
-                    spark_cuda_memcpy_d2d_async(
-                        (kv_st.window_kv.ptr as *mut u8).add(slot * row_bytes) as *mut c_void,
-                        (self.scratch.kv_cur.ptr as *const u8).add(ti * row_bytes) as *const c_void,
-                        row_bytes,
-                        stream,
-                    );
-                }
+                // 1-kernel GPU scatter for ANY start_pos > 0 and ANY t (kills 170,720 host cudaMemcpyAsync calls at 4k!)
+                fuego_launch_ds_scatter_window_kv_linear(
+                    self.scratch.kv_cur.ptr,
+                    kv_st.window_kv.ptr,
+                    start_pos as i32,
+                    t as i32,
+                    win as i32,
+                    head_dim as i32,
+                    stream,
+                );
             }
             }
         }
         prof_lap!(1);
 
         // Fast GPU-only path when no long-context Indexer top-K selection is needed!
-        let win_kv_slots = if start_pos == 0 { t } else { win };
-        let win_topk = (start_pos + t).min(win);
+        let win_kv_slots = if is_tree { win + 8 } else if start_pos == 0 { t } else { win };
+        let win_topk = if let Some(tm) = tree.filter(|m| !m.is_linear) {
+            (start_pos + tm.max_depth + 1).min(win)
+        } else {
+            (start_pos + t).min(win)
+        };
         let end_pos = start_pos + t;
-        let cmp_len = if compress_ratio > 0 { end_pos / compress_ratio } else { 0 };
-        let short_ctx_gpu = compress_ratio == 0 || cmp_len <= self.cfg.index_topk;
+        let mut cmp_len = if compress_ratio > 0 {
+            if is_tree {
+                if is_kv_source { start_pos / compress_ratio } else { shared.tree_base_cmp_len + shared.tree_stage_owners.len() }
+            } else {
+                end_pos / compress_ratio
+            }
+        } else {
+            0
+        };
+        let short_ctx_gpu = !is_tree && (compress_ratio == 0 || cmp_len <= self.cfg.index_topk);
 
         let mut total_topk = win_topk;
         if compress_ratio > 0 {
             let mut n_new_latents = 0usize;
+            let mut tree_latent_pos: Vec<i32> = Vec::new();
 
             if is_kv_source {
                 let layer = &self.layers[idx];
@@ -1300,6 +1435,12 @@ impl DeepSeekV41Runner {
                             stream,
                         );
                         n_new_latents = t;
+                        if let Some(tm) = tree.filter(|m| !m.is_linear) {
+                            shared.tree_base_cmp_len = start_pos;
+                            shared.tree_stage_owners = (0..t).collect();
+                            tree_latent_pos = tm.pos_ids.clone();
+                            cmp_len = start_pos + n_new_latents;
+                        }
                     } else {
                         // ratio == 2: FP32 wkv + wgate + softmax pool
                         let wgate = comp.wgate.as_ref().unwrap();
@@ -1332,7 +1473,57 @@ impl DeepSeekV41Runner {
                             spark_cuda_memcpy_d2d_async(lkv.ptr, self.scratch.comp_kv_f32.ptr, t * f32_row, stream);
                             spark_cuda_memcpy_d2d_async(lsc.ptr, self.scratch.comp_sc_f32.ptr, t * f32_row, stream);
                         }
-                        if start_pos == 0 {
+                        if let Some(tm) = tree.filter(|m| !m.is_linear) {
+                            // Tree-DSpark non-destructive ratio-2 pooling using scratch rows [t, t+1] (st_kv untouched!)
+                            let mut stage_owners: Vec<usize> = Vec::with_capacity(t);
+                            let tmp_kv_0 = (self.scratch.comp_kv_f32.ptr as *mut u8).add(t * f32_row) as *mut c_void;
+                            let tmp_kv_1 = (self.scratch.comp_kv_f32.ptr as *mut u8).add((t + 1) * f32_row) as *mut c_void;
+                            let tmp_sc_0 = (self.scratch.comp_sc_f32.ptr as *mut u8).add(t * f32_row) as *mut c_void;
+                            let tmp_sc_1 = (self.scratch.comp_sc_f32.ptr as *mut u8).add((t + 1) * f32_row) as *mut c_void;
+                            for ti in 0..t {
+                                let p = tm.pos_ids[ti] as usize;
+                                if (p + 1) % compress_ratio == 0 {
+                                    let (ev_kv, ev_sc) = if ti == 0 {
+                                        (st_kv.ptr as *const c_void, st_sc.ptr as *const c_void)
+                                    } else {
+                                        let pi = tm.parents[ti] as usize;
+                                        (
+                                            (self.scratch.comp_kv_f32.ptr as *const u8).add(pi * f32_row) as *const c_void,
+                                            (self.scratch.comp_sc_f32.ptr as *const u8).add(pi * f32_row) as *const c_void,
+                                        )
+                                    };
+                                    spark_cuda_memcpy_d2d_async(tmp_kv_0, ev_kv, f32_row, stream);
+                                    spark_cuda_memcpy_d2d_async(tmp_kv_1, (self.scratch.comp_kv_f32.ptr as *const u8).add(ti * f32_row) as *const c_void, f32_row, stream);
+                                    spark_cuda_memcpy_d2d_async(tmp_sc_0, ev_sc, f32_row, stream);
+                                    spark_cuda_memcpy_d2d_async(tmp_sc_1, (self.scratch.comp_sc_f32.ptr as *const u8).add(ti * f32_row) as *const c_void, f32_row, stream);
+                                    fuego_launch_ds_compressor_pool2(
+                                        tmp_kv_0 as *const f32,
+                                        tmp_sc_0 as *const f32,
+                                        (self.scratch.comp_latent.ptr as *mut u8).add(n_new_latents * head_dim * 2) as *mut c_void,
+                                        1,
+                                        head_dim as i32,
+                                        stream,
+                                    );
+                                    stage_owners.push(ti);
+                                    tree_latent_pos.push(p as i32);
+                                    n_new_latents += 1;
+                                }
+                            }
+                            if n_new_latents > 0 {
+                                fuego_launch_ds_rmsnorm(
+                                    self.scratch.comp_latent.ptr,
+                                    comp.norm.ptr,
+                                    self.scratch.comp_latent.ptr,
+                                    n_new_latents as i32,
+                                    head_dim as i32,
+                                    norm_eps,
+                                    stream,
+                                );
+                            }
+                            shared.tree_base_cmp_len = start_pos / compress_ratio;
+                            shared.tree_stage_owners = stage_owners;
+                            cmp_len = shared.tree_base_cmp_len + n_new_latents;
+                        } else if start_pos == 0 {
                             let n_pairs = t / compress_ratio;
                             let rem = t % compress_ratio;
                             if rem > 0 {
@@ -1370,33 +1561,59 @@ impl DeepSeekV41Runner {
                                 n_new_latents = n_pairs;
                             }
                         } else {
-                            // Sequential tokens during decode/verify
-                            for ti in 0..t {
-                                let p = start_pos + ti;
-                                let slot = p % compress_ratio;
+                            // O(1)-launch batched ratio-2 pooling for ANY start_pos > 0 and ANY t (kills 12,804 launches at 4k!)
+                            let mut cur_off = 0usize;
+                            if start_pos % 2 == 1 {
                                 spark_cuda_memcpy_d2d_async(
-                                    (st_kv.ptr as *mut u8).add(slot * f32_row) as *mut c_void,
-                                    (self.scratch.comp_kv_f32.ptr as *const u8).add(ti * f32_row) as *const c_void,
+                                    (st_kv.ptr as *mut u8).add(f32_row) as *mut c_void,
+                                    self.scratch.comp_kv_f32.ptr,
                                     f32_row,
                                     stream,
                                 );
                                 spark_cuda_memcpy_d2d_async(
-                                    (st_sc.ptr as *mut u8).add(slot * f32_row) as *mut c_void,
-                                    (self.scratch.comp_sc_f32.ptr as *const u8).add(ti * f32_row) as *const c_void,
+                                    (st_sc.ptr as *mut u8).add(f32_row) as *mut c_void,
+                                    self.scratch.comp_sc_f32.ptr,
                                     f32_row,
                                     stream,
                                 );
-                                if (p + 1) % compress_ratio == 0 {
-                                    fuego_launch_ds_compressor_pool2(
-                                        st_kv.ptr as *const f32,
-                                        st_sc.ptr as *const f32,
-                                        (self.scratch.comp_latent.ptr as *mut u8).add(n_new_latents * head_dim * 2) as *mut c_void,
-                                        1,
-                                        head_dim as i32,
-                                        stream,
-                                    );
-                                    n_new_latents += 1;
-                                }
+                                fuego_launch_ds_compressor_pool2(
+                                    st_kv.ptr as *const f32,
+                                    st_sc.ptr as *const f32,
+                                    self.scratch.comp_latent.ptr,
+                                    1,
+                                    head_dim as i32,
+                                    stream,
+                                );
+                                n_new_latents = 1;
+                                cur_off = 1;
+                            }
+                            let rem_t = t - cur_off;
+                            let n_pairs = rem_t / 2;
+                            if n_pairs > 0 {
+                                fuego_launch_ds_compressor_pool2(
+                                    (self.scratch.comp_kv_f32.ptr as *const u8).add(cur_off * f32_row) as *const f32,
+                                    (self.scratch.comp_sc_f32.ptr as *const u8).add(cur_off * f32_row) as *const f32,
+                                    (self.scratch.comp_latent.ptr as *mut u8).add(n_new_latents * head_dim * 2) as *mut c_void,
+                                    n_pairs as i32,
+                                    head_dim as i32,
+                                    stream,
+                                );
+                                n_new_latents += n_pairs;
+                            }
+                            if rem_t % 2 == 1 {
+                                let last_i = t - 1;
+                                spark_cuda_memcpy_d2d_async(
+                                    st_kv.ptr,
+                                    (self.scratch.comp_kv_f32.ptr as *const u8).add(last_i * f32_row) as *const c_void,
+                                    f32_row,
+                                    stream,
+                                );
+                                spark_cuda_memcpy_d2d_async(
+                                    st_sc.ptr,
+                                    (self.scratch.comp_sc_f32.ptr as *const u8).add(last_i * f32_row) as *const c_void,
+                                    f32_row,
+                                    stream,
+                                );
                             }
                             if n_new_latents > 0 {
                                 fuego_launch_ds_rmsnorm(
@@ -1415,21 +1632,33 @@ impl DeepSeekV41Runner {
             }
             prof_lap!(2);
 
-            // Compute latent_pos_ids directly on GPU (zero host alloc, zero H2D, zero sync!)
+            // Compute latent_pos_ids directly on GPU (or upload tree latent_pos for Tree-DSpark!)
             if is_kv_source && n_new_latents > 0 {
-                unsafe {
-                    fuego_launch_ds_fill_latent_pos(
-                        self.scratch.latent_pos_ids_dev.ptr as *mut i32,
-                        start_pos as i32,
-                        n_new_latents as i32,
-                        compress_ratio as i32,
-                        stream,
-                    );
+                if is_tree {
+                    unsafe {
+                        spark_cuda_stream_sync(stream);
+                        spark_cuda_memcpy_h2d(
+                            self.scratch.latent_pos_ids_dev.ptr,
+                            tree_latent_pos.as_ptr() as *const c_void,
+                            tree_latent_pos.len() * 4,
+                        );
+                    }
+                } else {
+                    unsafe {
+                        fuego_launch_ds_fill_latent_pos(
+                            self.scratch.latent_pos_ids_dev.ptr as *mut i32,
+                            start_pos as i32,
+                            n_new_latents as i32,
+                            compress_ratio as i32,
+                            stream,
+                        );
+                    }
                 }
             }
 
             // Indexer runs BEFORE RoPE/FP4 overwrite of `comp_latent`!
             let mut cmp_idxs_opt: Option<(Vec<i32>, usize)> = None;
+        let mut gpu_topk_filled = false;
             if is_index_source {
                 if cmp_len > 0 {
                     {
@@ -1494,9 +1723,89 @@ impl DeepSeekV41Runner {
                         }
                     }
 
-                    if !short_ctx_gpu {
+                    if let Some(tm) = tree.filter(|m| !m.is_linear) {
+                        let base_cmp = shared.tree_base_cmp_len;
+                        let n_stage = shared.tree_stage_owners.len();
+                        let cmp_topk_len = self.cfg.index_topk.min(cmp_len);
+                        if cmp_len <= self.cfg.index_topk {
+                            let mut out_idxs = vec![-1i32; t * cmp_topk_len];
+                            for qi in 0..t {
+                                let mut col = 0;
+                                for j in 0..base_cmp {
+                                    out_idxs[qi * cmp_topk_len + col] = (j + win_kv_slots) as i32;
+                                    col += 1;
+                                }
+                                for (k, &owner) in shared.tree_stage_owners.iter().enumerate() {
+                                    if (tm.anc_mask[qi] & (1u16 << owner)) != 0 && col < cmp_topk_len {
+                                        out_idxs[qi * cmp_topk_len + col] = (base_cmp + k + win_kv_slots) as i32;
+                                        col += 1;
+                                    }
+                                }
+                            }
+                            shared.last_topk_idxs = out_idxs.clone();
+                            shared.last_topk_len = cmp_topk_len;
+                            shared.last_topk_gpu_len = 0;
+                            cmp_idxs_opt = Some((out_idxs, cmp_topk_len));
+                        } else {
+                            {
+                                let layer = &self.layers[idx];
+                                let idxr = layer.indexer.as_ref().unwrap();
+                                let cos_p = self.cos_cmp.ptr as *const f32;
+                                let sin_p = self.sin_cmp.ptr as *const f32;
+                                unsafe {
+                                    fuego_launch_ds_fp8_ue8m0_gemm(idxr.wq_b.w.ptr, idxr.wq_b.s.ptr as *const u8, self.scratch.qr.ptr, self.scratch.idx_q.ptr, idxr.wq_b.m as i32, idxr.wq_b.k as i32, t as i32, stream);
+                                    fuego_launch_ds_rope_complex(self.scratch.idx_q.ptr, cos_p, sin_p, self.scratch.pos_ids_dev.ptr as *const i32, t as i32, idxr.n_local_heads as i32, self.cfg.index_head_dim as i32, rope_dim as i32, 0, stream);
+                                    fuego_launch_ds_act_quant_fp4_inplace(self.scratch.idx_q.ptr, (t * idxr.n_local_heads * self.cfg.index_head_dim) as i32, 32, 0, stream);
+                                    let w_scale = (self.cfg.index_head_dim as f32).powf(-0.5) * (self.cfg.index_n_heads as f32).powf(-0.5);
+                                    fuego_launch_ds_bf16_linear(idxr.weights_proj.ptr, self.scratch.x_norm.ptr, self.scratch.idx_w.ptr as *mut f32, std::ptr::null_mut(), idxr.n_local_heads as i32, h_dim as i32, t as i32, w_scale, stream);
+                                    fuego_launch_ds_indexer_score(self.scratch.idx_q.ptr, shared.index_k_ptr, self.scratch.idx_w.ptr as *const f32, self.scratch.idx_scores.ptr as *mut f32, t as i32, idxr.n_local_heads as i32, cmp_len as i32, stream);
+                                    spark_cuda_stream_sync(stream);
+                                }
+                            }
+                            let mut scores = vec![0.0f32; t * cmp_len];
+                            unsafe {
+                                spark_cuda_memcpy_d2h(scores.as_mut_ptr() as *mut c_void, self.scratch.idx_scores.ptr, scores.len() * 4);
+                            }
+                            if self.layout.tp_size > 1 {
+                                let rdma = self.rdma.as_mut().expect("TP > 1 requires RdmaGroup");
+                                let mut bf: Vec<u16> = scores.iter().map(|&v| f32_to_bf16(v)).collect();
+                                rdma.allreduce_bf16(&mut bf, 0);
+                                for (s, b) in scores.iter_mut().zip(bf.iter()) {
+                                    *s = bf16_to_f32(*b);
+                                }
+                            }
+                            let mut out_idxs = vec![-1i32; t * cmp_topk_len];
+                            for qi in 0..t {
+                                let row = &mut scores[qi * cmp_len..(qi + 1) * cmp_len];
+                                for k in 0..n_stage {
+                                    let owner = shared.tree_stage_owners[k];
+                                    if (tm.anc_mask[qi] & (1u16 << owner)) == 0 {
+                                        row[base_cmp + k] = f32::NEG_INFINITY;
+                                    }
+                                }
+                                let mut ord: Vec<usize> = (0..cmp_len).collect();
+                                ord.sort_by(|&a, &b| row[b].total_cmp(&row[a]));
+                                let mut top: Vec<usize> = ord[..cmp_topk_len].to_vec();
+                                top.sort_unstable();
+                                for (k, &j) in top.iter().enumerate() {
+                                    out_idxs[qi * cmp_topk_len + k] = if row[j] > f32::NEG_INFINITY {
+                                        (j + win_kv_slots) as i32
+                                    } else {
+                                        -1
+                                    };
+                                }
+                            }
+                            shared.last_topk_idxs = out_idxs.clone();
+                            shared.last_topk_len = cmp_topk_len;
+                            shared.last_topk_gpu_len = 0;
+                            cmp_idxs_opt = Some((out_idxs, cmp_topk_len));
+                        }
+                    } else if !short_ctx_gpu {
                         let cand_src = self.cfg.candidate_source_layer_id;
                         let is_cand_src = cand_src >= 0 && layer_id == cand_src as usize;
+                        let max_cand_slots = self.cfg.candidate_topk_blocks * self.cfg.candidate_block_size;
+                        let use_gpu_topk = cmp_len <= 16384 && cmp_len <= max_cand_slots;
+                        let mut tc_scored_bf16 = false;
                         {
                             let layer = &self.layers[idx];
                             let idxr = layer.indexer.as_ref().unwrap();
@@ -1545,20 +1854,106 @@ impl DeepSeekV41Runner {
                                     w_scale,
                                     stream,
                                 );
-                                fuego_launch_ds_indexer_score(
-                                    self.scratch.idx_q.ptr,
-                                    shared.index_k_ptr,
-                                    self.scratch.idx_w.ptr as *const f32,
-                                    self.scratch.idx_scores.ptr as *mut f32,
-                                    t as i32,
-                                    idxr.n_local_heads as i32,
-                                    cmp_len as i32,
-                                    stream,
-                                );
-                                spark_cuda_stream_sync(stream);
+                                if use_gpu_topk && t >= 32 {
+                                    tc_scored_bf16 = fuego_launch_ds_indexer_score_tc_bf16(
+                                        self.scratch.idx_q.ptr,
+                                        shared.index_k_ptr,
+                                        self.scratch.idx_w.ptr as *const f32,
+                                        self.scratch.idx_scores_bf16.ptr,
+                                        t as i32,
+                                        idxr.n_local_heads as i32,
+                                        cmp_len as i32,
+                                        start_pos as i32,
+                                        compress_ratio as i32,
+                                        stream,
+                                    ) != 0;
+                                }
+                                if !tc_scored_bf16 {
+                                    fuego_launch_ds_indexer_score(
+                                        self.scratch.idx_q.ptr,
+                                        shared.index_k_ptr,
+                                        self.scratch.idx_w.ptr as *const f32,
+                                        self.scratch.idx_scores.ptr as *mut f32,
+                                        t as i32,
+                                        idxr.n_local_heads as i32,
+                                        cmp_len as i32,
+                                        stream,
+                                    );
+                                }
                             }
                         }
 
+                        if use_gpu_topk {
+                            let n_el = t * cmp_len;
+                            let cmp_topk_len = self.cfg.index_topk.min(cmp_len);
+                            if !tc_scored_bf16 {
+                                unsafe {
+                                    fuego_launch_ds_f32_to_bf16(
+                                        self.scratch.idx_scores.ptr as *const f32,
+                                        self.scratch.idx_scores_bf16.ptr,
+                                        n_el as i32,
+                                        stream,
+                                    );
+                                }
+                            }
+                            if self.layout.tp_size == 4 && self.rdma.is_some() {
+                                // Zero-copy GPU-UMA Ring-BW AllReduce on idx_scores_bf16 (kills 182 MB CPU D2H/H2D at 4k!)
+                                crate::tp::uma_allreduce_4_ring_bw_inplace(
+                                    self.rdma.as_mut().unwrap(),
+                                    self.scratch.idx_scores_bf16.ptr,
+                                    n_el,
+                                    stream,
+                                );
+                            } else if self.layout.tp_size > 1 {
+                                unsafe { spark_cuda_stream_sync(stream); }
+                                let mut bf = vec![0u16; n_el];
+                                unsafe {
+                                    spark_cuda_memcpy_d2h(
+                                        bf.as_mut_ptr() as *mut c_void,
+                                        self.scratch.idx_scores_bf16.ptr,
+                                        n_el * 2,
+                                    );
+                                }
+                                let rdma = self.rdma.as_mut().expect("TP > 1 requires RdmaGroup");
+                                const MAX_CHUNK: usize = 2 * 1024 * 1024;
+                                let mut off = 0usize;
+                                let mut chunk_idx = 0usize;
+                                while off < bf.len() {
+                                    let end = (off + MAX_CHUNK).min(bf.len());
+                                    rdma.allreduce_bf16(&mut bf[off..end], (chunk_idx & 3) * 2);
+                                    off = end;
+                                    chunk_idx += 1;
+                                }
+                                unsafe {
+                                    spark_cuda_memcpy_h2d(
+                                        self.scratch.idx_scores_bf16.ptr,
+                                        bf.as_ptr() as *const c_void,
+                                        n_el * 2,
+                                    );
+                                }
+                            }
+                            unsafe {
+                                fuego_launch_ds_indexer_topk_and_win_gpu(
+                                    self.scratch.idx_scores_bf16.ptr,
+                                    self.scratch.topk_idxs_dev.ptr as *mut i32,
+                                    self.scratch.last_cmp_topk_dev.ptr as *mut i32,
+                                    start_pos as i32,
+                                    t as i32,
+                                    win as i32,
+                                    win_kv_slots as i32,
+                                    win_topk as i32,
+                                    compress_ratio as i32,
+                                    cmp_len as i32,
+                                    cmp_topk_len as i32,
+                                    stream,
+                                );
+                            }
+                            shared.last_topk_gpu_len = cmp_topk_len;
+                            shared.last_topk_len = 0;
+                            gpu_topk_filled = true;
+                            total_topk = win_topk + cmp_topk_len;
+                        } else {
+                        unsafe { spark_cuda_stream_sync(stream); }
                         let mut scores = vec![0.0f32; t * cmp_len];
                         unsafe {
                             spark_cuda_memcpy_d2h(
@@ -1570,7 +1965,15 @@ impl DeepSeekV41Runner {
                         if self.layout.tp_size > 1 {
                             let rdma = self.rdma.as_mut().expect("TP > 1 requires RdmaGroup");
                             let mut bf: Vec<u16> = scores.iter().map(|&v| f32_to_bf16(v)).collect();
-                            rdma.allreduce_bf16(&mut bf, 0);
+                            const MAX_CHUNK: usize = 2 * 1024 * 1024;
+                            let mut off = 0usize;
+                            let mut chunk_idx = 0usize;
+                            while off < bf.len() {
+                                let end = (off + MAX_CHUNK).min(bf.len());
+                                rdma.allreduce_bf16(&mut bf[off..end], (chunk_idx & 3) * 2);
+                                off = end;
+                                chunk_idx += 1;
+                            }
                             for (s, b) in scores.iter_mut().zip(bf.iter()) {
                                 *s = bf16_to_f32(*b);
                             }
@@ -1642,9 +2045,27 @@ impl DeepSeekV41Runner {
                         }
                         shared.last_topk_idxs = out_idxs.clone();
                         shared.last_topk_len = cmp_topk_len;
+                        shared.last_topk_gpu_len = 0;
                         cmp_idxs_opt = Some((out_idxs, cmp_topk_len));
+                        }
                     }
                 }
+            } else if !short_ctx_gpu && shared.last_topk_gpu_len > 0 {
+                let cmp_topk_len = shared.last_topk_gpu_len;
+                unsafe {
+                    fuego_launch_ds_fill_win_and_cached_cmp(
+                        self.scratch.topk_idxs_dev.ptr as *mut i32,
+                        self.scratch.last_cmp_topk_dev.ptr as *const i32,
+                        start_pos as i32,
+                        t as i32,
+                        win as i32,
+                        win_topk as i32,
+                        cmp_topk_len as i32,
+                        stream,
+                    );
+                }
+                gpu_topk_filled = true;
+                total_topk = win_topk + cmp_topk_len;
             } else if !short_ctx_gpu && shared.last_topk_len > 0 {
                 cmp_idxs_opt = Some((shared.last_topk_idxs.clone(), shared.last_topk_len));
             }
@@ -1683,7 +2104,9 @@ impl DeepSeekV41Runner {
                 }
             }
 
-            if short_ctx_gpu {
+            if gpu_topk_filled {
+                // Already filled directly on GPU (2-Pass BF16 Radix Top-K + win_idxs)!
+            } else if short_ctx_gpu {
                 total_topk = win_topk + cmp_len;
                 unsafe {
                     fuego_launch_ds_fill_short_topk_idxs(
@@ -1701,7 +2124,32 @@ impl DeepSeekV41Runner {
             } else {
                 // Build win_idxs + merge long-context Indexer top-K and upload synchronously (zero UAF!)
                 let mut win_idxs = vec![-1i32; t * win_topk];
-                if start_pos == 0 {
+                if let Some(tm) = tree.filter(|m| !m.is_linear) {
+                    for qi in 0..t {
+                        let mut ancs = Vec::with_capacity(t);
+                        let mut cur = qi as i32;
+                        while cur >= 0 {
+                            ancs.push(cur as usize);
+                            cur = tm.parents[cur as usize];
+                        }
+                        ancs.reverse();
+                        let q_pos = tm.pos_ids[qi] as usize;
+                        let win_start = (q_pos + 1).saturating_sub(win);
+                        let mut col = 0;
+                        for p in win_start..start_pos {
+                            if col < win_topk {
+                                win_idxs[qi * win_topk + col] = (p % win) as i32;
+                                col += 1;
+                            }
+                        }
+                        for &a in &ancs {
+                            if col < win_topk {
+                                win_idxs[qi * win_topk + col] = (win + a) as i32;
+                                col += 1;
+                            }
+                        }
+                    }
+                } else if start_pos == 0 {
                     for qi in 0..t {
                         let base = (qi as isize - win as isize + 1).max(0);
                         for j in 0..win_topk {
@@ -1754,6 +2202,41 @@ impl DeepSeekV41Runner {
                     );
                 }
             }
+        } else if let Some(tm) = tree.filter(|m| !m.is_linear) {
+            // compress_ratio == 0 (layers 0..1) in Tree-DSpark mode: exact tree-ancestor sliding window!
+            let mut win_idxs = vec![-1i32; t * win_topk];
+            for qi in 0..t {
+                let mut ancs = Vec::with_capacity(t);
+                let mut cur = qi as i32;
+                while cur >= 0 {
+                    ancs.push(cur as usize);
+                    cur = tm.parents[cur as usize];
+                }
+                ancs.reverse();
+                let q_pos = tm.pos_ids[qi] as usize;
+                let win_start = (q_pos + 1).saturating_sub(win);
+                let mut col = 0;
+                for p in win_start..start_pos {
+                    if col < win_topk {
+                        win_idxs[qi * win_topk + col] = (p % win) as i32;
+                        col += 1;
+                    }
+                }
+                for &a in &ancs {
+                    if col < win_topk {
+                        win_idxs[qi * win_topk + col] = (win + a) as i32;
+                        col += 1;
+                    }
+                }
+            }
+            unsafe {
+                spark_cuda_stream_sync(stream);
+                spark_cuda_memcpy_h2d(
+                    self.scratch.topk_idxs_dev.ptr,
+                    win_idxs.as_ptr() as *const c_void,
+                    win_idxs.len() * 4,
+                );
+            }
         } else {
             // compress_ratio == 0 (layers 0..1): pure sliding window filled directly on GPU!
             unsafe {
@@ -1779,7 +2262,7 @@ impl DeepSeekV41Runner {
         };
         {
             let layer = &self.layers[idx];
-            let kv_win_ptr = if start_pos == 0 { self.scratch.kv_cur.ptr as *const c_void } else { self.kv_states[idx].window_kv.ptr as *const c_void };
+            let kv_win_ptr = if start_pos == 0 && !is_tree { self.scratch.kv_cur.ptr as *const c_void } else { self.kv_states[idx].window_kv.ptr as *const c_void };
             let kv_cmp_ptr = if compress_ratio > 0 && cmp_len > 0 { shared.compress_kv_ptr } else { std::ptr::null() };
             unsafe {
                 fuego_launch_ds_sparse_mla_attn_dual_fused(
@@ -1832,11 +2315,11 @@ impl DeepSeekV41Runner {
         prof_lap!(5);
         } // end if !attn_staged_in_graph
 
-        // Zero-copy UMA GPU RDMA AllReduce (Attn) + Split CUDA Graph for ENTIRE MoE FFN sublayer!
+        // Zero-copy UMA GPU RDMA AllReduce (Attn) + Split CUDA Graph for ENTIRE MoE FFN sublayer across ALL T=1..8!
         let use_ffn_graph = !self.profile_enabled
             && self.layout.tp_size == 4
             && self.rdma.is_some()
-            && ((t == 1 && self.ffn_warmed_t1) || (t == 6 && self.ffn_warmed_t6));
+            && t_slot.map(|ts| self.ffn_warmed[ts]).unwrap_or(false);
 
         if self.layout.tp_size == 4 && self.rdma.is_some() {
             // Throttled Blackwell L2 prefetch (~4.9 MB) of THIS layer's immediate FFN weights during Attn RDMA!
@@ -1847,6 +2330,26 @@ impl DeepSeekV41Runner {
                     (l.gate_w.ptr as *const c_void, l.gate_w.bytes),
                 ]
             };
+            if t >= 64 && !attn_staged_in_graph && !use_ffn_graph {
+                crate::tp::uma_allreduce_4_ring_bw_inplace(
+                    self.rdma.as_mut().unwrap(),
+                    self.scratch.sub_out.ptr,
+                    t * h_dim,
+                    stream,
+                );
+                unsafe {
+                    fuego_launch_ds_mhc_post_combine(
+                        self.scratch.sub_out.ptr,
+                        self.scratch.h_stream.ptr,
+                        self.scratch.post_mix.ptr as *const f32,
+                        self.scratch.comb_mix.ptr as *const f32,
+                        self.scratch.h_stream_alt.ptr,
+                        t as i32,
+                        h_dim as i32,
+                        stream,
+                    );
+                }
+            } else {
             let (rx1, rx2, rx3) = if attn_staged_in_graph {
                 unsafe { crate::tp::launch_l2_prefetch_4(&pf_ffn, self.pf_stream); }
                 crate::tp::uma_exchange_4(self.rdma.as_mut().unwrap(), 0, t * h_dim * 2)
@@ -1875,7 +2378,8 @@ impl DeepSeekV41Runner {
                 Vec::new()
             };
             if use_ffn_graph {
-                let existing = if t == 1 { self.ffn_graphs_t1[idx] } else { self.ffn_graphs_t6[idx] };
+                let ts = t_slot.unwrap();
+                let existing = self.ffn_graphs[ts][idx];
                 if let Some(exec) = existing {
                     unsafe {
                         assert_eq!(spark_cuda_graph_launch(exec, stream), 0);
@@ -1903,11 +2407,12 @@ impl DeepSeekV41Runner {
                             self.scratch.comb_mix.ptr as *mut f32,
                             t as i32, hc_dim, hc_iters, norm_eps, hc_eps, stream,
                         );
-                        fuego_launch_ds_mhc_pre_norm(
+                        fuego_launch_ds_mhc_pre_norm_dual(
                             self.scratch.h_stream_alt.ptr,
                             self.scratch.pre_mix_next.ptr as *const f32,
                             layer.ffn_norm.ptr,
                             self.scratch.x_norm.ptr,
+                            self.scratch.x_norm_f16.ptr,
                             t as i32, h_dim as i32, norm_eps, stream,
                         );
                         fuego_launch_ds_bf16_linear(
@@ -1923,22 +2428,22 @@ impl DeepSeekV41Runner {
                             t as i32, layer.n_routed_experts as i32, layer.top_k as i32,
                             1.0, self.cfg.routed_scaling_factor, 1, stream,
                         );
-                        fuego_launch_ds_mxfp4_moe(
+                        fuego_launch_ds_mxfp4_moe_f16in(
                             layer.w1_all.ptr as *const u8, layer.s1_all.ptr as *const u8,
                             layer.w3_all.ptr as *const u8, layer.s3_all.ptr as *const u8,
                             layer.w2_all.ptr as *const u8, layer.s2_all.ptr as *const u8,
-                            self.scratch.x_norm.ptr,
+                            self.scratch.x_norm_f16.ptr,
                             self.scratch.moe_ids.ptr as *const i32,
                             self.scratch.moe_weights.ptr as *const f32,
                             self.scratch.moe_mid.ptr, self.scratch.sub_out.ptr,
                             t as i32, layer.top_k as i32, h_dim as i32, self.layout.inter_local as i32,
                             self.cfg.swiglu_limit, stream,
                         );
-                        fuego_launch_ds_shared_mlp_accum(
+                        fuego_launch_ds_shared_mlp_accum_f16in(
                             layer.sh_w1.w.ptr, layer.sh_w1.s.ptr as *const u8,
                             layer.sh_w3.w.ptr, layer.sh_w3.s.ptr as *const u8,
                             layer.sh_w2.w.ptr, layer.sh_w2.s.ptr as *const u8,
-                            self.scratch.x_norm.ptr, self.scratch.sh_gate.ptr, self.scratch.sub_out.ptr,
+                            self.scratch.x_norm_f16.ptr, self.scratch.sh_gate.ptr, self.scratch.sub_out.ptr,
                             self.layout.inter_local as i32, h_dim as i32, t as i32, self.cfg.swiglu_limit, stream,
                         );
                         crate::tp::uma_stage_2hop_async(
@@ -1952,7 +2457,7 @@ impl DeepSeekV41Runner {
                         assert_eq!(spark_cuda_graph_end_instantiate(stream, &mut exec), 0);
                         assert_eq!(spark_cuda_graph_launch(exec, stream), 0);
                         spark_cuda_stream_sync(stream);
-                        if t == 1 { self.ffn_graphs_t1[idx] = Some(exec); } else { self.ffn_graphs_t6[idx] = Some(exec); }
+                        self.ffn_graphs[ts][idx] = Some(exec);
                     }
                 }
                 unsafe { crate::tp::launch_l2_prefetch_4(&pf_next, self.pf_stream); }
@@ -1983,6 +2488,7 @@ impl DeepSeekV41Runner {
                     h_dim as i32,
                     stream,
                 );
+            }
             }
         } else {
             self.allreduce_bf16_inplace(self.scratch.sub_out.ptr, t * h_dim);
@@ -2119,29 +2625,50 @@ impl DeepSeekV41Runner {
             } else {
                 Vec::new()
             };
-            let (rx1, rx2, rx3) = crate::tp::uma_allreduce_4_exchange_pf(
-                self.rdma.as_mut().unwrap(),
-                self.scratch.sub_out.ptr,
-                2,
-                t * h_dim,
-                stream,
-                self.pf_stream,
-                &pf_next,
-            );
-            unsafe {
-                fuego_launch_ds_mhc_post_combine_tp4(
+            if t >= 64 {
+                crate::tp::uma_allreduce_4_ring_bw_inplace(
+                    self.rdma.as_mut().unwrap(),
                     self.scratch.sub_out.ptr,
-                    rx1,
-                    rx2,
-                    rx3,
-                    self.scratch.h_stream_alt.ptr,
-                    self.scratch.post_mix.ptr as *const f32,
-                    self.scratch.comb_mix.ptr as *const f32,
-                    self.scratch.h_stream.ptr,
-                    t as i32,
-                    h_dim as i32,
+                    t * h_dim,
                     stream,
                 );
+                unsafe {
+                    fuego_launch_ds_mhc_post_combine(
+                        self.scratch.sub_out.ptr,
+                        self.scratch.h_stream_alt.ptr,
+                        self.scratch.post_mix.ptr as *const f32,
+                        self.scratch.comb_mix.ptr as *const f32,
+                        self.scratch.h_stream.ptr,
+                        t as i32,
+                        h_dim as i32,
+                        stream,
+                    );
+                }
+            } else {
+                let (rx1, rx2, rx3) = crate::tp::uma_allreduce_4_exchange_pf(
+                    self.rdma.as_mut().unwrap(),
+                    self.scratch.sub_out.ptr,
+                    2,
+                    t * h_dim,
+                    stream,
+                    self.pf_stream,
+                    &pf_next,
+                );
+                unsafe {
+                    fuego_launch_ds_mhc_post_combine_tp4(
+                        self.scratch.sub_out.ptr,
+                        rx1,
+                        rx2,
+                        rx3,
+                        self.scratch.h_stream_alt.ptr,
+                        self.scratch.post_mix.ptr as *const f32,
+                        self.scratch.comb_mix.ptr as *const f32,
+                        self.scratch.h_stream.ptr,
+                        t as i32,
+                        h_dim as i32,
+                        stream,
+                    );
+                }
             }
         } else {
             self.allreduce_bf16_inplace(self.scratch.sub_out.ptr, t * h_dim);
@@ -2161,28 +2688,98 @@ impl DeepSeekV41Runner {
         prof_lap!(10);
     }
 
-    /// Run `self.layers` in sequence on `token_ids` starting at `start_pos`, returning the final
-    /// collapsed hidden state `[T, 5120]` (or greedy next token if `head_w` is loaded).
-    pub fn forward_tokens(&mut self, token_ids: &[u32], start_pos: usize) -> Result<Vec<f32>, String> {
+    /// Run `self.layers` in sequence on `token_ids` starting at `start_pos` without D2H sync,
+    /// leaving the collapsed hidden state `[last_chunk_t, 5120]` in `self.scratch.x_norm` on GPU!
+    /// Automatically chunks long prompts (> `self.scratch.max_t`) for zero-OOM 4k/16k+ prefill!
+    pub fn forward_tokens_gpu(&mut self, token_ids: &[u32], start_pos: usize) -> Result<usize, String> {
+        self.forward_tokens_inner(token_ids, start_pos, None)
+    }
+
+    fn forward_tokens_inner(
+        &mut self,
+        token_ids: &[u32],
+        start_pos: usize,
+        tree: Option<&DsTreeMeta>,
+    ) -> Result<usize, String> {
+        let is_tree = tree.map(|m| !m.is_linear).unwrap_or(false);
+        let max_t = self.scratch.max_t;
+        if !is_tree && token_ids.len() > max_t {
+            let mut off = 0usize;
+            let mut last_len = 0usize;
+            while off < token_ids.len() {
+                let end = (off + max_t).min(token_ids.len());
+                last_len = self.forward_tokens_inner(&token_ids[off..end], start_pos + off, None)?;
+                off = end;
+            }
+            return Ok(last_len);
+        }
         let t = token_ids.len();
         let h_dim = self.cfg.hidden_size;
         let stream = self.stream;
 
         // 1. Embed lookup -> expand to 4 HC lanes + identity pre_mix [1, 0, 0, 0] + upload 24B step_meta!
-        let meta_host: [i32; 6] = [
-            start_pos as i32,
-            (start_pos + t).min(self.cfg.sliding_window) as i32,
-            ((start_pos + t) / 2) as i32,
-            (start_pos + t) as i32,
-            0,
-            0,
-        ];
+        let meta_host: [i32; 6] = if let Some(tm) = tree.filter(|m| !m.is_linear) {
+            let win_topk = (start_pos + tm.max_depth + 1).min(self.cfg.sliding_window);
+            let n_stage_r2 = (0..t).filter(|&i| (tm.pos_ids[i] as usize + 1) % 2 == 0).count();
+            let cmp_r2 = (start_pos / 2 + n_stage_r2).min(self.cfg.index_topk);
+            let cmp_r1 = (start_pos + t).min(self.cfg.index_topk);
+            [start_pos as i32, win_topk as i32, cmp_r2 as i32, cmp_r1 as i32, 0, 0]
+        } else {
+            [
+                start_pos as i32,
+                (start_pos + t).min(self.cfg.sliding_window) as i32,
+                ((start_pos + t) / 2) as i32,
+                (start_pos + t) as i32,
+                0,
+                0,
+            ]
+        };
         self.scratch.step_meta_dev.copy_from_slice(unsafe {
             std::slice::from_raw_parts(meta_host.as_ptr() as *const u8, 24)
         });
+        // For Tree-DSpark: pre-upload L0..L1 tree window indices ONCE before Layer 0 so L0 & L1 run 100% CUDA-graphed!
+        if let Some(tm) = tree.filter(|m| !m.is_linear) {
+            let win = self.cfg.sliding_window;
+            let win_topk = (start_pos + tm.max_depth + 1).min(win);
+            let mut win_idxs = vec![-1i32; t * win_topk];
+            for qi in 0..t {
+                let mut ancs = Vec::with_capacity(t);
+                let mut cur = qi as i32;
+                while cur >= 0 {
+                    ancs.push(cur as usize);
+                    cur = tm.parents[cur as usize];
+                }
+                ancs.reverse();
+                let q_pos = tm.pos_ids[qi] as usize;
+                let win_start = (q_pos + 1).saturating_sub(win);
+                let mut col = 0;
+                for p in win_start..start_pos {
+                    if col < win_topk {
+                        win_idxs[qi * win_topk + col] = (p % win) as i32;
+                        col += 1;
+                    }
+                }
+                for &a in &ancs {
+                    if col < win_topk {
+                        win_idxs[qi * win_topk + col] = (win + a) as i32;
+                        col += 1;
+                    }
+                }
+            }
+            unsafe {
+                spark_cuda_memcpy_h2d(
+                    self.scratch.topk_idxs_dev.ptr,
+                    win_idxs.as_ptr() as *const c_void,
+                    win_idxs.len() * 4,
+                );
+            }
+        }
         let embed = self.embed_w.as_ref().ok_or("embed_w not loaded")?;
         unsafe {
             for (ti, &tok) in token_ids.iter().enumerate() {
+                if (tok as usize) >= self.cfg.vocab_size {
+                    return Err(format!("token_id {} out of vocab range {}", tok, self.cfg.vocab_size));
+                }
                 spark_cuda_memcpy_d2d_async(
                     (self.scratch.x_norm.ptr as *mut u8).add(ti * h_dim * 2) as *mut c_void,
                     (embed.ptr as *const u8).add((tok as usize) * h_dim * 2) as *const c_void,
@@ -2199,6 +2796,14 @@ impl DeepSeekV41Runner {
                 self.cfg.hc_mult as i32,
                 stream,
             );
+            if let Some(tm) = tree.filter(|m| !m.is_linear) {
+                spark_cuda_stream_sync(stream);
+                spark_cuda_memcpy_h2d(
+                    self.scratch.pos_ids_dev.ptr,
+                    tm.pos_ids.as_ptr() as *const c_void,
+                    tm.pos_ids.len() * 4,
+                );
+            }
         }
 
         let mut shared = DsSharedAttnState {
@@ -2206,15 +2811,32 @@ impl DeepSeekV41Runner {
             index_k_ptr: std::ptr::null(),
             last_topk_idxs: Vec::new(),
             last_topk_len: 0,
+            last_topk_gpu_len: 0,
             l20_candidates: Vec::new(),
             l20_cmp_len: 0,
+            tree_stage_owners: Vec::new(),
+            tree_base_cmp_len: 0,
         };
 
-        // Precompute Engram n-gram hashes if active
-        let engram_hashes = self
-            .engram_hash
-            .as_mut()
-            .map(|eh| eh.push_and_hash(token_ids, start_pos));
+        // Precompute Engram n-gram hashes & launch async O_DIRECT QD=64 prefetch BEFORE Layer 0 starts!
+        let engram_hashes = self.engram_hash.as_mut().map(|eh| {
+            if let Some(tm) = tree.filter(|m| !m.is_linear) {
+                eh.hash_tree(token_ids, &tm.parents, start_pos)
+            } else {
+                eh.push_and_hash(token_ids, start_pos)
+            }
+        });
+        if let (Some(ref hashes_all), Some(host_rank)) = (&engram_hashes, self.engram_host_rank) {
+            if self.layout.tp_rank == host_rank {
+                for l in &mut self.layers {
+                    if let Some(ref mut eng) = l.engram {
+                        if let Some(ref mut tbl) = eng.table {
+                            tbl.start_async_prefetch(&hashes_all[eng.engram_idx]);
+                        }
+                    }
+                }
+            }
+        }
 
         let n_layers = self.layers.len();
         if self.profile_enabled {
@@ -2238,22 +2860,29 @@ impl DeepSeekV41Runner {
                     let row_bytes = hd + sc; // 264
                     let n_total_cols = (self.cfg.engram_max_ngram_size - 1) * self.cfg.engram_n_heads; // 24
 
-                    let mut packed = vec![0u8; n_rows * row_bytes];
-                    if self.layout.tp_rank == host_rank {
+                    let mut packed = if self.layout.tp_rank == host_rank {
                         let tbl = self.layers[idx].engram.as_mut().unwrap().table.as_mut().unwrap();
-                        for (ri, &rid) in row_ids.iter().enumerate() {
-                            let base = ri * row_bytes;
-                            let (w_dst, s_dst) = packed[base..base + row_bytes].split_at_mut(hd);
-                            tbl.fetch_row(rid, w_dst, s_dst)?;
-                        }
-                    }
+                        tbl.finish_async_prefetch()?
+                    } else {
+                        vec![0u8; n_rows * row_bytes]
+                    };
                     if self.layout.tp_size > 1 {
-                        // Dedicated slots 4,5 (Switch 1-Hop Direct on Switch, 2-Hop relay on Ring!)
+                        // Dedicated slots 4,5 (Switch 1-Hop Direct on Switch, 2-Hop relay on Ring!), chunked <= 4 MB!
                         let grp = self.rdma.as_mut().unwrap();
-                        if crate::tp::use_switch_1hop_uma(grp) {
-                            grp.broadcast_bytes_1hop(host_rank, &mut packed, 4);
-                        } else {
-                            grp.broadcast_bytes(host_rank, &mut packed, 4);
+                        let use_1hop = crate::tp::use_switch_1hop_uma(grp);
+                        const MAX_BCAST_BYTES: usize = 4 * 1024 * 1024;
+                        let mut off = 0usize;
+                        while off < packed.len() {
+                            let end = (off + MAX_BCAST_BYTES).min(packed.len());
+                            if use_1hop {
+                                grp.broadcast_bytes_1hop(host_rank, &mut packed[off..end], 4);
+                            } else {
+                                grp.broadcast_bytes(host_rank, &mut packed[off..end], 4);
+                            }
+                            if end < packed.len() {
+                                let _ = grp.allreduce_argmax_f32(0, 0.0, 6);
+                            }
+                            off = end;
                         }
                     }
 
@@ -2336,15 +2965,13 @@ impl DeepSeekV41Runner {
                     }
                 }
             }
-            self.forward_single_layer(idx, t, start_pos, &mut shared);
+            self.forward_single_layer_inner(idx, t, start_pos, &mut shared, tree);
         }
-        if t == 1 {
-            self.ffn_warmed_t1 = true;
-        } else if t == 6 {
-            self.ffn_warmed_t6 = true;
+        if t >= 1 && t <= 12 {
+            self.ffn_warmed[t - 1] = true;
         }
 
-        // Collapse 4 HC lanes using final `pre_mix`
+        // Collapse 4 HC lanes using final `pre_mix` (stays 100% on GPU for zero-stall lm_head!)
         unsafe {
             fuego_launch_ds_hc_collapse(
                 self.scratch.h_stream.ptr,
@@ -2355,12 +2982,19 @@ impl DeepSeekV41Runner {
                 0,
                 stream,
             );
-            spark_cuda_stream_sync(stream);
         }
+        Ok(t)
+    }
 
-        let mut out_bf16 = vec![0u16; t * h_dim];
+    /// Run `self.layers` in sequence on `token_ids` starting at `start_pos`, returning the final
+    /// collapsed hidden state `[T, 5120]` on host (used for parity & diagnostics).
+    pub fn forward_tokens(&mut self, token_ids: &[u32], start_pos: usize) -> Result<Vec<f32>, String> {
+        let last_t = self.forward_tokens_gpu(token_ids, start_pos)?;
+        let h_dim = self.cfg.hidden_size;
+        unsafe { spark_cuda_stream_sync(self.stream); }
+        let mut out_bf16 = vec![0u16; last_t * h_dim];
         unsafe {
-            spark_cuda_memcpy_d2h(out_bf16.as_mut_ptr() as *mut c_void, self.scratch.x_norm.ptr, t * h_dim * 2);
+            spark_cuda_memcpy_d2h(out_bf16.as_mut_ptr() as *mut c_void, self.scratch.x_norm.ptr, last_t * h_dim * 2);
         }
         Ok(out_bf16.into_iter().map(bf16_to_f32).collect())
     }
@@ -2414,11 +3048,30 @@ impl DeepSeekV41Runner {
     }
 
     /// Run full backbone on `tokens` (`T <= 8`) at `start_pos` and return exact greedy predictions
-    /// for all `T` positions using a SINGLE batched `lm_head` pass (6x less head DRAM traffic!).
+    /// for all `T` positions using ONE batched `lm_head` + ONE batched `argmax` + ONE RDMA round-trip!
     pub fn verify_block_greedy(&mut self, tokens: &[u32], start_pos: usize) -> Result<Vec<(u32, f32)>, String> {
-        let _ = self.forward_tokens(tokens, start_pos)?;
-        let t = tokens.len();
-        if t > 8 {
+        let _ = self.forward_tokens_gpu(tokens, start_pos)?;
+        self.batched_lm_head_argmax(tokens.len())
+    }
+
+    /// Run exact Markov-Branching Tree-DSpark verification (`T <= 8`, arbitrary tree `parents`).
+    /// Pure linear chains automatically take the 100% CUDA-graphed `verify_block_greedy` fast path!
+    pub fn verify_block_tree_greedy(
+        &mut self,
+        tokens: &[u32],
+        parents: &[i32],
+        start_pos: usize,
+    ) -> Result<Vec<(u32, f32)>, String> {
+        let tm = DsTreeMeta::new(parents, start_pos);
+        if tm.is_linear {
+            return self.verify_block_greedy(tokens, start_pos);
+        }
+        let _ = self.forward_tokens_inner(tokens, start_pos, Some(&tm))?;
+        self.batched_lm_head_argmax(tokens.len())
+    }
+
+    fn batched_lm_head_argmax(&mut self, t: usize) -> Result<Vec<(u32, f32)>, String> {
+        if t > 12 {
             let mut preds = Vec::with_capacity(t);
             for i in 0..t {
                 preds.push(self.greedy_head_at(i)?);
@@ -2451,35 +3104,180 @@ impl DeepSeekV41Runner {
                 1.0,
                 stream,
             );
+            fuego_launch_ds_argmax_batch_f32(
+                self.scratch.logits_local.ptr as *const f32,
+                vl as i32,
+                t as i32,
+                self.scratch.argmax_id.ptr as *mut i32,
+                self.scratch.argmax_val.ptr as *mut f32,
+                stream,
+            );
+            spark_cuda_stream_sync(stream);
         }
-        let mut preds = Vec::with_capacity(t);
+        let mut id_raw = [0u8; 64];
+        let mut val_raw = [0u8; 64];
+        unsafe {
+            spark_cuda_memcpy_d2h(id_raw.as_mut_ptr() as *mut c_void, self.scratch.argmax_id.ptr, t * 4);
+            spark_cuda_memcpy_d2h(val_raw.as_mut_ptr() as *mut c_void, self.scratch.argmax_val.ptr, t * 4);
+        }
+        let mut local_pairs = Vec::with_capacity(t);
         for i in 0..t {
-            unsafe {
-                let lptr = (self.scratch.logits_local.ptr as *const f32).add(i * vl);
-                fuego_launch_ds_argmax_f32(
-                    lptr,
-                    vl as i32,
-                    self.scratch.argmax_id.ptr as *mut i32,
-                    self.scratch.argmax_val.ptr as *mut f32,
+            let lid = i32::from_le_bytes([id_raw[i * 4], id_raw[i * 4 + 1], id_raw[i * 4 + 2], id_raw[i * 4 + 3]]);
+            let lv = f32::from_le_bytes([val_raw[i * 4], val_raw[i * 4 + 1], val_raw[i * 4 + 2], val_raw[i * 4 + 3]]);
+            local_pairs.push(((self.layout.vocab_start + lid as usize) as u32, lv));
+        }
+        if self.layout.tp_size > 1 {
+            let rdma = self.rdma.as_mut().expect("TP > 1 requires RdmaGroup");
+            Ok(rdma.allreduce_argmax_batch_f32(&local_pairs, 0))
+        } else {
+            Ok(local_pairs)
+        }
+    }
+
+    /// Commit an accepted path (`accepted_nodes` in root-to-leaf order) from `verify_block_tree_greedy`:
+    /// copies staged window KV, compressed KV, index K, ratio-2 partial state, `main_hiddens`, and Engram history!
+    pub fn commit_verify_tree_state(
+        &mut self,
+        start_pos: usize,
+        parents: &[i32],
+        accepted_nodes: &[usize],
+        accepted_tokens: &[u32],
+    ) {
+        let tm = DsTreeMeta::new(parents, start_pos);
+        if tm.is_linear {
+            self.commit_verify_state(start_pos, accepted_nodes.len());
+            return;
+        }
+        let n_commit = accepted_nodes.len();
+        let win = self.cfg.sliding_window;
+        let head_dim = self.cfg.head_dim;
+        let idx_dim = self.cfg.index_head_dim;
+        let row_bytes = head_dim * 2;
+        let idx_row_bytes = idx_dim * 2;
+        let f32_row = head_dim * 4;
+        let stream = self.stream;
+
+        if let Some(ref mut eh) = self.engram_hash {
+            eh.commit_tokens(accepted_tokens, start_pos);
+        }
+
+        // Precompute staging slot index per node for ratio==2
+        let mut r2_stage_slot = vec![usize::MAX; parents.len()];
+        let mut r2_cnt = 0usize;
+        for i in 0..parents.len() {
+            if (tm.pos_ids[i] as usize + 1) % 2 == 0 {
+                r2_stage_slot[i] = r2_cnt;
+                r2_cnt += 1;
+            }
+        }
+
+        let mut acc_i32 = [0i32; 8];
+        for (d, &node) in accepted_nodes.iter().enumerate() {
+            acc_i32[d] = node as i32;
+        }
+        unsafe {
+            spark_cuda_stream_sync(stream);
+            spark_cuda_memcpy_h2d(
+                self.scratch.step_meta_dev.ptr,
+                acc_i32.as_ptr() as *const c_void,
+                n_commit * 4,
+            );
+            for idx in 0..self.layers.len() {
+                let kv_st = &self.kv_states[idx];
+                // 1. Commit accepted window_kv slots in 1 single GPU kernel (kills 200 host memcpy calls!)
+                fuego_launch_ds_tree_commit_window_kv(
+                    kv_st.window_kv.ptr,
+                    self.scratch.step_meta_dev.ptr as *const i32,
+                    n_commit as i32,
+                    start_pos as i32,
+                    win as i32,
+                    head_dim as i32,
                     stream,
                 );
-                spark_cuda_stream_sync(stream);
+                // 2. Commit accepted compressed KV + index K + ratio-2 partial state on kv_source layers
+                let layer = &self.layers[idx];
+                if layer.is_kv_source {
+                    let ratio = layer.compress_ratio;
+                    let base_cmp = start_pos / ratio;
+                    let mut src_slots: Vec<usize> = Vec::with_capacity(n_commit);
+                    for (d, &node) in accepted_nodes.iter().enumerate() {
+                        if ratio == 1 {
+                            src_slots.push(node);
+                        } else if (start_pos + d + 1) % 2 == 0 {
+                            src_slots.push(r2_stage_slot[node]);
+                        }
+                    }
+                    if !src_slots.is_empty() {
+                        if let Some(cmp_cache) = kv_st.compress_kv.as_ref() {
+                            for (j, &s_idx) in src_slots.iter().enumerate() {
+                                spark_cuda_memcpy_d2d_async(
+                                    (self.scratch.comp_latent.ptr as *mut u8).add(j * row_bytes) as *mut c_void,
+                                    (cmp_cache.ptr as *const u8).add((base_cmp + s_idx) * row_bytes) as *const c_void,
+                                    row_bytes,
+                                    stream,
+                                );
+                            }
+                            spark_cuda_memcpy_d2d_async(
+                                (cmp_cache.ptr as *mut u8).add(base_cmp * row_bytes) as *mut c_void,
+                                self.scratch.comp_latent.ptr,
+                                src_slots.len() * row_bytes,
+                                stream,
+                            );
+                        }
+                        if let Some(ik_cache) = kv_st.index_k.as_ref() {
+                            for (j, &s_idx) in src_slots.iter().enumerate() {
+                                spark_cuda_memcpy_d2d_async(
+                                    (self.scratch.idx_k_tmp.ptr as *mut u8).add(j * idx_row_bytes) as *mut c_void,
+                                    (ik_cache.ptr as *const u8).add((base_cmp + s_idx) * idx_row_bytes) as *const c_void,
+                                    idx_row_bytes,
+                                    stream,
+                                );
+                            }
+                            spark_cuda_memcpy_d2d_async(
+                                (ik_cache.ptr as *mut u8).add(base_cmp * idx_row_bytes) as *mut c_void,
+                                self.scratch.idx_k_tmp.ptr,
+                                src_slots.len() * idx_row_bytes,
+                                stream,
+                            );
+                        }
+                    }
+                    if ratio == 2 && (start_pos + n_commit) % 2 == 1 {
+                        let last_node = *accepted_nodes.last().unwrap();
+                        if let (Some(st_kv), Some(st_sc), Some(lkv), Some(lsc)) = (
+                            kv_st.comp_kv_state.as_ref(),
+                            kv_st.comp_sc_state.as_ref(),
+                            kv_st.last_comp_kv.as_ref(),
+                            kv_st.last_comp_sc.as_ref(),
+                        ) {
+                            spark_cuda_memcpy_d2d_async(
+                                st_kv.ptr,
+                                (lkv.ptr as *const u8).add(last_node * f32_row) as *const c_void,
+                                f32_row,
+                                stream,
+                            );
+                            spark_cuda_memcpy_d2d_async(
+                                st_sc.ptr,
+                                (lsc.ptr as *const u8).add(last_node * f32_row) as *const c_void,
+                                f32_row,
+                                stream,
+                            );
+                        }
+                    }
+                }
             }
-            let mut id_buf = [0u8; 4];
-            let mut val_buf = [0u8; 4];
-            self.scratch.argmax_id.copy_to_slice(&mut id_buf);
-            self.scratch.argmax_val.copy_to_slice(&mut val_buf);
-            let local_id = (self.layout.vocab_start + i32::from_le_bytes(id_buf) as usize) as u32;
-            let local_val = f32::from_le_bytes(val_buf);
-            let best = if self.layout.tp_size > 1 {
-                let rdma = self.rdma.as_mut().expect("TP > 1 requires RdmaGroup");
-                rdma.allreduce_argmax_f32(local_id, local_val, 0)
-            } else {
-                (local_id, local_val)
-            };
-            preds.push(best);
+            // 3. Compact main_hiddens rows for accepted_nodes into [0..n_commit] (always safe since node >= d!)
+            let mh_stride = self.cfg.dspark_target_layer_ids.len() * self.cfg.hidden_size * 2;
+            for (d, &node) in accepted_nodes.iter().enumerate() {
+                if node != d {
+                    spark_cuda_memcpy_d2d_async(
+                        (self.scratch.main_hiddens.ptr as *mut u8).add(d * mh_stride) as *mut c_void,
+                        (self.scratch.main_hiddens.ptr as *const u8).add(node * mh_stride) as *const c_void,
+                        mh_stride,
+                        stream,
+                    );
+                }
+            }
         }
-        Ok(preds)
     }
 
     /// Restore exact ratio-2 Compressor partial state + Engram history after accepting `n_commit` verified tokens!
@@ -2518,6 +3316,13 @@ impl DeepSeekV41Runner {
     }
 }
 
+/// Output of Markov-Branching Tree-DSpark drafting (`T <= 8`, `tokens[0] = cur_tok`, `parents[0] = -1`).
+pub struct DSparkTreeDraft {
+    pub tokens: Vec<u32>,
+    pub parents: Vec<i32>,
+    pub is_linear: bool,
+}
+
 /// 3-layer DSpark block-diffusion speculative drafter (`mtp.0..2`, `block_size=5`,
 /// 128 MXFP4 experts / top-3, rank-256 Markov head, per-position confidence head).
 pub struct DSparkDrafter {
@@ -2536,6 +3341,8 @@ pub struct DSparkDrafter {
     pub block_logits: DeviceBuf,    // [block_size, vocab_local] F32
     pub head_fp4_w: Option<DeviceBuf>, // [vocab_local, 2560] MXFP4 (4x smaller than BF16 head -> 4x faster draft head!)
     pub head_fp4_s: Option<DeviceBuf>, // [vocab_local, 160] UE8M0 scales
+    pub markov_fp8_w: Option<DeviceBuf>, // [vocab_local, 256] FP8 (8.2 MB -> 100% L2 resident, ZERO acceptance loss!)
+    pub markov_fp8_s: Option<DeviceBuf>, // [vocab_local, 8] UE8M0 scales
     pub attn_graphs: Vec<Option<CudaGraphExec>>,
     pub ffn_graphs: Vec<Option<CudaGraphExec>>,
     pub graphs_warmed: bool,
@@ -2577,9 +3384,11 @@ impl DSparkDrafter {
         Ok(Self {
             main_x_buf: DeviceBuf::alloc_zeroed(max_t * cfg.hidden_size * 2),
             markov_logits: DeviceBuf::alloc_zeroed(layout.vocab_local * 4),
-            block_logits: DeviceBuf::alloc_zeroed(cfg.dspark_block_size * layout.vocab_local * 4),
+            block_logits: DeviceBuf::alloc_zeroed(cfg.dspark_block_size.max(8) * layout.vocab_local * 4),
             head_fp4_w: None,
             head_fp4_s: None,
+            markov_fp8_w: None,
+            markov_fp8_s: None,
             attn_graphs: vec![None; cfg.num_nextn_predict_layers],
             ffn_graphs: vec![None; cfg.num_nextn_predict_layers],
             graphs_warmed: false,
@@ -2596,28 +3405,44 @@ impl DSparkDrafter {
         })
     }
 
-    /// Pre-quantize DSpark's draft head once at startup (331 MB BF16 -> 88 MB MXFP4, ~2 ms) so first draft has zero overhead!
+    /// Pre-quantize DSpark's draft head (331->88 MB) & Markov head (16.5->4.1 MB L2-resident!) once at startup!
     pub fn init_mxfp4_head(&mut self, head_w: &DeviceBuf, stream: CudaStream) {
-        if self.head_fp4_w.is_some() {
-            return;
-        }
         let vl = self.layout.vocab_local;
-        let h_dim = self.cfg.hidden_size;
-        let hw = DeviceBuf::alloc(vl * (h_dim / 2));
-        let hs = DeviceBuf::alloc(vl * (h_dim / 32));
-        unsafe {
-            fuego_launch_ds_quant_bf16_to_mxfp4(
-                head_w.ptr,
-                hw.ptr as *mut u8,
-                hs.ptr as *mut u8,
-                vl as i32,
-                h_dim as i32,
-                stream,
-            );
-            spark_cuda_stream_sync(stream);
+        if self.head_fp4_w.is_none() {
+            let h_dim = self.cfg.hidden_size;
+            let hw = DeviceBuf::alloc(vl * (h_dim / 2));
+            let hs = DeviceBuf::alloc(vl * (h_dim / 32));
+            unsafe {
+                fuego_launch_ds_quant_bf16_to_mxfp4(
+                    head_w.ptr,
+                    hw.ptr as *mut u8,
+                    hs.ptr as *mut u8,
+                    vl as i32,
+                    h_dim as i32,
+                    stream,
+                );
+            }
+            self.head_fp4_w = Some(hw);
+            self.head_fp4_s = Some(hs);
         }
-        self.head_fp4_w = Some(hw);
-        self.head_fp4_s = Some(hs);
+        if self.markov_fp8_w.is_none() {
+            let mr = self.cfg.dspark_markov_rank;
+            let mw = DeviceBuf::alloc(vl * mr);
+            let ms = DeviceBuf::alloc(vl * (mr / 32));
+            unsafe {
+                fuego_launch_ds_quant_bf16_to_fp8_1x32(
+                    self.markov_head.ptr,
+                    mw.ptr,
+                    ms.ptr as *mut u8,
+                    vl as i32,
+                    mr as i32,
+                    stream,
+                );
+            }
+            self.markov_fp8_w = Some(mw);
+            self.markov_fp8_s = Some(ms);
+        }
+        unsafe { spark_cuda_stream_sync(stream); }
     }
 
     /// Seed the 3 DSpark sliding-window KV caches from prefill `main_hidden [T, 15360]`.
@@ -2808,25 +3633,29 @@ impl DSparkDrafter {
         }
     }
 
-    /// Run one DSpark block-diffusion draft step (`block_size = 5`) at `start_pos > 0`:
-    /// appends `main_hidden` at `start_pos` into each stage's sliding-window KV cache, runs
-    /// `[last_token_id, noise, noise, noise, noise]` through all 3 `mtp` layers, then runs
-    /// `lm_head` + sequential rank-256 Markov head bias + confidence head!
-    /// Returns `(draft_tokens[block_size], confidences[block_size])`.
-    pub fn draft_block_greedy(
+    /// Shared 3-layer DSpark CUDA-graphed forward pass + MXFP4 base logits (`self.block_logits [bs, vocab_local]`).
+    /// When `pending_prev_n > 0`, projects ALL `pending_prev_n + 1` accepted `main_hiddens` in ONE single
+    /// `main_proj` call (halving `78.6 MB` DRAM traffic per round!) and scatters `0..pending_prev_n` into `kv_windows`.
+    #[allow(clippy::too_many_arguments)]
+    fn run_dspark_backbone_and_logits(
         &mut self,
         last_token_id: u32,
-        main_hidden_ptr: *const c_void, // [1, 15360] BF16
+        main_hidden_ptr: *const c_void, // [pending_prev_n + 1, 15360] BF16
+        pending_prev_n: usize,          // number of prior accepted rows before `start_pos`
         start_pos: usize,
         embed_w: &DeviceBuf,
         head_w: &DeviceBuf,
         cos_win: *const f32,
         sin_win: *const f32,
         scratch: &mut DsScratch,
-        mut rdma: Option<&mut RdmaGroup>,
+        rdma: &mut Option<&mut RdmaGroup>,
         stream: CudaStream,
-    ) -> (Vec<u32>, Vec<f32>) {
-        let bs = self.cfg.dspark_block_size;
+    ) -> usize {
+        let bs = std::env::var("FUEGO_DSPARK_DRAFT_LEN")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .map(|v| v.clamp(1, 7))
+            .unwrap_or(self.cfg.dspark_block_size);
         let h_dim = self.cfg.hidden_size;
         let head_dim = self.cfg.head_dim;
         let rope_dim = self.cfg.qk_rope_head_dim;
@@ -2838,7 +3667,8 @@ impl DSparkDrafter {
         let group_in = (self.cfg.num_attention_heads / self.cfg.o_groups) * head_dim;
         let softmax_scale = (head_dim as f32).powf(-0.5);
 
-        // 1. Project main_hidden [1, 15360] -> main_x [1, 5120] and embed [last_token, noise x (bs-1)]
+        // 1. Project ALL (pending_prev_n + 1) main_hiddens in ONE single 78.6 MB main_proj call!
+        let n_proj = pending_prev_n + 1;
         let mut draft_in = vec![self.cfg.dspark_noise_token_id; bs];
         draft_in[0] = last_token_id;
         unsafe {
@@ -2849,18 +3679,59 @@ impl DSparkDrafter {
                 self.main_x_buf.ptr,
                 self.main_proj.m as i32,
                 self.main_proj.k as i32,
-                1,
+                n_proj as i32,
                 stream,
             );
             fuego_launch_ds_rmsnorm(
                 self.main_x_buf.ptr,
                 self.main_norm.ptr,
                 self.main_x_buf.ptr,
-                1,
+                n_proj as i32,
                 h_dim as i32,
                 norm_eps,
                 stream,
             );
+            if pending_prev_n > 0 {
+                let prev_start = start_pos - pending_prev_n;
+                fuego_launch_ds_fill_pos_pre(
+                    scratch.pos_ids_dev.ptr as *mut i32,
+                    scratch.pre_mix.ptr as *mut f32,
+                    prev_start as i32,
+                    pending_prev_n as i32,
+                    self.cfg.hc_mult as i32,
+                    stream,
+                );
+                for (si, layer) in self.layers.iter().enumerate() {
+                    fuego_launch_ds_fp8_ue8m0_gemm(
+                        layer.wkv.w.ptr,
+                        layer.wkv.s.ptr as *const u8,
+                        self.main_x_buf.ptr,
+                        scratch.kv_cur.ptr,
+                        layer.wkv.m as i32,
+                        layer.wkv.k as i32,
+                        pending_prev_n as i32,
+                        stream,
+                    );
+                    fuego_launch_ds_rmsnorm(scratch.kv_cur.ptr, layer.kv_norm.ptr, scratch.kv_cur.ptr, pending_prev_n as i32, head_dim as i32, norm_eps, stream);
+                    fuego_launch_ds_rope_complex(scratch.kv_cur.ptr, cos_win, sin_win, scratch.pos_ids_dev.ptr as *const i32, pending_prev_n as i32, 1, head_dim as i32, rope_dim as i32, 0, stream);
+                    fuego_launch_ds_act_quant_fp8_inplace(scratch.kv_cur.ptr, (pending_prev_n * head_dim) as i32, stream);
+                    fuego_launch_ds_scatter_window_kv_linear(
+                        scratch.kv_cur.ptr,
+                        self.kv_windows[si].ptr,
+                        prev_start as i32,
+                        pending_prev_n as i32,
+                        win as i32,
+                        head_dim as i32,
+                        stream,
+                    );
+                }
+                spark_cuda_memcpy_d2d_async(
+                    self.main_x_buf.ptr,
+                    (self.main_x_buf.ptr as *const u8).add(pending_prev_n * h_dim * 2) as *const c_void,
+                    h_dim * 2,
+                    stream,
+                );
+            }
             for (ti, &tok) in draft_in.iter().enumerate() {
                 spark_cuda_memcpy_d2d_async(
                     (scratch.x_norm.ptr as *mut u8).add(ti * h_dim * 2) as *mut c_void,
@@ -2871,7 +3742,6 @@ impl DSparkDrafter {
             }
             fuego_launch_ds_hc_expand(scratch.x_norm.ptr, scratch.h_stream.ptr, bs as i32, h_dim as i32, stream);
         }
-        // Fill pre_mix + draft_pos + main_pos directly on GPU (ZERO cudaMalloc/cudaFree/H2D!)
         unsafe {
             fuego_launch_ds_fill_pos_pre(
                 scratch.pos_ids_dev.ptr as *mut i32,
@@ -2890,7 +3760,6 @@ impl DSparkDrafter {
             );
         }
 
-        // Upload 24B step_meta ([..., dspark_start_pos, dspark_n_hist]) ONCE per draft round for full DSpark CUDA Graphs!
         let n_hist = win.min(start_pos + 1);
         let meta_host: [i32; 6] = [0, 0, 0, 0, start_pos as i32, n_hist as i32];
         scratch.step_meta_dev.copy_from_slice(unsafe {
@@ -2917,9 +3786,9 @@ impl DSparkDrafter {
                             scratch.comb_mix.ptr as *mut f32,
                             bs as i32, hc_dim, hc_iters, norm_eps, hc_eps, stream,
                         );
-                        fuego_launch_ds_mhc_pre_norm(
+                        fuego_launch_ds_mhc_pre_norm_dual(
                             scratch.h_stream.ptr, scratch.pre_mix.ptr as *const f32,
-                            layer.attn_norm.ptr, scratch.x_norm.ptr, bs as i32, h_dim as i32, norm_eps, stream,
+                            layer.attn_norm.ptr, scratch.x_norm.ptr, scratch.x_norm_f16.ptr, bs as i32, h_dim as i32, norm_eps, stream,
                         );
                         fuego_launch_ds_fp8_ue8m0_gemm(layer.wkv.w.ptr, layer.wkv.s.ptr as *const u8, self.main_x_buf.ptr, scratch.kv_cur.ptr, layer.wkv.m as i32, layer.wkv.k as i32, 1, stream);
                         fuego_launch_ds_rmsnorm(scratch.kv_cur.ptr, layer.kv_norm.ptr, scratch.kv_cur.ptr, 1, head_dim as i32, norm_eps, stream);
@@ -2931,11 +3800,11 @@ impl DSparkDrafter {
                             scratch.step_meta_dev.ptr as *const i32,
                             win as i32, bs as i32, head_dim as i32, if si == 0 { 1 } else { 0 }, stream,
                         );
-                        fuego_launch_ds_fp8_ue8m0_gemm(layer.wq_a.w.ptr, layer.wq_a.s.ptr as *const u8, scratch.x_norm.ptr, scratch.qr.ptr, layer.wq_a.m as i32, layer.wq_a.k as i32, bs as i32, stream);
+                        fuego_launch_ds_fp8_ue8m0_gemm_f16in(layer.wq_a.w.ptr, layer.wq_a.s.ptr as *const u8, scratch.x_norm_f16.ptr, scratch.qr.ptr, layer.wq_a.m as i32, layer.wq_a.k as i32, bs as i32, stream);
                         fuego_launch_ds_rmsnorm(scratch.qr.ptr, layer.q_norm.ptr, scratch.qr.ptr, bs as i32, self.cfg.q_lora_rank as i32, norm_eps, stream);
                         fuego_launch_ds_fp8_ue8m0_gemm(layer.wq_b.w.ptr, layer.wq_b.s.ptr as *const u8, scratch.qr.ptr, scratch.q.ptr, layer.wq_b.m as i32, layer.wq_b.k as i32, bs as i32, stream);
                         fuego_launch_ds_rope_complex(scratch.q.ptr, cos_win, sin_win, scratch.pos_ids_dev.ptr as *const i32, bs as i32, self.layout.n_q_local as i32, head_dim as i32, rope_dim as i32, 0, stream);
-                        fuego_launch_ds_fp8_ue8m0_gemm(layer.wkv.w.ptr, layer.wkv.s.ptr as *const u8, scratch.x_norm.ptr, scratch.kv_cur.ptr, layer.wkv.m as i32, layer.wkv.k as i32, bs as i32, stream);
+                        fuego_launch_ds_fp8_ue8m0_gemm_f16in(layer.wkv.w.ptr, layer.wkv.s.ptr as *const u8, scratch.x_norm_f16.ptr, scratch.kv_cur.ptr, layer.wkv.m as i32, layer.wkv.k as i32, bs as i32, stream);
                         fuego_launch_ds_rmsnorm(scratch.kv_cur.ptr, layer.kv_norm.ptr, scratch.kv_cur.ptr, bs as i32, head_dim as i32, norm_eps, stream);
                         fuego_launch_ds_rope_complex(scratch.kv_cur.ptr, cos_win, sin_win, scratch.pos_ids_dev.ptr as *const i32, bs as i32, 1, head_dim as i32, rope_dim as i32, 0, stream);
                         fuego_launch_ds_act_quant_fp8_inplace(scratch.kv_cur.ptr, (bs * head_dim) as i32, stream);
@@ -2967,11 +3836,11 @@ impl DSparkDrafter {
                         assert_eq!(spark_cuda_graph_begin(stream), 0);
                         fuego_launch_ds_mhc_post_combine_tp4(scratch.sub_out.ptr, rx1, rx2, rx3, scratch.h_stream.ptr, scratch.post_mix.ptr as *const f32, scratch.comb_mix.ptr as *const f32, scratch.h_stream_alt.ptr, bs as i32, h_dim as i32, stream);
                         fuego_launch_ds_mhc_mix_sinkhorn_bf16(scratch.h_stream_alt.ptr, layer.hc_ffn_fn.ptr, layer.hc_ffn_scale.ptr as *const f32, layer.hc_ffn_base.ptr as *const f32, scratch.pre_mix.ptr as *mut f32, scratch.post_mix.ptr as *mut f32, scratch.comb_mix.ptr as *mut f32, bs as i32, hc_dim, hc_iters, norm_eps, hc_eps, stream);
-                        fuego_launch_ds_mhc_pre_norm(scratch.h_stream_alt.ptr, scratch.pre_mix_next.ptr as *const f32, layer.ffn_norm.ptr, scratch.x_norm.ptr, bs as i32, h_dim as i32, norm_eps, stream);
+                        fuego_launch_ds_mhc_pre_norm_dual(scratch.h_stream_alt.ptr, scratch.pre_mix_next.ptr as *const f32, layer.ffn_norm.ptr, scratch.x_norm.ptr, scratch.x_norm_f16.ptr, bs as i32, h_dim as i32, norm_eps, stream);
                         fuego_launch_ds_bf16_linear(layer.gate_w.ptr, scratch.x_norm.ptr, scratch.gate_scores.ptr as *mut f32, std::ptr::null_mut(), layer.n_routed_experts as i32, h_dim as i32, bs as i32, 1.0, stream);
                         fuego_launch_ds_moe_gate(scratch.gate_scores.ptr as *const f32, layer.gate_bias.ptr as *const f32, scratch.moe_ids.ptr as *mut i32, scratch.moe_weights.ptr as *mut f32, bs as i32, layer.n_routed_experts as i32, layer.top_k as i32, 1.0, self.cfg.routed_scaling_factor, 1, stream);
-                        fuego_launch_ds_mxfp4_moe(layer.w1_all.ptr as *const u8, layer.s1_all.ptr as *const u8, layer.w3_all.ptr as *const u8, layer.s3_all.ptr as *const u8, layer.w2_all.ptr as *const u8, layer.s2_all.ptr as *const u8, scratch.x_norm.ptr, scratch.moe_ids.ptr as *const i32, scratch.moe_weights.ptr as *const f32, scratch.moe_mid.ptr, scratch.sub_out.ptr, bs as i32, layer.top_k as i32, h_dim as i32, self.layout.inter_local as i32, self.cfg.swiglu_limit, stream);
-                        fuego_launch_ds_shared_mlp_accum(layer.sh_w1.w.ptr, layer.sh_w1.s.ptr as *const u8, layer.sh_w3.w.ptr, layer.sh_w3.s.ptr as *const u8, layer.sh_w2.w.ptr, layer.sh_w2.s.ptr as *const u8, scratch.x_norm.ptr, scratch.sh_gate.ptr, scratch.sub_out.ptr, self.layout.inter_local as i32, h_dim as i32, bs as i32, self.cfg.swiglu_limit, stream);
+                        fuego_launch_ds_mxfp4_moe_f16in(layer.w1_all.ptr as *const u8, layer.s1_all.ptr as *const u8, layer.w3_all.ptr as *const u8, layer.s3_all.ptr as *const u8, layer.w2_all.ptr as *const u8, layer.s2_all.ptr as *const u8, scratch.x_norm_f16.ptr, scratch.moe_ids.ptr as *const i32, scratch.moe_weights.ptr as *const f32, scratch.moe_mid.ptr, scratch.sub_out.ptr, bs as i32, layer.top_k as i32, h_dim as i32, self.layout.inter_local as i32, self.cfg.swiglu_limit, stream);
+                        fuego_launch_ds_shared_mlp_accum_f16in(layer.sh_w1.w.ptr, layer.sh_w1.s.ptr as *const u8, layer.sh_w3.w.ptr, layer.sh_w3.s.ptr as *const u8, layer.sh_w2.w.ptr, layer.sh_w2.s.ptr as *const u8, scratch.x_norm_f16.ptr, scratch.sh_gate.ptr, scratch.sub_out.ptr, self.layout.inter_local as i32, h_dim as i32, bs as i32, self.cfg.swiglu_limit, stream);
                         crate::tp::uma_stage_2hop_async(rdma.as_deref().unwrap(), scratch.sub_out.ptr, 2, (bs * h_dim) as i32, stream);
                         let mut f_exec: CudaGraphExec = std::ptr::null_mut();
                         assert_eq!(spark_cuda_graph_end_instantiate(stream, &mut f_exec), 0);
@@ -2993,54 +3862,14 @@ impl DSparkDrafter {
                 }
             }
             unsafe {
-                // Attention mHC + Q
-                fuego_launch_ds_mhc_mix_sinkhorn_bf16(
-                    scratch.h_stream.ptr,
-                    layer.hc_attn_fn.ptr,
-                    layer.hc_attn_scale.ptr as *const f32,
-                    layer.hc_attn_base.ptr as *const f32,
-                    scratch.pre_mix_next.ptr as *mut f32,
-                    scratch.post_mix.ptr as *mut f32,
-                    scratch.comb_mix.ptr as *mut f32,
-                    bs as i32,
-                    hc_dim,
-                    hc_iters,
-                    norm_eps,
-                    hc_eps,
-                    stream,
-                );
-                fuego_launch_ds_mhc_pre_norm(
-                    scratch.h_stream.ptr,
-                    scratch.pre_mix.ptr as *const f32,
-                    layer.attn_norm.ptr,
-                    scratch.x_norm.ptr,
-                    bs as i32,
-                    h_dim as i32,
-                    norm_eps,
-                    stream,
-                );
-                // Append main_x KV into stage's window_kv_cache[start_pos % win]
-                fuego_launch_ds_fp8_ue8m0_gemm(
-                    layer.wkv.w.ptr,
-                    layer.wkv.s.ptr as *const u8,
-                    self.main_x_buf.ptr,
-                    scratch.kv_cur.ptr,
-                    layer.wkv.m as i32,
-                    layer.wkv.k as i32,
-                    1,
-                    stream,
-                );
+                fuego_launch_ds_mhc_mix_sinkhorn_bf16(scratch.h_stream.ptr, layer.hc_attn_fn.ptr, layer.hc_attn_scale.ptr as *const f32, layer.hc_attn_base.ptr as *const f32, scratch.pre_mix_next.ptr as *mut f32, scratch.post_mix.ptr as *mut f32, scratch.comb_mix.ptr as *mut f32, bs as i32, hc_dim, hc_iters, norm_eps, hc_eps, stream);
+                fuego_launch_ds_mhc_pre_norm(scratch.h_stream.ptr, scratch.pre_mix.ptr as *const f32, layer.attn_norm.ptr, scratch.x_norm.ptr, bs as i32, h_dim as i32, norm_eps, stream);
+                fuego_launch_ds_fp8_ue8m0_gemm(layer.wkv.w.ptr, layer.wkv.s.ptr as *const u8, self.main_x_buf.ptr, scratch.kv_cur.ptr, layer.wkv.m as i32, layer.wkv.k as i32, 1, stream);
                 fuego_launch_ds_rmsnorm(scratch.kv_cur.ptr, layer.kv_norm.ptr, scratch.kv_cur.ptr, 1, head_dim as i32, norm_eps, stream);
                 fuego_launch_ds_rope_complex(scratch.kv_cur.ptr, cos_win, sin_win, scratch.latent_pos_ids_dev.ptr as *const i32, 1, 1, head_dim as i32, rope_dim as i32, 0, stream);
                 fuego_launch_ds_act_quant_fp8_inplace(scratch.kv_cur.ptr, head_dim as i32, stream);
-                spark_cuda_memcpy_d2d_async(
-                    (self.kv_windows[si].ptr as *mut u8).add((start_pos % win) * head_dim * 2) as *mut c_void,
-                    scratch.kv_cur.ptr,
-                    head_dim * 2,
-                    stream,
-                );
+                spark_cuda_memcpy_d2d_async((self.kv_windows[si].ptr as *mut u8).add((start_pos % win) * head_dim * 2) as *mut c_void, scratch.kv_cur.ptr, head_dim * 2, stream);
 
-                // Draft Q & KV
                 fuego_launch_ds_fp8_ue8m0_gemm(layer.wq_a.w.ptr, layer.wq_a.s.ptr as *const u8, scratch.x_norm.ptr, scratch.qr.ptr, layer.wq_a.m as i32, layer.wq_a.k as i32, bs as i32, stream);
                 fuego_launch_ds_rmsnorm(scratch.qr.ptr, layer.q_norm.ptr, scratch.qr.ptr, bs as i32, self.cfg.q_lora_rank as i32, norm_eps, stream);
                 fuego_launch_ds_fp8_ue8m0_gemm(layer.wq_b.w.ptr, layer.wq_b.s.ptr as *const u8, scratch.qr.ptr, scratch.q.ptr, layer.wq_b.m as i32, layer.wq_b.k as i32, bs as i32, stream);
@@ -3051,7 +3880,6 @@ impl DSparkDrafter {
                 fuego_launch_ds_rope_complex(scratch.kv_cur.ptr, cos_win, sin_win, scratch.pos_ids_dev.ptr as *const i32, bs as i32, 1, head_dim as i32, rope_dim as i32, 0, stream);
                 fuego_launch_ds_act_quant_fp8_inplace(scratch.kv_cur.ptr, (bs * head_dim) as i32, stream);
 
-                // Fused Dual-buffer Sparse MLA + Inverse RoPE + FP8 act quant (1 kernel instead of 3!)
                 fuego_launch_ds_sparse_mla_attn_dual_fused(scratch.q.ptr, self.kv_windows[si].ptr, scratch.kv_cur.ptr, layer.attn_sink.ptr as *const f32, scratch.topk_idxs_dev.ptr as *const i32, cos_win, sin_win, scratch.pos_ids_dev.ptr as *const i32, scratch.attn_out.ptr, bs as i32, self.layout.n_q_local as i32, topk as i32, win as i32, rope_dim as i32, softmax_scale, stream);
                 fuego_launch_ds_grouped_wo_a_fp8(layer.wo_a.w.ptr, layer.wo_a.s.ptr as *const u8, scratch.attn_out.ptr, scratch.wo_a_out.ptr, bs as i32, self.layout.n_o_groups_local as i32, self.cfg.o_lora_rank as i32, group_in as i32, stream);
                 fuego_launch_ds_fp8_ue8m0_gemm(layer.wo_b.w.ptr, layer.wo_b.s.ptr as *const u8, scratch.wo_a_out.ptr, scratch.sub_out.ptr, layer.wo_b.m as i32, layer.wo_b.k as i32, bs as i32, stream);
@@ -3078,7 +3906,6 @@ impl DSparkDrafter {
                 }
             }
             unsafe {
-                // MoE FFN (128 experts, top-3) + shared expert
                 fuego_launch_ds_mhc_mix_sinkhorn_bf16(scratch.h_stream_alt.ptr, layer.hc_ffn_fn.ptr, layer.hc_ffn_scale.ptr as *const f32, layer.hc_ffn_base.ptr as *const f32, scratch.pre_mix.ptr as *mut f32, scratch.post_mix.ptr as *mut f32, scratch.comb_mix.ptr as *mut f32, bs as i32, hc_dim, hc_iters, norm_eps, hc_eps, stream);
                 fuego_launch_ds_mhc_pre_norm(scratch.h_stream_alt.ptr, scratch.pre_mix_next.ptr as *const f32, layer.ffn_norm.ptr, scratch.x_norm.ptr, bs as i32, h_dim as i32, norm_eps, stream);
                 fuego_launch_ds_bf16_linear(layer.gate_w.ptr, scratch.x_norm.ptr, scratch.gate_scores.ptr as *mut f32, std::ptr::null_mut(), layer.n_routed_experts as i32, h_dim as i32, bs as i32, 1.0, stream);
@@ -3110,25 +3937,9 @@ impl DSparkDrafter {
         }
         self.graphs_warmed = true;
 
-        // Lazily quantize DSpark's draft head once into MXFP4 (331 MB -> 88 MB, 4x faster draft head!)
-        if self.head_fp4_w.is_none() {
-            let vl = self.layout.vocab_local;
-            let hw = DeviceBuf::alloc(vl * (h_dim / 2));
-            let hs = DeviceBuf::alloc(vl * (h_dim / 32));
-            unsafe {
-                fuego_launch_ds_quant_bf16_to_mxfp4(
-                    head_w.ptr,
-                    hw.ptr as *mut u8,
-                    hs.ptr as *mut u8,
-                    vl as i32,
-                    h_dim as i32,
-                    stream,
-                );
-            }
-            self.head_fp4_w = Some(hw);
-            self.head_fp4_s = Some(hs);
+        if self.head_fp4_w.is_none() || self.markov_fp8_w.is_none() {
+            self.init_mxfp4_head(head_w, stream);
         }
-        // 3. Final collapse + norm + MXFP4 base logits [bs, vocab_local] + 100% GPU Markov add-argmax & confidence!
         unsafe {
             fuego_launch_ds_hc_collapse(scratch.h_stream.ptr, scratch.pre_mix.ptr as *const f32, scratch.x_norm.ptr, bs as i32, h_dim as i32, 0, stream);
             fuego_launch_ds_rmsnorm(scratch.x_norm.ptr, self.final_norm.ptr, scratch.sub_out.ptr, bs as i32, h_dim as i32, norm_eps, stream);
@@ -3143,9 +3954,31 @@ impl DSparkDrafter {
                 stream,
             );
         }
+        bs
+    }
 
+    /// Run one linear DSpark block-diffusion draft step (`block_size = 5`) at `start_pos > 0`.
+    pub fn draft_block_greedy(
+        &mut self,
+        last_token_id: u32,
+        main_hidden_ptr: *const c_void, // [1, 15360] BF16
+        start_pos: usize,
+        embed_w: &DeviceBuf,
+        head_w: &DeviceBuf,
+        cos_win: *const f32,
+        sin_win: *const f32,
+        scratch: &mut DsScratch,
+        mut rdma: Option<&mut RdmaGroup>,
+        stream: CudaStream,
+    ) -> (Vec<u32>, Vec<f32>) {
+        let bs = self.run_dspark_backbone_and_logits(
+            last_token_id, main_hidden_ptr, 0, start_pos, embed_w, head_w,
+            cos_win, sin_win, scratch, &mut rdma, stream,
+        );
+        let h_dim = self.cfg.hidden_size;
         let vl = self.layout.vocab_local;
         let mr = self.cfg.dspark_markov_rank;
+        let use_markov_fp8 = std::env::var("FUEGO_DSPARK_MARKOV_FP8").map(|v| v != "0").unwrap_or(true);
         let mut out_tokens = Vec::with_capacity(bs);
         let mut out_confs = Vec::with_capacity(bs);
         let mut prev_tok = last_token_id;
@@ -3157,14 +3990,30 @@ impl DSparkDrafter {
             let base_ptr = unsafe { (self.block_logits.ptr as *const f32).add(step * vl) };
             let x_ptr = unsafe { (scratch.x_norm.ptr as *const u8).add(step * h_dim * 2) as *const c_void };
             unsafe {
-                fuego_launch_ds_bf16_linear(self.markov_head.ptr, emb_ptr, self.markov_logits.ptr as *mut f32, std::ptr::null_mut(), vl as i32, mr as i32, 1, 1.0, stream);
-                fuego_launch_ds_add_argmax_f32(base_ptr, self.markov_logits.ptr as *const f32, vl as i32, scratch.argmax_id.ptr as *mut i32, scratch.argmax_val.ptr as *mut f32, stream);
+                if use_markov_fp8 {
+                    fuego_launch_ds_dspark_markov_fp8_argmax(
+                        self.markov_fp8_w.as_ref().unwrap().ptr,
+                        self.markov_fp8_s.as_ref().unwrap().ptr as *const u8,
+                        emb_ptr,
+                        base_ptr,
+                        vl as i32,
+                        mr as i32,
+                        scratch.argmax_id.ptr as *mut i32,
+                        scratch.argmax_val.ptr as *mut f32,
+                        stream,
+                    );
+                } else {
+                    fuego_launch_ds_bf16_linear(self.markov_head.ptr, emb_ptr, self.markov_logits.ptr as *mut f32, std::ptr::null_mut(), vl as i32, mr as i32, 1, 1.0, stream);
+                    fuego_launch_ds_add_argmax_f32(base_ptr, self.markov_logits.ptr as *const f32, vl as i32, scratch.argmax_id.ptr as *mut i32, scratch.argmax_val.ptr as *mut f32, stream);
+                }
                 fuego_launch_ds_dspark_conf_dot(x_ptr, emb_ptr, self.conf_proj.ptr, h_dim as i32, mr as i32, scratch.gate_scores.ptr as *mut f32, stream);
                 spark_cuda_stream_sync(stream);
             }
-            scratch.argmax_id.copy_to_slice(&mut id_buf);
-            scratch.argmax_val.copy_to_slice(&mut val_buf);
-            unsafe { spark_cuda_memcpy_d2h(conf_buf.as_mut_ptr() as *mut c_void, scratch.gate_scores.ptr, 4); }
+            unsafe {
+                spark_cuda_memcpy_d2h(id_buf.as_mut_ptr() as *mut c_void, scratch.argmax_id.ptr, 4);
+                spark_cuda_memcpy_d2h(val_buf.as_mut_ptr() as *mut c_void, scratch.argmax_val.ptr, 4);
+                spark_cuda_memcpy_d2h(conf_buf.as_mut_ptr() as *mut c_void, scratch.gate_scores.ptr, 4);
+            }
             let local_tok = (self.layout.vocab_start + i32::from_le_bytes(id_buf) as usize) as u32;
             let best_v = f32::from_le_bytes(val_buf);
             let next_tok = if let Some(grp) = rdma.as_deref_mut() {
@@ -3177,5 +4026,205 @@ impl DSparkDrafter {
             prev_tok = next_tok;
         }
         (out_tokens, out_confs)
+    }
+
+    /// Novel Spark-Adaptive Deep Speculation + Zero-Extra-Forward-Pass Markov-Branching Tree-DSpark!
+    /// - Single-pass `main_proj` over all `pending_prev_n + 1` accepted rows (halves 78.6 MB DRAM read).
+    /// - Margin-adaptive budget: uncertain steps (`margins[0] < tree_margin` or `k_ver <= 3`) branch up to `max_nodes` (8);
+    ///   confident linear steps extend up to `T <= 12` via suffix match (amortizing Spark's fixed 15 ms dense+RDMA tax!),
+    ///   or stay at 6 nodes when confident with no suffix match.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draft_block_tree(
+        &mut self,
+        last_token_id: u32,
+        main_hidden_ptr: *const c_void,
+        pending_prev_n: usize,
+        start_pos: usize,
+        embed_w: &DeviceBuf,
+        head_w: &DeviceBuf,
+        cos_win: *const f32,
+        sin_win: *const f32,
+        scratch: &mut DsScratch,
+        mut rdma: Option<&mut RdmaGroup>,
+        stream: CudaStream,
+        conf_thresh: f32,
+        tree_margin: f32,
+        max_nodes: usize,
+        enable_copy_ext: bool,
+        full_seq: &[u32],
+    ) -> DSparkTreeDraft {
+        let bs = self.run_dspark_backbone_and_logits(
+            last_token_id, main_hidden_ptr, pending_prev_n, start_pos, embed_w, head_w,
+            cos_win, sin_win, scratch, &mut rdma, stream,
+        );
+        let h_dim = self.cfg.hidden_size;
+        let vl = self.layout.vocab_local;
+        let mr = self.cfg.dspark_markov_rank;
+        let max_n = max_nodes.clamp(2, 8);
+        let max_copy_t: usize = std::env::var("FUEGO_DSPARK_COPY_MAX_T")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(8)
+            .clamp(6, 12);
+
+        let mut trunk = Vec::with_capacity(bs);
+        let mut alts = Vec::with_capacity(bs);
+        let mut margins = Vec::with_capacity(bs);
+        let mut confs = Vec::with_capacity(bs);
+        let mut prev_tok = last_token_id;
+        let mut ids2_buf = [0u8; 8];
+        let mut vals2_buf = [0u8; 8];
+        let mut conf_buf = [0u8; 4];
+
+        for step in 0..bs {
+            let emb_ptr = unsafe { (self.markov_embed.ptr as *const u8).add((prev_tok as usize) * mr * 2) as *const c_void };
+            let base_ptr = unsafe { (self.block_logits.ptr as *const f32).add(step * vl) };
+            let x_ptr = unsafe { (scratch.x_norm.ptr as *const u8).add(step * h_dim * 2) as *const c_void };
+            unsafe {
+                fuego_launch_ds_dspark_markov_fp8_top2(
+                    self.markov_fp8_w.as_ref().unwrap().ptr,
+                    self.markov_fp8_s.as_ref().unwrap().ptr as *const u8,
+                    emb_ptr,
+                    base_ptr,
+                    vl as i32,
+                    mr as i32,
+                    scratch.argmax_id.ptr as *mut i32,
+                    scratch.argmax_val.ptr as *mut f32,
+                    stream,
+                );
+                fuego_launch_ds_dspark_conf_dot(x_ptr, emb_ptr, self.conf_proj.ptr, h_dim as i32, mr as i32, scratch.gate_scores.ptr as *mut f32, stream);
+                spark_cuda_stream_sync(stream);
+                spark_cuda_memcpy_d2h(ids2_buf.as_mut_ptr() as *mut c_void, scratch.argmax_id.ptr, 8);
+                spark_cuda_memcpy_d2h(vals2_buf.as_mut_ptr() as *mut c_void, scratch.argmax_val.ptr, 8);
+                spark_cuda_memcpy_d2h(conf_buf.as_mut_ptr() as *mut c_void, scratch.gate_scores.ptr, 4);
+            }
+            let l1_id = (self.layout.vocab_start + i32::from_le_bytes([ids2_buf[0], ids2_buf[1], ids2_buf[2], ids2_buf[3]]) as usize) as u32;
+            let l2_id = (self.layout.vocab_start + i32::from_le_bytes([ids2_buf[4], ids2_buf[5], ids2_buf[6], ids2_buf[7]]) as usize) as u32;
+            let l1_v = f32::from_le_bytes([vals2_buf[0], vals2_buf[1], vals2_buf[2], vals2_buf[3]]);
+            let l2_v = f32::from_le_bytes([vals2_buf[4], vals2_buf[5], vals2_buf[6], vals2_buf[7]]);
+            let ((t1, v1), (t2, v2)) = if let Some(grp) = rdma.as_deref_mut() {
+                grp.allreduce_top2_f32((l1_id, l1_v), (l2_id, l2_v), 0)
+            } else {
+                ((l1_id, l1_v), (l2_id, l2_v))
+            };
+            trunk.push(t1);
+            alts.push(t2);
+            margins.push(v1 - v2);
+            confs.push(f32::from_le_bytes(conf_buf));
+            prev_tok = t1;
+        }
+
+        let mut k_ver = trunk.len();
+        if conf_thresh > -1e8 {
+            for j in 1..trunk.len() {
+                if confs[j] < conf_thresh {
+                    k_ver = j;
+                    break;
+                }
+            }
+        }
+        k_ver = k_ver.min(max_n - 1);
+
+        let mut tokens = Vec::with_capacity(max_copy_t);
+        let mut parents = Vec::with_capacity(max_copy_t);
+        tokens.push(last_token_id);
+        parents.push(-1i32);
+        for j in 0..k_ver {
+            tokens.push(trunk[j]);
+            parents.push(j as i32);
+        }
+
+        // First: on high-confidence full-trunk steps, check extended 3-gram suffix match up to T<=12!
+        let mut did_copy_ext = false;
+        if enable_copy_ext && k_ver == bs && margins[0] >= 1.5 && tokens.len() >= 4 && full_seq.len() >= 6 {
+            let tail3 = &tokens[tokens.len() - 3..];
+            let h_end = full_seq.len() - 3;
+            for pos in (0..h_end).rev() {
+                if full_seq[pos..pos + 3] == *tail3 {
+                    let avail = (full_seq.len() - (pos + 3)).min(max_copy_t - tokens.len());
+                    for j in 0..avail {
+                        let par = (tokens.len() - 1) as i32;
+                        tokens.push(full_seq[pos + 3 + j]);
+                        parents.push(par);
+                    }
+                    did_copy_ext = avail > 0;
+                    break;
+                }
+            }
+        }
+
+        // Spark Margin-Adaptive Tree Budget (all 1-pass T <= 8 -> ~36-39 ms verify!):
+        // - Any uncertain early step (any margin in 0..3 < tree_margin or k_ver <= 3): branch up to max_n (8)
+        // - Fully confident trunk with no tight margins: stay lean at 6 linear nodes (~36.4 ms!)
+        let step_budget = if did_copy_ext {
+            tokens.len()
+        } else if k_ver <= 3 || (0..k_ver.min(3)).any(|p| margins[p] < tree_margin) {
+            max_n
+        } else {
+            tokens.len()
+        };
+
+        let mut is_linear = true;
+        if !did_copy_ext && tokens.len() < step_budget {
+            let mut cands: Vec<(f32, usize)> = (0..k_ver)
+                .filter(|&p| margins[p] < tree_margin && alts[p] != trunk[p])
+                .map(|p| (margins[p] + 0.35 * (p as f32), p))
+                .collect();
+            cands.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+            let mut id1_buf = [0u8; 4];
+            let mut val1_buf = [0u8; 4];
+            for &(_, p) in &cands {
+                if tokens.len() >= step_budget {
+                    break;
+                }
+                let alt_tok = alts[p];
+                let alt_node = tokens.len();
+                tokens.push(alt_tok);
+                parents.push(p as i32);
+                is_linear = false;
+
+                let mut chain_tok = alt_tok;
+                let mut chain_parent = alt_node;
+                let max_cont = if p == 0 && margins[0] < 1.2 { 2usize } else { 1usize };
+                for d in 1..=max_cont {
+                    if p + d >= bs || tokens.len() >= step_budget {
+                        break;
+                    }
+                    let emb_ptr = unsafe { (self.markov_embed.ptr as *const u8).add((chain_tok as usize) * mr * 2) as *const c_void };
+                    let base_ptr = unsafe { (self.block_logits.ptr as *const f32).add((p + d) * vl) };
+                    unsafe {
+                        fuego_launch_ds_dspark_markov_fp8_argmax(
+                            self.markov_fp8_w.as_ref().unwrap().ptr,
+                            self.markov_fp8_s.as_ref().unwrap().ptr as *const u8,
+                            emb_ptr,
+                            base_ptr,
+                            vl as i32,
+                            mr as i32,
+                            scratch.argmax_id.ptr as *mut i32,
+                            scratch.argmax_val.ptr as *mut f32,
+                            stream,
+                        );
+                        spark_cuda_stream_sync(stream);
+                        spark_cuda_memcpy_d2h(id1_buf.as_mut_ptr() as *mut c_void, scratch.argmax_id.ptr, 4);
+                        spark_cuda_memcpy_d2h(val1_buf.as_mut_ptr() as *mut c_void, scratch.argmax_val.ptr, 4);
+                    }
+                    let lid = (self.layout.vocab_start + i32::from_le_bytes(id1_buf) as usize) as u32;
+                    let lv = f32::from_le_bytes(val1_buf);
+                    let next_c = if let Some(grp) = rdma.as_deref_mut() {
+                        grp.allreduce_argmax_f32(lid, lv, 0).0
+                    } else {
+                        lid
+                    };
+                    let c_node = tokens.len();
+                    tokens.push(next_c);
+                    parents.push(chain_parent as i32);
+                    chain_tok = next_c;
+                    chain_parent = c_node;
+                }
+            }
+        }
+
+        DSparkTreeDraft { tokens, parents, is_linear }
     }
 }

@@ -1,0 +1,239 @@
+#!/usr/bin/env python3
+"""Apples-to-apples OpenAI HTTP/SSE head-to-head benchmark for DeepSeek-V4.1-Flash (DS1214).
+
+Runs identical workloads against any OpenAI-compatible server (Fuego serve-ds1214 Switch/Ring,
+or dsv4-pico):
+  1. 5 real single-stream (c=1) decode workloads (256 tokens each, SSE streaming):
+     - Python Code (quicksort + tests)
+     - Rust Systems Code (lock-free ring buffer)
+     - Technical Chat (RoCEv2 RDMA allreduce explanation)
+     - Structured JSON (API schema generation)
+     - Agentic Tool/Code Edit (refactoring a class with diffs)
+  2. Multi-turn Prefix KV Cache Reuse (Turn 1 cold ~1200 tok system+doc vs Turn 2 warm follow-up)
+  3. Cold Prefill throughput (~512, ~1024, ~2048, ~4096 tokens, max_tokens=1)
+  4. Plain AR baseline check (when supported via use_spec=false)
+"""
+
+import argparse
+import json
+import sys
+import time
+import urllib.request
+
+
+WORKLOADS = [
+    (
+        "code_python",
+        "Write a clean, well-typed Python implementation of quicksort and mergesort with unit tests using pytest.",
+        256,
+    ),
+    (
+        "code_rust",
+        "Write a thread-safe bounded SPSC ring buffer in Rust using std::sync::atomic with push, pop, len, and a unit test.",
+        256,
+    ),
+    (
+        "chat_tech",
+        "Explain clearly how RoCEv2 RDMA Write with Immediate works for 4-node tensor-parallel LLM inference, comparing a 1-hop switch fabric against a 2-hop bidirectional ring.",
+        256,
+    ),
+    (
+        "json_struct",
+        "Return a valid JSON array of 10 synthetic cloud GPU server inventory records. Each object must have fields: id, hostname, region, gpu_model, gpu_count, memory_gb, interconnect, status, and monthly_cost_usd.",
+        256,
+    ),
+    (
+        "agentic_edit",
+        "You are an autonomous coding agent. Given a Python FastAPI service with /health, /items, and /orders endpoints, produce a structured step-by-step plan and concrete code patches to add Redis caching with TTL, circuit-breaker fallback, and Prometheus latency histograms.",
+        256,
+    ),
+]
+
+
+def sse_chat(base_url, model, messages, max_tokens, extra=None, api_key=None):
+    body = {
+        "model": model,
+        "messages": messages,
+        "max_tokens": max_tokens,
+        "temperature": 0.0,
+        "stream": True,
+    }
+    if extra:
+        body.update(extra)
+    hdrs = {"Content-Type": "application/json"}
+    if api_key:
+        hdrs["Authorization"] = f"Bearer {api_key}"
+    req = urllib.request.Request(
+        f"{base_url.rstrip('/')}/v1/chat/completions",
+        data=json.dumps(body).encode("utf-8"),
+        headers=hdrs,
+        method="POST",
+    )
+    t0 = time.perf_counter()
+    t_first = None
+    chunks = 0
+    text_parts = []
+    usage = {}
+    timings = {}
+    with urllib.request.urlopen(req, timeout=300) as resp:
+        for raw in resp:
+            line = raw.decode("utf-8", errors="replace").strip()
+            if not line.startswith("data:"):
+                continue
+            payload = line[5:].strip()
+            if payload == "[DONE]":
+                break
+            try:
+                obj = json.loads(payload)
+            except Exception:
+                continue
+            if "usage" in obj and obj["usage"]:
+                usage = obj["usage"]
+            if "timings" in obj and obj["timings"]:
+                timings = obj["timings"]
+            ch = obj.get("choices") or []
+            if ch:
+                delta = ch[0].get("delta") or {}
+                content = delta.get("content") or delta.get("reasoning_content") or ""
+                if content:
+                    if t_first is None:
+                        t_first = time.perf_counter()
+                    chunks += 1
+                    text_parts.append(content)
+    t_end = time.perf_counter()
+    if t_first is None:
+        t_first = t_end
+    ttft_ms = (t_first - t0) * 1e3
+    total_ms = (t_end - t0) * 1e3
+    gen_s = max(t_end - t_first, 1e-6)
+    comp_toks = usage.get("completion_tokens") or timings.get("completion_tokens") or chunks
+    prompt_toks = usage.get("prompt_tokens") or timings.get("prompt_tokens") or 0
+    # Use steady post-TTFT decode tok/s when comp_toks > 1
+    decode_tps = ((comp_toks - 1) / gen_s) if comp_toks > 1 else (comp_toks / max(total_ms * 1e-3, 1e-6))
+    return {
+        "prompt_tokens": prompt_toks,
+        "completion_tokens": comp_toks,
+        "ttft_ms": round(ttft_ms, 2),
+        "total_ms": round(total_ms, 2),
+        "decode_tps": round(decode_tps, 2),
+        "timings": timings,
+        "preview": "".join(text_parts)[:160].replace("\n", "\\n"),
+    }
+
+
+def make_filler_prompt(approx_tokens):
+    # Deterministic non-trivial technical prose (~120 tokens per paragraph)
+    para = (
+        "Section {i}: In high-throughput distributed inference clusters built on unified memory "
+        "Blackwell nodes, tensor parallelism shards attention projections, routed MoE experts, and "
+        "vocabulary heads across four ranks connected by 200 Gbps RoCEv2 links. Careful overlap of "
+        "RDMA all-reduce collectives with L2 weight prefetching and CUDA graph replay minimizes "
+        "per-layer synchronization jitter while sustaining deterministic greedy verification across "
+        "multi-token speculative blocks.\n"
+    )
+    n_paras = max(1, approx_tokens // 85)
+    body = "".join(para.format(i=k) for k in range(n_paras))
+    return f"{body}\nSummarize the main architectural theme in one short sentence."
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--url", required=True)
+    ap.add_argument("--label", required=True)
+    ap.add_argument("--model", default=None)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--skip-ar", action="store_true")
+    ap.add_argument("--api-key", default=None)
+    args = ap.parse_args()
+    import os
+    api_key = args.api_key or os.environ.get("OPENAI_API_KEY")
+
+    # Auto-detect model id from /v1/models
+    model = args.model
+    if not model:
+        hdrs = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+        mreq = urllib.request.Request(f"{args.url.rstrip('/')}/v1/models", headers=hdrs)
+        with urllib.request.urlopen(mreq, timeout=15) as r:
+            mdata = json.loads(r.read().decode("utf-8"))
+            model = mdata["data"][0]["id"]
+    print(f"=== Benchmarking [{args.label}] url={args.url} model={model} ===", flush=True)
+
+    # Warmup (short 16-tok request so CUDA graphs & caches are warm)
+    _ = sse_chat(args.url, model, [{"role": "user", "content": "Say hello in five words."}], 16, api_key=api_key)
+
+    results = {"label": args.label, "url": args.url, "model": model, "workloads": {}, "prefill": {}, "prefix_cache": {}}
+
+    # 1. 5 Decode workloads
+    tps_list = []
+    for name, prompt, max_tok in WORKLOADS:
+        res = sse_chat(args.url, model, [{"role": "user", "content": prompt}], max_tok, api_key=api_key)
+        results["workloads"][name] = res
+        tps_list.append(res["decode_tps"])
+        tm = res.get("timings") or {}
+        extra = ""
+        if tm:
+            extra = (
+                f" | acc={tm.get('avg_tok_per_round', 0):.2f} "
+                f"draft={tm.get('draft_ms_avg', 0):.2f}ms ver={tm.get('verify_ms_avg', 0):.2f}ms"
+            )
+        print(
+            f"  [{name:12s}] {res['completion_tokens']:3d} tok | TTFT={res['ttft_ms']:6.1f}ms | "
+            f"decode={res['decode_tps']:6.2f} tok/s{extra}",
+            flush=True,
+        )
+    results["avg_decode_tps"] = round(sum(tps_list) / len(tps_list), 2)
+    print(f"  >>> 5-Workload Mean Decode: {results['avg_decode_tps']:.2f} tok/s", flush=True)
+
+    # 2. Cold Prefill (512, 1024, 2048, 4096 approx tokens, unique prefix per length!)
+    for target_len in [512, 1024, 2048, 4096]:
+        p_txt = f"[COLD_RUN_{args.label}_{target_len}_{int(time.time())}]\n" + make_filler_prompt(target_len)
+        res = sse_chat(args.url, model, [{"role": "user", "content": p_txt}], 4, api_key=api_key)
+        ptok = res["prompt_tokens"] or target_len
+        pf_ms = res.get("timings", {}).get("prefill_ms") or res["ttft_ms"]
+        pf_tps = round(ptok / max(pf_ms * 1e-3, 1e-6), 1)
+        results["prefill"][str(target_len)] = {
+            "prompt_tokens": ptok,
+            "ttft_ms": res["ttft_ms"],
+            "prefill_ms": round(pf_ms, 2),
+            "prefill_tps": pf_tps,
+        }
+        print(
+            f"  [prefill ~{target_len:4d}] actual={ptok:4d} tok | TTFT={res['ttft_ms']:7.1f}ms | {pf_tps:7.1f} tok/s",
+            flush=True,
+        )
+
+    # 3. Multi-turn Prefix KV Cache Reuse (~1024-tok shared doc)
+    shared_doc = f"[PREFIX_TEST_{int(time.time())}]\n" + make_filler_prompt(1024)
+    t1 = sse_chat(args.url, model, [{"role": "user", "content": shared_doc}], 32, api_key=api_key)
+    t2 = sse_chat(
+        args.url,
+        model,
+        [
+            {"role": "user", "content": shared_doc},
+            {"role": "assistant", "content": t1["preview"].replace("\\n", "\n")},
+            {"role": "user", "content": "Now list three bullet points on RoCEv2 overlap."},
+        ],
+        32,
+        api_key=api_key,
+    )
+    results["prefix_cache"] = {
+        "turn1_ttft_ms": t1["ttft_ms"],
+        "turn2_ttft_ms": t2["ttft_ms"],
+        "turn1_prompt_tokens": t1["prompt_tokens"],
+        "turn2_prompt_tokens": t2["prompt_tokens"],
+        "turn2_cached_tokens": t2.get("timings", {}).get("cached_prefix_tokens", 0),
+        "speedup_x": round(t1["ttft_ms"] / max(t2["ttft_ms"], 0.1), 2),
+    }
+    print(
+        f"  [prefix_cache] Turn1 TTFT={t1['ttft_ms']:.1f}ms -> Turn2 TTFT={t2['ttft_ms']:.1f}ms "
+        f"({results['prefix_cache']['speedup_x']:.2f}x faster, cached={results['prefix_cache']['turn2_cached_tokens']})",
+        flush=True,
+    )
+
+    with open(args.out, "w") as f:
+        json.dump(results, f, indent=2)
+    print(f"Saved -> {args.out}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

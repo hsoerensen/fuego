@@ -1,3 +1,4 @@
+mod ds_server;
 mod saguaro;
 mod server;
 
@@ -1295,7 +1296,7 @@ fn run_rdma_test3(rank: usize) {
     }
 }
 
-fn connect_tp4_flex_group(rank: usize, topo: Topology, max_payload: usize) -> RdmaGroup {
+pub(crate) fn connect_tp4_flex_group(rank: usize, topo: Topology, max_payload: usize) -> RdmaGroup {
     let ips_env = std::env::var("FUEGO_TP4_IPS").unwrap_or_else(|_| "10.0.0.11,10.0.0.12,10.0.0.13,10.0.0.14".to_string());
     let ips: Vec<String> = ips_env.split(',').map(|s| s.trim().to_string()).collect();
     assert_eq!(ips.len(), 4, "FUEGO_TP4_IPS must contain 4 comma-separated IPs");
@@ -1400,20 +1401,24 @@ fn run_ds1214_tp4(
     }
     let t_load = Instant::now();
     let all_layers: Vec<usize> = (0..40).collect();
+    let max_t_alloc = std::env::var("FUEGO_DS1214_MAX_T")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| if std::env::var("FUEGO_DS1214_PREFILL_LENS").is_ok() { 2048 } else { prompt.len().min(512).max(16) });
     let mut runner = DeepSeekV41Runner::load_layers(
         model_dir,
         &all_layers,
         rank,
         4,
         max_seq,
-        prompt.len().max(16),
+        max_t_alloc,
         true,
         use_engram,
         Some(grp),
     )
     .expect("DeepSeekV41Runner TP4 load failed");
     let mut dspark = if use_dspark {
-        let mut ds = DSparkDrafter::load(model_dir, rank, 4, prompt.len().max(16)).expect("DSpark load failed");
+        let mut ds = DSparkDrafter::load(model_dir, rank, 4, max_t_alloc).expect("DSpark load failed");
         ds.init_mxfp4_head(runner.head_w.as_ref().unwrap(), runner.stream);
         Some(ds)
     } else {
@@ -1423,10 +1428,33 @@ fn run_ds1214_tp4(
         println!("[Fuego DS1214 TP4 {:?}] Loaded in {:.2}s!", topo, t_load.elapsed().as_secs_f64());
     }
 
+    // Optional Cold Prefill benchmark (e.g. FUEGO_DS1214_PREFILL_LENS=512,1024,2048)
+    if let Ok(lens_str) = std::env::var("FUEGO_DS1214_PREFILL_LENS") {
+        for tok_s in lens_str.split(',').filter(|s| !s.is_empty()) {
+            if let Ok(plen) = tok_s.trim().parse::<usize>() {
+                let pf_toks: Vec<u32> = (0..plen).map(|i| prompt[i % prompt.len()]).collect();
+                if let Some(ref mut eh) = runner.engram_hash { eh.reset(); }
+                runner.reset_profile();
+                let t0 = Instant::now();
+                let last_t = runner.forward_tokens_gpu(&pf_toks, 0).expect("pf bench failed");
+                let (ft, _) = runner.greedy_head_last_token(last_t).expect("pf head failed");
+                let ms = t0.elapsed().as_secs_f64() * 1e3;
+                if rank == 0 {
+                    println!(
+                        "[Fuego DS1214 TP4 {:?}] COLD PREFILL {} tok: {:.1} ms ({:.1} tok/s) | tok0={}",
+                        topo, plen, ms, plen as f64 / (ms * 1e-3), ft
+                    );
+                    runner.print_profile(&format!("PREFILL-{}", plen));
+                }
+            }
+        }
+        if let Some(ref mut eh) = runner.engram_hash { eh.reset(); }
+    }
+
     // 1. Plain AR prefill + greedy decode (all 4 ranks run lockstep!)
     let t_pf = Instant::now();
-    let _ = runner.forward_tokens(prompt, 0).expect("prefill failed");
-    let (first_tok, first_logit) = runner.greedy_head_last_token(prompt.len()).expect("head failed");
+    let last_t = runner.forward_tokens_gpu(prompt, 0).expect("prefill failed");
+    let (first_tok, first_logit) = runner.greedy_head_last_token(last_t).expect("head failed");
     let pf_ms = t_pf.elapsed().as_secs_f64() * 1e3;
     if rank == 0 {
         println!(
@@ -1444,7 +1472,7 @@ fn run_ds1214_tp4(
         if step == 2 {
             t_ar_steady = Instant::now();
         }
-        let _ = runner.forward_tokens(&[cur], prompt.len() + step).expect("ar step failed");
+        let _ = runner.forward_tokens_gpu(&[cur], prompt.len() + step).expect("ar step failed");
         let (nt, _) = runner.greedy_head_last_token(1).expect("ar head failed");
         ar_tokens.push(nt);
         cur = nt;
@@ -1473,8 +1501,8 @@ fn run_ds1214_tp4(
         if let Some(ref mut eh) = runner.engram_hash {
             eh.reset();
         }
-        let _ = runner.forward_tokens(prompt, 0).expect("spec prefill failed");
-        let (ft, _) = runner.greedy_head_last_token(prompt.len()).expect("spec head failed");
+        let spec_last_t = runner.forward_tokens_gpu(prompt, 0).expect("spec prefill failed");
+        let (ft, _) = runner.greedy_head_last_token(spec_last_t).expect("spec head failed");
         ds.seed_prefill_kv(
             runner.scratch.main_hiddens.ptr,
             prompt.len(),
@@ -1502,6 +1530,7 @@ fn run_ds1214_tp4(
             .and_then(|s| s.parse().ok())
             .unwrap_or(-1e9);
         let enable_copy_ext = std::env::var("FUEGO_DSPARK_COPY").map(|v| v != "0").unwrap_or(true);
+        let debug_spec = std::env::var("FUEGO_DS_DEBUG").map(|v| v == "1").unwrap_or(false);
         let mut tok_hist: Vec<u32> = Vec::with_capacity(prompt.len() + n_gen + 8);
         tok_hist.extend_from_slice(prompt);
         tok_hist.push(ft);
@@ -1595,6 +1624,13 @@ fn run_ds1214_tp4(
             last_mh_idx = n_match;
             cur_tok = next_tok;
             kv_len += n_commit;
+            if debug_spec && rank == 0 && rounds < 12 {
+                let pred_ids: Vec<u32> = preds.iter().map(|p| p.0).collect();
+                println!(
+                    "[DS_DEBUG r={}] cur={} draft={:?} confs={:.2?} preds={:?} -> acc={}",
+                    rounds, cur_tok, draft_toks, confs, pred_ids, n_commit
+                );
+            }
             rounds += 1;
             total_acc += n_commit;
         }
@@ -1708,7 +1744,11 @@ fn main() {
     let mut draft_dir = std::env::var("FUEGO_DRAFT_DIR").unwrap_or_else(|_| "./models/muse-glimmer-1.5-dflash2".to_string());
 
     let mode = args.get(1).map(|s| s.as_str()).unwrap_or("bench1");
-    let mut prompt = vec![200000u32, 954, 7963, 323, 11698, 373];
+    let mut prompt = if mode.starts_with("ds1214") {
+        vec![0u32, 954, 7963, 323, 11698, 373]
+    } else {
+        vec![200000u32, 954, 7963, 323, 11698, 373]
+    };
     let mut n_gen = 128usize;
     let mut tp_size = 1usize;
     let mut rank = 0usize;
@@ -1744,7 +1784,7 @@ fn main() {
             "--topo" => { topo_str = args[i + 1].clone(); i += 2; }
             "--no-dspark" => { use_dspark = false; i += 1; }
             "--no-engram" => { use_engram = false; i += 1; }
-            "--tokens" => { n_gen = args[i + 1].parse().unwrap(); i += 2; }
+            "--tokens" | "--n-gen" => { n_gen = args[i + 1].parse().unwrap(); i += 2; }
             "--tp" => { tp_size = args[i + 1].parse().unwrap(); i += 2; }
             "--rank" => { rank = args[i + 1].parse().unwrap(); i += 2; }
             "--max-seq" => { max_seq = args[i + 1].parse().unwrap(); i += 2; }
@@ -1790,6 +1830,7 @@ fn main() {
         "rdma-bench4" => run_rdma_bench4(rank, &topo_str),
         "ds1214-parity" => run_ds1214_parity(&model_dir, &layers_csv, &prompt, out_bin.as_deref()),
         "ds1214-tp4" => run_ds1214_tp4(&model_dir, rank, &topo_str, &prompt, n_gen, max_seq, use_dspark, use_engram),
+        "serve-ds1214" => ds_server::run_serve_ds1214(&model_dir, rank, &topo_str, max_seq, &http_bind, use_dspark, use_engram),
         _ => panic!("unknown mode: {}", mode),
     }
 }

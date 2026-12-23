@@ -9,8 +9,8 @@
 use std::ffi::c_void;
 
 use fuego_kernels::{
-    fuego_launch_l2_prefetch, spark_cuda_host_register, spark_cuda_stream_sync,
-    spark_launch_broadcast3_bf16, CudaStream,
+    fuego_launch_ds_bf16_add_inplace, fuego_launch_l2_prefetch, spark_cuda_host_register,
+    spark_cuda_memcpy_d2d_async, spark_cuda_stream_sync, spark_launch_broadcast3_bf16, CudaStream,
 };
 use fuego_rdma::{RdmaGroup, Topology};
 
@@ -121,4 +121,86 @@ pub fn uma_allreduce_4_exchange(
     stream: CudaStream,
 ) -> (*const c_void, *const c_void, *const c_void) {
     uma_allreduce_4_exchange_pf(grp, src_gpu, slot, n_elems, stream, std::ptr::null_mut(), &[])
+}
+
+/// Bandwidth-optimal 4-node GPU-UMA Ring Reduce-Scatter + AllGather for large prefill tensors (`T >= 64`).
+/// Sends 1.5x payload total (vs 3.0x on 1-Hop Direct) with ZERO 3-to-1 switch incast, ZERO CPU BF16 math,
+/// and automatic chunking under the 8 MB RDMA slot cap! Works identically on both Switch and DirectRing.
+pub fn uma_allreduce_4_ring_bw_inplace(
+    grp: &mut RdmaGroup,
+    buf_gpu: *mut c_void,
+    total_elems: usize,
+    stream: CudaStream,
+) {
+    debug_assert_eq!(grp.world_size, 4);
+    let rank = grp.rank;
+    let left = (rank + 3) % 4;
+    let right = (rank + 1) % 4;
+    // Max 4M elems per quarter = 8 MB; use 3.75M elems/quarter = 7.5 MB -> 15M elems/super-chunk (30 MB!)
+    const MAX_SUPER_ELEMS: usize = 15 * 1024 * 1024;
+    let mut base_el = 0usize;
+    while base_el < total_elems {
+        let chunk_el = (total_elems - base_el).min(MAX_SUPER_ELEMS);
+        let q_base = chunk_el / 4;
+        let q_rem = chunk_el % 4;
+        let mut q_off = [0usize; 4];
+        let mut q_len = [0usize; 4];
+        let mut acc = base_el;
+        for q in 0..4 {
+            let l = q_base + if q < q_rem { 1 } else { 0 };
+            q_off[q] = acc;
+            q_len[q] = l;
+            acc += l;
+        }
+
+        // 1. Reduce-Scatter (3 steps clockwise -> right, slots 0, 1, 2)
+        for s in 0..3 {
+            let send_q = (rank + 3 - s) % 4;
+            let recv_q = (rank + 6 - s) % 4;
+            let send_bytes = q_len[send_q] * 2;
+            let recv_bytes = q_len[recv_q] * 2;
+            let seq = grp.seq;
+            grp.seq += 1;
+            let p_right = grp.peers[right].as_ref().unwrap();
+            let p_left = grp.peers[left].as_ref().unwrap();
+            unsafe {
+                let src = (buf_gpu as *const u8).add(q_off[send_q] * 2) as *const c_void;
+                spark_cuda_memcpy_d2d_async(p_right.tx_slot(s), src, send_bytes, stream);
+                spark_cuda_stream_sync(stream);
+            }
+            p_right.write_slot(s, send_bytes, seq);
+            p_left.wait_slot(s, recv_bytes, seq);
+            unsafe {
+                let dst = (buf_gpu as *mut u8).add(q_off[recv_q] * 2) as *mut c_void;
+                fuego_launch_ds_bf16_add_inplace(dst, p_left.rx_slot(s), q_len[recv_q] as i32, stream);
+            }
+        }
+
+        // 2. AllGather (3 steps clockwise -> right, slots 3, 6, 7 - completely disjoint from Engram slots 4, 5!)
+        const AG_SLOTS: [usize; 3] = [3, 6, 7];
+        for s in 0..3 {
+            let send_q = (rank + 4 - s) % 4;
+            let recv_q = (rank + 3 - s) % 4;
+            let slot = AG_SLOTS[s];
+            let send_bytes = q_len[send_q] * 2;
+            let recv_bytes = q_len[recv_q] * 2;
+            let seq = grp.seq;
+            grp.seq += 1;
+            let p_right = grp.peers[right].as_ref().unwrap();
+            let p_left = grp.peers[left].as_ref().unwrap();
+            unsafe {
+                let src = (buf_gpu as *const u8).add(q_off[send_q] * 2) as *const c_void;
+                spark_cuda_memcpy_d2d_async(p_right.tx_slot(slot), src, send_bytes, stream);
+                spark_cuda_stream_sync(stream);
+            }
+            p_right.write_slot(slot, send_bytes, seq);
+            p_left.wait_slot(slot, recv_bytes, seq);
+            unsafe {
+                let dst = (buf_gpu as *mut u8).add(q_off[recv_q] * 2) as *mut c_void;
+                spark_cuda_memcpy_d2d_async(dst, p_left.rx_slot(slot), recv_bytes, stream);
+            }
+        }
+
+        base_el += chunk_el;
+    }
 }

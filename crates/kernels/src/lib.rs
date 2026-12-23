@@ -175,6 +175,23 @@ extern "C" {
         w: *const c_void, s: *const u8, x: *const c_void, y: *mut c_void,
         m: i32, k: i32, t: i32, stream: CudaStream,
     );
+    pub fn fuego_launch_ds_fp8_ue8m0_gemm_f16in(
+        w: *const c_void, s: *const u8, x_f16: *const c_void, y: *mut c_void,
+        m: i32, k: i32, t: i32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_fp8_ue8m0_fused_qkv_a_f16in(
+        wq: *const c_void, sq: *const u8, wkv: *const c_void, skv: *const u8,
+        x_f16: *const c_void, yq: *mut c_void, ykv: *mut c_void,
+        mq: i32, mkv: i32, k: i32, t: i32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_grouped_wo_a_fp8_f16out(
+        w: *const c_void, s: *const u8, o: *const c_void, out_f16: *mut c_void,
+        t: i32, n_groups: i32, o_lora_rank: i32, group_in: i32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_rmsnorm_f16out(
+        x: *const c_void, w: *const c_void, y_f16: *mut c_void,
+        t: i32, dim: i32, eps: f32, stream: CudaStream,
+    );
     pub fn fuego_launch_ds_shared_mlp_accum(
         w1: *const c_void, s1: *const u8,
         w3: *const c_void, s3: *const u8,
@@ -182,11 +199,26 @@ extern "C" {
         x: *const c_void, mid: *mut c_void, out_accum: *mut c_void,
         m_inter: i32, k_hidden: i32, t: i32, swiglu_limit: f32, stream: CudaStream,
     );
+    pub fn fuego_launch_ds_shared_mlp_accum_f16in(
+        w1: *const c_void, s1: *const u8,
+        w3: *const c_void, s3: *const u8,
+        w2: *const c_void, s2: *const u8,
+        x_f16: *const c_void, mid: *mut c_void, out_accum: *mut c_void,
+        m_inter: i32, k_hidden: i32, t: i32, swiglu_limit: f32, stream: CudaStream,
+    );
     pub fn fuego_launch_ds_mxfp4_moe(
         w1_all: *const u8, s1_all: *const u8,
         w3_all: *const u8, s3_all: *const u8,
         w2_all: *const u8, s2_all: *const u8,
         x: *const c_void, topk_ids: *const i32, topk_weights: *const f32,
+        mid_buf: *mut c_void, out: *mut c_void,
+        t: i32, top_k: i32, hidden: i32, inter_local: i32, swiglu_limit: f32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_mxfp4_moe_f16in(
+        w1_all: *const u8, s1_all: *const u8,
+        w3_all: *const u8, s3_all: *const u8,
+        w2_all: *const u8, s2_all: *const u8,
+        x_f16: *const c_void, topk_ids: *const i32, topk_weights: *const f32,
         mid_buf: *mut c_void, out: *mut c_void,
         t: i32, top_k: i32, hidden: i32, inter_local: i32, swiglu_limit: f32, stream: CudaStream,
     );
@@ -202,6 +234,10 @@ extern "C" {
     );
     pub fn fuego_launch_ds_mhc_pre_norm(
         x: *const c_void, pre_mix: *const f32, norm_w: *const c_void, y: *mut c_void,
+        t: i32, dim: i32, norm_eps: f32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_mhc_pre_norm_dual(
+        x: *const c_void, pre_mix: *const f32, norm_w: *const c_void, y_bf16: *mut c_void, y_f16: *mut c_void,
         t: i32, dim: i32, norm_eps: f32, stream: CudaStream,
     );
     pub fn fuego_launch_ds_mhc_post_combine(
@@ -278,8 +314,27 @@ extern "C" {
         q_idx: *const c_void, k_idx: *const c_void, weights: *const f32, scores_out: *mut f32,
         t: i32, n_heads: i32, cmp_len: i32, stream: CudaStream,
     );
+    pub fn fuego_launch_ds_f32_to_bf16(
+        src: *const f32, dst: *mut c_void, total: i32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_indexer_topk_and_win_gpu(
+        scores_bf16: *const c_void, out_topk: *mut i32, cached_cmp: *mut i32,
+        start_pos: i32, t: i32, win: i32, win_kv_slots: i32, win_topk: i32,
+        compress_ratio: i32, cmp_len: i32, cmp_topk_len: i32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_fill_win_and_cached_cmp(
+        out_topk: *mut i32, cached_cmp: *const i32,
+        start_pos: i32, t: i32, win: i32, win_topk: i32, cmp_topk_len: i32, stream: CudaStream,
+    );
     pub fn fuego_launch_ds_argmax_f32(
         logits: *const f32, v: i32, out_id: *mut i32, out_val: *mut f32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_argmax_batch_f32(
+        logits: *const f32, v: i32, t: i32, out_ids: *mut i32, out_vals: *mut f32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_dspark_markov_mxfp4_argmax(
+        w_fp4: *const u8, s_ue8: *const u8, m_emb: *const c_void, base_logits: *const f32,
+        v: i32, mr: i32, out_id: *mut i32, out_val: *mut f32, stream: CudaStream,
     );
     pub fn fuego_launch_ds_add_argmax_f32(
         a: *const f32, b: *const f32, v: i32, out_id: *mut i32, out_val: *mut f32, stream: CudaStream,
@@ -307,6 +362,33 @@ extern "C" {
     );
     pub fn fuego_launch_ds_quant_bf16_to_mxfp4(
         src_bf16: *const c_void, out_w: *mut u8, out_s: *mut u8, m: i32, k: i32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_quant_bf16_to_fp8_1x32(
+        src_bf16: *const c_void, out_w: *mut c_void, out_s: *mut u8, m: i32, k: i32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_dspark_markov_fp8_argmax(
+        w_fp8: *const c_void, s_ue8: *const u8, m_emb: *const c_void, base_logits: *const f32,
+        v: i32, mr: i32, out_id: *mut i32, out_val: *mut f32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_dspark_markov_fp8_top2(
+        w_fp8: *const c_void, s_ue8: *const u8, m_emb: *const c_void, base_logits: *const f32,
+        v: i32, mr: i32, out_ids2: *mut i32, out_vals2: *mut f32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_indexer_score_tc_bf16(
+        idx_q: *const c_void, idx_k: *const c_void, weights: *const f32, out_scores_bf16: *mut c_void,
+        t: i32, n_heads: i32, cmp_len: i32, start_pos: i32, compress_ratio: i32, stream: CudaStream,
+    ) -> i32;
+    pub fn fuego_launch_ds_bf16_add4_inplace(
+        dst: *mut c_void, r1: *const c_void, r2: *const c_void, r3: *const c_void, n_elems: i32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_tree_stage_window_kv(
+        kv_cur: *const c_void, window_kv: *mut c_void, t: i32, win: i32, head_dim: i32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_tree_commit_window_kv(
+        window_kv: *mut c_void, acc_nodes: *const i32, n_commit: i32, start_pos: i32, win: i32, head_dim: i32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_scatter_window_kv_linear(
+        kv_cur: *const c_void, window_kv: *mut c_void, start_pos: i32, t: i32, win: i32, head_dim: i32, stream: CudaStream,
     );
     pub fn fuego_launch_ds_mxfp4_linear_f32(
         w_fp4: *const u8, s_ue8m0: *const u8, x_bf16: *const c_void, y_f32: *mut f32,
@@ -344,6 +426,88 @@ extern "C" {
         out_fp8_err: *mut f32, out_moe_err: *mut f32, out_mhc_err: *mut f32, out_attn_err: *mut f32,
         out_moe_us_t1: *mut f32, out_fp8_gbs_t1: *mut f32,
     ) -> i32;
+
+    // ---- Native Blackwell sm_121a FITQ2 Trellis + Walsh-Hadamard Engine ----
+    pub fn fuego_launch_fitq_decode_ring(
+        w: *const u32,
+        code_id: i32,
+        nvals: i32,
+        unit: f32,
+        s_row_bits: u16,
+        q_out: *mut u8,
+        w_out: *mut f32,
+        stream: CudaStream,
+    );
+    pub fn fuego_launch_fitq_rotate_quant_a8(
+        x_bf16: *const c_void,
+        sign_in_bits: *const u32,
+        a_out: *mut i8,
+        amax_out: *mut f32,
+        sum_a_out: *mut i32,
+        t: i32,
+        k: i32,
+        rot_in: i32,
+        stream: CudaStream,
+    );
+    pub fn fuego_launch_fitq_gemm_smallt(
+        streams: *const u32,
+        s_row_fp16: *const c_void,
+        a_in: *const i8,
+        amax_in: *const f32,
+        sum_a_in: *const i32,
+        y_bf16: *mut c_void,
+        code_id: i32,
+        unit: f32,
+        n: i32,
+        k: i32,
+        t: i32,
+        stream: CudaStream,
+    );
+    pub fn fuego_launch_fitq_inv_rotate_out(
+        y_bf16: *mut c_void,
+        out_signs: *const u32,
+        t: i32,
+        n: i32,
+        rot_out: i32,
+        stream: CudaStream,
+    );
+}
+
+#[repr(i32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FitqCode {
+    T2 = 0,
+    T2p5 = 1,
+    T3 = 2,
+    T3p5 = 3,
+    T4 = 4,
+    T5 = 5,
+    T6 = 6,
+}
+
+impl FitqCode {
+    pub fn tile_words(self) -> usize {
+        match self {
+            FitqCode::T2 => 16,
+            FitqCode::T2p5 => 20,
+            FitqCode::T3 => 24,
+            FitqCode::T3p5 => 28,
+            FitqCode::T4 => 32,
+            FitqCode::T5 => 40,
+            FitqCode::T6 => 48,
+        }
+    }
+    pub fn bits_per_weight(self) -> f64 {
+        match self {
+            FitqCode::T2 => 2.0,
+            FitqCode::T2p5 => 2.5,
+            FitqCode::T3 => 3.0,
+            FitqCode::T3p5 => 3.5,
+            FitqCode::T4 => 4.0,
+            FitqCode::T5 => 5.0,
+            FitqCode::T6 => 6.0,
+        }
+    }
 }
 
 pub struct DeviceBuf {
@@ -436,5 +600,328 @@ mod tests {
         assert!(moe_e < 1e-2, "MXFP4 MoE error too high: {}", moe_e);
         assert!(mhc_e < 1e-4, "mHC Sinkhorn doubly-stochastic dev too high: {}", mhc_e);
         assert!(attn_e < 5e-3, "Sparse MLA 512 error too high: {}", attn_e);
+    }
+
+    #[test]
+    fn test_fitq2_conformance_and_bench_on_gb10() {
+        // 1. Verify bit-exact conformance against official FITQ 1.0 FORMAT.md section 6.8 test vectors
+        let mut x = 0x12345678u32;
+        let mut xorshift = [0u32; 48];
+        for slot in &mut xorshift {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            *slot = x;
+        }
+        let srow_bits: u16 = 0x3555;
+        let tile_cases: &[(FitqCode, &str, u32, u32, u32, [u32; 8])] = &[
+            (FitqCode::T2,   "t2",   0x3C99E99B, 32953, 0x0043D88E, [0xBF2DADD8, 0x3E824B99, 0xBD6FEDC0, 0x3E045C8C, 0xBF240FD8, 0x3F014321, 0xBDEB5EDD, 0xBE87C7B6]),
+            (FitqCode::T2p5, "t2p5", 0x3CA84241, 31815, 0x003F11F1, [0x3E17B545, 0xBE8D6D5D, 0xBD9F2EBE, 0xBE0EAC46, 0xBE7ED16F, 0xBE9EF32B, 0x3F22568A, 0x3E876E60]),
+            (FitqCode::T3,   "t3",   0x3CAB35F1, 33981, 0x0040FF36, [0x3F5553CD, 0x3EA2C4EE, 0x3F38CC96, 0x3E21806D, 0xBC8664F3, 0x3DC2A06B, 0x3E1A5E9F, 0xBE1F70A7]),
+            (FitqCode::T3p5, "t3p5", 0x3E14F4B8,  5395, 0x000A6906, [0xBF3A2642, 0xBEADBD4F, 0x3E14EB69, 0x00000000, 0xBEC68F36, 0xBEC68F36, 0x3F5F611D, 0x3EF83304]),
+            (FitqCode::T4,   "t4",   0x3DF62ACF,  7444, 0x000E8E63, [0x3E0F8FFF, 0x3DCD16DA, 0xBEAE536D, 0x3E99D124, 0xBF002E49, 0x3DCD16DA, 0x3F2932DA, 0x3F14B092]),
+            (FitqCode::T5,   "t5",   0x3D073D59, 29464, 0x00395CEA, [0xBD4ACF58, 0x3E5BB5F4, 0xBD92794E, 0x3F089D72, 0xBECDA073, 0xBD92794E, 0x3E8A05FF, 0x3E39E8BB]),
+            (FitqCode::T6,   "t6",   0x3D16A4F8, 29236, 0x0038D490, [0xBE03C81C, 0xBCFB0341, 0x3D2FB57B, 0x3F2B009E, 0xBE86EB59, 0x3DBC4270, 0x3F087CF8, 0x3F1509EF]),
+        ];
+
+        let mut stream: CudaStream = std::ptr::null_mut();
+        assert_eq!(unsafe { spark_cuda_stream_create(&mut stream) }, 0);
+        let d_words = DeviceBuf::alloc(48 * 4);
+        let d_q = DeviceBuf::alloc(256);
+        let d_w = DeviceBuf::alloc(256 * 4);
+
+        for &(code, name, unit_bits, exp_sum, exp_check, exp_w8) in tile_cases {
+            let nw = code.tile_words();
+            d_words.copy_from_slice(unsafe {
+                std::slice::from_raw_parts(xorshift.as_ptr() as *const u8, nw * 4)
+            });
+            let unit = f32::from_bits(unit_bits);
+            unsafe {
+                fuego_launch_fitq_decode_ring(
+                    d_words.ptr as *const u32,
+                    code as i32,
+                    256,
+                    unit,
+                    srow_bits,
+                    d_q.ptr as *mut u8,
+                    d_w.ptr as *mut f32,
+                    stream,
+                );
+                spark_cuda_stream_sync(stream);
+            }
+            let mut q = [0u8; 256];
+            let mut w_raw = [0u8; 256 * 4];
+            d_q.copy_to_slice(&mut q);
+            d_w.copy_to_slice(&mut w_raw);
+            let sum: u32 = q.iter().map(|&v| v as u32).sum();
+            let check: u32 = q.iter().enumerate().fold(0u32, |acc, (i, &v)| {
+                acc.wrapping_add(((i + 1) as u32).wrapping_mul(v as u32))
+            });
+            assert_eq!(sum, exp_sum, "FITQ {} sum mismatch", name);
+            assert_eq!(check, exp_check, "FITQ {} check mismatch", name);
+            for i in 0..8 {
+                let got_bits = u32::from_le_bytes(w_raw[i * 4..(i + 1) * 4].try_into().unwrap());
+                assert_eq!(
+                    got_bits, exp_w8[i],
+                    "FITQ {} w[{}] bit mismatch: got {:08X} expected {:08X}",
+                    name, i, got_bits, exp_w8[i]
+                );
+            }
+        }
+
+        // Also check short-ring tail vectors with coarse/monolithic pad bits (t2p5 ring 160 & t3p5 ring 32)
+        let short_t2p5_160: [u32; 13] = [
+            0xF41BFF65, 0xF514495E, 0xFBC95F61, 0xD487F913, 0x5F1414E1, 0x6C831E85, 0xE5249CAC,
+            0xA095D974, 0x6CD1C189, 0xC8F9B4D9, 0x323F96E8, 0xDCBC25B9, 0x596E0000,
+        ];
+        d_words.copy_from_slice(unsafe {
+            std::slice::from_raw_parts(short_t2p5_160.as_ptr() as *const u8, short_t2p5_160.len() * 4)
+        });
+        unsafe {
+            fuego_launch_fitq_decode_ring(
+                d_words.ptr as *const u32, FitqCode::T2p5 as i32, 160, 1.0, srow_bits,
+                d_q.ptr as *mut u8, std::ptr::null_mut(), stream,
+            );
+            spark_cuda_stream_sync(stream);
+        }
+        let mut q160 = [0u8; 160];
+        d_q.copy_to_slice(&mut q160);
+        let sum160: u32 = q160.iter().map(|&v| v as u32).sum();
+        let chk160: u32 = q160.iter().enumerate().fold(0u32, |a, (i, &v)| a.wrapping_add(((i + 1) as u32) * (v as u32)));
+        assert_eq!(sum160, 20388, "t2p5 ring 160 sum mismatch");
+        assert_eq!(chk160, 0x00199276, "t2p5 ring 160 check mismatch");
+
+        let short_t3p5_32: [u32; 4] = [0x87985AA5, 0x155B0000, 0x4820F4C4, 0x81B3AC98];
+        d_words.copy_from_slice(unsafe {
+            std::slice::from_raw_parts(short_t3p5_32.as_ptr() as *const u8, short_t3p5_32.len() * 4)
+        });
+        unsafe {
+            fuego_launch_fitq_decode_ring(
+                d_words.ptr as *const u32, FitqCode::T3p5 as i32, 32, 1.0, srow_bits,
+                d_q.ptr as *mut u8, std::ptr::null_mut(), stream,
+            );
+            spark_cuda_stream_sync(stream);
+        }
+        let mut q32 = [0u8; 32];
+        d_q.copy_to_slice(&mut q32);
+        let sum32: u32 = q32.iter().map(|&v| v as u32).sum();
+        let chk32: u32 = q32.iter().enumerate().fold(0u32, |a, (i, &v)| a.wrapping_add(((i + 1) as u32) * (v as u32)));
+        assert_eq!(sum32, 633, "t3p5 ring 32 sum mismatch");
+        assert_eq!(chk32, 0x00002C29, "t3p5 ring 32 check mismatch");
+        println!("[FITQ2 Conformance] ALL 7 code types (t2..t6) + short rings BIT-EXACT on GB10!");
+
+        // 2. End-to-end GEMV accuracy check (t2 & t4, N=64, K=128, rot_in=128, rot_out=64) vs CPU fp64 ref
+        let (n_chk, k_chk, rot_in, rot_out) = (64usize, 128usize, 128usize, 64usize);
+        let f32_to_bf16 = |v: f32| -> u16 { (v.to_bits() >> 16) as u16 };
+        let bf16_to_f32 = |h: u16| -> f32 { f32::from_bits((h as u32) << 16) };
+        let x_bf16: Vec<u16> = (0..k_chk).map(|j| f32_to_bf16(((j as f32) * 0.17).sin() * 1.5)).collect();
+        let sign_in: Vec<u32> = vec![0xA5A55A5Au32; k_chk / 32];
+        let sign_out: Vec<u32> = vec![0x3C3CC3C3u32; n_chk / 32];
+        let srow_vec: Vec<u16> = vec![0x3C00u16; n_chk]; // 1.0 in fp16
+
+        let d_x = DeviceBuf::alloc(k_chk * 2);
+        d_x.copy_from_slice(unsafe { std::slice::from_raw_parts(x_bf16.as_ptr() as *const u8, k_chk * 2) });
+        let d_sin = DeviceBuf::alloc(sign_in.len() * 4);
+        d_sin.copy_from_slice(unsafe { std::slice::from_raw_parts(sign_in.as_ptr() as *const u8, sign_in.len() * 4) });
+        let d_sout = DeviceBuf::alloc(sign_out.len() * 4);
+        d_sout.copy_from_slice(unsafe { std::slice::from_raw_parts(sign_out.as_ptr() as *const u8, sign_out.len() * 4) });
+        let d_srow = DeviceBuf::alloc(n_chk * 2);
+        d_srow.copy_from_slice(unsafe { std::slice::from_raw_parts(srow_vec.as_ptr() as *const u8, n_chk * 2) });
+        let d_a = DeviceBuf::alloc(k_chk);
+        let d_amax = DeviceBuf::alloc(4);
+        let d_suma = DeviceBuf::alloc(4);
+        let d_y = DeviceBuf::alloc(n_chk * 2);
+
+        // Rotate + quantize x on GPU and check against CPU Hadamard
+        unsafe {
+            fuego_launch_fitq_rotate_quant_a8(
+                d_x.ptr, d_sin.ptr as *const u32, d_a.ptr as *mut i8,
+                d_amax.ptr as *mut f32, d_suma.ptr as *mut i32,
+                1, k_chk as i32, rot_in as i32, stream,
+            );
+            spark_cuda_stream_sync(stream);
+        }
+        let mut a_host = vec![0u8; k_chk];
+        let mut amax_b = [0u8; 4];
+        let mut suma_b = [0u8; 4];
+        d_a.copy_to_slice(&mut a_host);
+        d_amax.copy_to_slice(&mut amax_b);
+        d_suma.copy_to_slice(&mut suma_b);
+        let amax_gpu = f32::from_le_bytes(amax_b);
+        let suma_gpu = i32::from_le_bytes(suma_b);
+
+        // CPU Hadamard reference
+        let mut x_rot: Vec<f64> = (0..k_chk).map(|j| {
+            let v = bf16_to_f32(x_bf16[j]) as f64;
+            if ((sign_in[j >> 5] >> (j & 31)) & 1) != 0 { -v } else { v }
+        }).collect();
+        let mut len = 1usize;
+        while len < rot_in {
+            for base in (0..k_chk).step_by(len * 2) {
+                for j in 0..len {
+                    let a = x_rot[base + j];
+                    let b = x_rot[base + j + len];
+                    x_rot[base + j] = a + b;
+                    x_rot[base + j + len] = a - b;
+                }
+            }
+            len <<= 1;
+        }
+        let inv_sq = 1.0f64 / (rot_in as f64).sqrt();
+        for v in &mut x_rot { *v *= inv_sq; }
+        let amax_cpu = x_rot.iter().map(|v| v.abs()).fold(1e-8f64, f64::max);
+        assert!((amax_gpu as f64 - amax_cpu).abs() < 1e-4, "Hadamard amax mismatch: gpu={} cpu={}", amax_gpu, amax_cpu);
+        let suma_cpu: i32 = a_host.iter().map(|&b| (b as i8) as i32).sum();
+        assert_eq!(suma_gpu, suma_cpu, "sum_a mismatch");
+
+        // Test t2 and t4 GEMV + inverse output rotation against CPU reference using decoded tile
+        for &(code, unit_bits, c256) in &[(FitqCode::T2, 0x3C99E99Bu32, 32347.0f64), (FitqCode::T4, 0x3DF62ACFu32, 7296.0f64)] {
+            let nw = code.tile_words();
+            let n_tiles = (n_chk / 16) * (k_chk / 16);
+            let mut streams = Vec::with_capacity(n_tiles * nw);
+            for _ in 0..n_tiles {
+                streams.extend_from_slice(&xorshift[..nw]);
+            }
+            let d_st = DeviceBuf::alloc(streams.len() * 4);
+            d_st.copy_from_slice(unsafe { std::slice::from_raw_parts(streams.as_ptr() as *const u8, streams.len() * 4) });
+            let unit = f32::from_bits(unit_bits);
+            unsafe {
+                fuego_launch_fitq_gemm_smallt(
+                    d_st.ptr as *const u32, d_srow.ptr, d_a.ptr as *const i8,
+                    d_amax.ptr as *const f32, d_suma.ptr as *const i32,
+                    d_y.ptr, code as i32, unit, n_chk as i32, k_chk as i32, 1, stream,
+                );
+                fuego_launch_fitq_inv_rotate_out(
+                    d_y.ptr, d_sout.ptr as *const u32, 1, n_chk as i32, rot_out as i32, stream,
+                );
+                spark_cuda_stream_sync(stream);
+            }
+            let mut y_bytes = vec![0u8; n_chk * 2];
+            d_y.copy_to_slice(&mut y_bytes);
+            // Decode 1 tile via conformance kernel to get exact q[16][16]
+            d_words.copy_from_slice(unsafe { std::slice::from_raw_parts(xorshift.as_ptr() as *const u8, nw * 4) });
+            unsafe {
+                fuego_launch_fitq_decode_ring(
+                    d_words.ptr as *const u32, code as i32, 256, unit, 0x3C00,
+                    d_q.ptr as *mut u8, std::ptr::null_mut(), stream,
+                );
+                spark_cuda_stream_sync(stream);
+            }
+            let mut q_tile = [0u8; 256];
+            d_q.copy_to_slice(&mut q_tile);
+            let mut y_ref = vec![0.0f64; n_chk];
+            for r in 0..n_chk {
+                let mut acc = 0i64;
+                for c in 0..k_chk {
+                    let qv = q_tile[(r % 16) * 16 + (c % 16)] as i64;
+                    acc += qv * ((a_host[c] as i8) as i64);
+                }
+                y_ref[r] = ((acc as f64) - (c256 / 256.0) * (suma_gpu as f64)) * (amax_gpu as f64 / 127.0) * (unit as f64);
+            }
+            // Inverse output Hadamard + sign_out
+            let mut l2 = 1usize;
+            while l2 < rot_out {
+                for base in (0..n_chk).step_by(l2 * 2) {
+                    for j in 0..l2 {
+                        let a = y_ref[base + j];
+                        let b = y_ref[base + j + l2];
+                        y_ref[base + j] = a + b;
+                        y_ref[base + j + l2] = a - b;
+                    }
+                }
+                l2 <<= 1;
+            }
+            let inv_o = 1.0f64 / (rot_out as f64).sqrt();
+            let mut max_err = 0.0f64;
+            let mut max_ref = 1e-6f64;
+            for r in 0..n_chk {
+                let mut vr = y_ref[r] * inv_o;
+                if ((sign_out[r >> 5] >> (r & 31)) & 1) != 0 { vr = -vr; }
+                let vg = bf16_to_f32(u16::from_le_bytes([y_bytes[2 * r], y_bytes[2 * r + 1]])) as f64;
+                max_err = max_err.max((vg - vr).abs());
+                max_ref = max_ref.max(vr.abs());
+            }
+            assert!(max_err / max_ref < 1.5e-2, "FITQ {:?} GEMV rel_err={:.4e}", code, max_err / max_ref);
+            // Also verify T=6 Tensor Core m16n8k32.u8.s8 matches T=1 bit-for-bit on identical rows!
+            let mut a6 = Vec::with_capacity(6 * k_chk);
+            for _ in 0..6 { a6.extend_from_slice(&a_host); }
+            let d_a6 = DeviceBuf::alloc(6 * k_chk);
+            d_a6.copy_from_slice(&a6);
+            let am6 = [amax_gpu; 6];
+            let sa6 = [suma_gpu; 6];
+            let d_am6 = DeviceBuf::alloc(24);
+            d_am6.copy_from_slice(unsafe { std::slice::from_raw_parts(am6.as_ptr() as *const u8, 24) });
+            let d_sa6 = DeviceBuf::alloc(24);
+            d_sa6.copy_from_slice(unsafe { std::slice::from_raw_parts(sa6.as_ptr() as *const u8, 24) });
+            let d_y6 = DeviceBuf::alloc(6 * n_chk * 2);
+            unsafe {
+                fuego_launch_fitq_gemm_smallt(
+                    d_st.ptr as *const u32, d_srow.ptr, d_a6.ptr as *const i8,
+                    d_am6.ptr as *const f32, d_sa6.ptr as *const i32,
+                    d_y6.ptr, code as i32, unit, n_chk as i32, k_chk as i32, 6, stream,
+                );
+                fuego_launch_fitq_inv_rotate_out(
+                    d_y6.ptr, d_sout.ptr as *const u32, 6, n_chk as i32, rot_out as i32, stream,
+                );
+                spark_cuda_stream_sync(stream);
+            }
+            let mut y6_bytes = vec![0u8; 6 * n_chk * 2];
+            d_y6.copy_to_slice(&mut y6_bytes);
+            for ti in 0..6 {
+                assert_eq!(
+                    &y6_bytes[ti * n_chk * 2..(ti + 1) * n_chk * 2],
+                    &y_bytes[..],
+                    "FITQ {:?} T=6 Tensor Core m16n8k32 row {} mismatch vs T=1!",
+                    code, ti
+                );
+            }
+        }
+
+        // 3. Live GB10 DRAM-cold streaming benchmark (8 rotating matrices > 24 MB L2): 5120 x 5120 at T=1 and T=6!
+        let (bn, bk) = (5120usize, 5120usize);
+        let d_bx = DeviceBuf::alloc_zeroed(6 * bk);
+        let d_bamax = DeviceBuf::alloc_zeroed(6 * 4);
+        let d_bsuma = DeviceBuf::alloc_zeroed(6 * 4);
+        let d_bsr = DeviceBuf::alloc_zeroed(bn * 2);
+        let d_by = DeviceBuf::alloc_zeroed(6 * bn * 2);
+        let n_ring = 8usize;
+        let stride_u32 = (bn / 16) * (bk / 16) * 48;
+        let d_bst = DeviceBuf::alloc_zeroed(n_ring * stride_u32 * 4);
+        for &(code, name) in &[(FitqCode::T2, "t2 (2.0b)"), (FitqCode::T2p5, "t2p5 (2.5b)"), (FitqCode::T3, "t3 (3.0b)"), (FitqCode::T4, "t4 (4.0b)")] {
+            let bytes = ((bn * bk) as f64) * code.bits_per_weight() / 8.0;
+            for &t_bs in &[1i32, 6i32] {
+                for r in 0..n_ring {
+                    unsafe {
+                        let ptr = (d_bst.ptr as *const u32).add(r * stride_u32);
+                        fuego_launch_fitq_gemm_smallt(
+                            ptr, d_bsr.ptr, d_bx.ptr as *const i8,
+                            d_bamax.ptr as *const f32, d_bsuma.ptr as *const i32,
+                            d_by.ptr, code as i32, 0.02, bn as i32, bk as i32, t_bs, stream,
+                        );
+                    }
+                }
+                unsafe { spark_cuda_stream_sync(stream); }
+                let t0 = std::time::Instant::now();
+                let iters = 32;
+                for it in 0..iters {
+                    unsafe {
+                        let ptr = (d_bst.ptr as *const u32).add((it % n_ring) * stride_u32);
+                        fuego_launch_fitq_gemm_smallt(
+                            ptr, d_bsr.ptr, d_bx.ptr as *const i8,
+                            d_bamax.ptr as *const f32, d_bsuma.ptr as *const i32,
+                            d_by.ptr, code as i32, 0.02, bn as i32, bk as i32, t_bs, stream,
+                        );
+                    }
+                }
+                unsafe { spark_cuda_stream_sync(stream); }
+                let ms = t0.elapsed().as_secs_f64() * 1e3 / (iters as f64);
+                let gbs = (bytes / 1e9) / (ms / 1e3);
+                let eff_fp8_gbs = ((bn * bk) as f64 / 1e9) / (ms / 1e3);
+                println!(
+                    "[FITQ2 GB10 DRAM 5120x5120] {:11} T={} | {:.4} ms | {:.1} GB/s raw | {:.1} GB/s eff-FP8 ({:.2}x FP8 BW)",
+                    name, t_bs, ms, gbs, eff_fp8_gbs, 8.0 / code.bits_per_weight()
+                );
+            }
+        }
     }
 }
