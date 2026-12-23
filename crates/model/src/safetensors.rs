@@ -1,7 +1,8 @@
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::Read;
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 #[derive(Deserialize, Debug)]
@@ -18,6 +19,7 @@ pub struct TensorMeta {
 
 pub struct SafetensorsStore {
     dir: PathBuf,
+    files: HashMap<String, File>,
     entries: HashMap<String, (String, u64, TensorMeta)>,
 }
 
@@ -25,7 +27,7 @@ impl SafetensorsStore {
     pub fn open<P: AsRef<Path>>(dir: P) -> Result<Self, String> {
         let dir = dir.as_ref().to_path_buf();
         let idx_path = dir.join("model.safetensors.index.json");
-        let files: Vec<String> = if idx_path.exists() {
+        let fnames: Vec<String> = if idx_path.exists() {
             let txt = std::fs::read_to_string(&idx_path).map_err(|e| e.to_string())?;
             let idx: IndexFile = serde_json::from_str(&txt).map_err(|e| e.to_string())?;
             let mut uniq: Vec<String> = idx.weight_map.into_values().collect();
@@ -36,11 +38,12 @@ impl SafetensorsStore {
             vec!["model.safetensors".to_string()]
         };
 
+        let mut files = HashMap::new();
         let mut entries = HashMap::new();
-        for fname in files {
+        for fname in fnames {
             let fpath = dir.join(&fname);
             if !fpath.exists() {
-                // Allow partial shard directories (e.g. saguaro-worker Saguaro drafter holding only embed/lm_head shards)
+                // Allow partial shard directories
                 continue;
             }
             let mut f = File::open(&fpath).map_err(|e| format!("open {:?}: {}", fpath, e))?;
@@ -59,8 +62,9 @@ impl SafetensorsStore {
                 let meta: TensorMeta = serde_json::from_value(v).map_err(|e| e.to_string())?;
                 entries.insert(k, (fname.clone(), base, meta));
             }
+            files.insert(fname, f);
         }
-        Ok(Self { dir, entries })
+        Ok(Self { dir, files, entries })
     }
 
     pub fn has(&self, name: &str) -> bool {
@@ -80,12 +84,23 @@ impl SafetensorsStore {
             .get(name)
             .ok_or_else(|| format!("missing tensor: {}", name))?;
         let nbytes = meta.data_offsets[1] - meta.data_offsets[0];
-        let mut f = File::open(self.dir.join(fname)).map_err(|e| e.to_string())?;
-        f.seek(SeekFrom::Start(base + meta.data_offsets[0] as u64))
-            .map_err(|e| e.to_string())?;
+        let f = self.files.get(fname).ok_or_else(|| format!("file handle missing: {}", fname))?;
         let mut buf = vec![0u8; nbytes];
-        f.read_exact(&mut buf).map_err(|e| e.to_string())?;
+        f.read_exact_at(&mut buf, base + meta.data_offsets[0] as u64)
+            .map_err(|e| e.to_string())?;
         Ok(buf)
+    }
+
+    /// Read a contiguous row range `[r0 .. r0 + nr]` of a 2D tensor directly via `pread` (no full-tensor read!).
+    pub fn read_rows_into(&self, name: &str, row_bytes: usize, r0: usize, nr: usize, dst: &mut [u8]) -> Result<(), String> {
+        let (fname, base, meta) = self
+            .entries
+            .get(name)
+            .ok_or_else(|| format!("missing tensor: {}", name))?;
+        let f = self.files.get(fname).ok_or_else(|| format!("file handle missing: {}", fname))?;
+        let off = base + meta.data_offsets[0] as u64 + (r0 * row_bytes) as u64;
+        f.read_exact_at(&mut dst[..nr * row_bytes], off)
+            .map_err(|e| format!("pread {}: {}", name, e))
     }
 
     pub fn read_f32_scalar(&self, name: &str) -> Result<f32, String> {

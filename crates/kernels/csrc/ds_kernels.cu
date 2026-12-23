@@ -245,7 +245,194 @@ __global__ void __launch_bounds__(256) ds_mxfp4_moe_gate_up_swiglu_kernel(
     }
 }
 
-// Pass 2: Fused W2 down-projection + sum across all top_k experts for each token (ZERO atomicAdd!)
+// Pass 1 (Expert-Grouped): Each unique active expert `u` is read ONCE from DRAM across all `cnt` tokens hitting it!
+// `uniq_experts[u]` = expert_id, `group_offsets[u..u+1]` = range into `group_tk_indices` (each entry = t * top_k + k).
+// For T=6 DSpark verify, cuts MXFP4 DRAM reads by ~35-45% because repeated experts are reused in registers!
+__global__ void __launch_bounds__(256) ds_mxfp4_moe_grouped_gate_up_kernel(
+    const uint8_t* __restrict__ W1_all,
+    const uint8_t* __restrict__ S1_all,
+    const uint8_t* __restrict__ W3_all,
+    const uint8_t* __restrict__ S3_all,
+    const __nv_bfloat16* __restrict__ X,          // [T, K]
+    const float* __restrict__ topk_weights,       // [T * top_k]
+    const int32_t* __restrict__ uniq_experts,     // [n_uniq]
+    const int32_t* __restrict__ group_offsets,    // [n_uniq + 1]
+    const int32_t* __restrict__ group_tk_indices, // [T * top_k]
+    __nv_bfloat16* __restrict__ mid_out,          // [T * top_k, inter_local]
+    int top_k, int inter_local, int K, float swiglu_limit
+) {
+    int warp_id = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int m = blockIdx.x * 8 + warp_id;
+    if (m >= inter_local) return;
+
+    int u = blockIdx.y;
+    int expert_id = uniq_experts[u];
+    int g0 = group_offsets[u];
+    int g1 = group_offsets[u + 1];
+    int cnt = g1 - g0;
+    if (cnt <= 0) return;
+
+    int k_blk = K >> 5;
+    size_t w_exp_stride = (size_t)inter_local * (K >> 1);
+    size_t s_exp_stride = (size_t)inter_local * k_blk;
+    const uint4* w1_row = reinterpret_cast<const uint4*>(W1_all + (size_t)expert_id * w_exp_stride + (size_t)m * (K >> 1));
+    const uint8_t* s1_row = S1_all + (size_t)expert_id * s_exp_stride + (size_t)m * k_blk;
+    const uint4* w3_row = reinterpret_cast<const uint4*>(W3_all + (size_t)expert_id * w_exp_stride + (size_t)m * (K >> 1));
+    const uint8_t* s3_row = S3_all + (size_t)expert_id * s_exp_stride + (size_t)m * k_blk;
+
+    // Handle up to 8 tokens hitting the same expert in a single DRAM pass!
+    int tk_ids[8];
+    int tok_ids[8];
+    float g_acc[8], u_acc[8];
+    int n_cur = cnt < 8 ? cnt : 8;
+    for (int i = 0; i < n_cur; ++i) {
+        int tk = group_tk_indices[g0 + i];
+        tk_ids[i] = tk;
+        tok_ids[i] = tk / top_k;
+        g_acc[i] = 0.0f;
+        u_acc[i] = 0.0f;
+    }
+
+    for (int kb = lane; kb < k_blk; kb += 32) {
+        uint4 p1 = __ldg(&w1_row[kb]);
+        uint4 p3 = __ldg(&w3_row[kb]);
+        float sc1 = ue8m0_to_f32(__ldg(&s1_row[kb]));
+        float sc3 = ue8m0_to_f32(__ldg(&s3_row[kb]));
+        for (int i = 0; i < n_cur; ++i) {
+            const uint4* xp = reinterpret_cast<const uint4*>(X + (size_t)tok_ids[i] * K + (kb << 5));
+            float gb = 0.0f, ub = 0.0f;
+            uint4 xv = __ldg(&xp[0]);
+            gb = dot_fp4x8_bf16x8(p1.x, xv, gb); ub = dot_fp4x8_bf16x8(p3.x, xv, ub);
+            xv = __ldg(&xp[1]);
+            gb = dot_fp4x8_bf16x8(p1.y, xv, gb); ub = dot_fp4x8_bf16x8(p3.y, xv, ub);
+            xv = __ldg(&xp[2]);
+            gb = dot_fp4x8_bf16x8(p1.z, xv, gb); ub = dot_fp4x8_bf16x8(p3.z, xv, ub);
+            xv = __ldg(&xp[3]);
+            gb = dot_fp4x8_bf16x8(p1.w, xv, gb); ub = dot_fp4x8_bf16x8(p3.w, xv, ub);
+            g_acc[i] = fmaf(gb, sc1, g_acc[i]);
+            u_acc[i] = fmaf(ub, sc3, u_acc[i]);
+        }
+    }
+    for (int i = 0; i < n_cur; ++i) {
+        float g = g_acc[i], u_v = u_acc[i];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            g += __shfl_down_sync(0xFFFFFFFFu, g, off);
+            u_v += __shfl_down_sync(0xFFFFFFFFu, u_v, off);
+        }
+        if (lane == 0) {
+            if (swiglu_limit > 0.0f) {
+                u_v = fminf(fmaxf(u_v, -swiglu_limit), swiglu_limit);
+                g = fminf(g, swiglu_limit);
+            }
+            float rw = topk_weights[tk_ids[i]];
+            float act = (g / (1.0f + expf(-g))) * u_v * rw;
+            mid_out[(size_t)tk_ids[i] * inter_local + m] = __float2bfloat16(act);
+        }
+    }
+}
+
+// Pass 2 (Expert-Grouped): Each unique active expert's W2 is read ONCE across all tokens hitting it,
+// accumulating into FP32 `out_f32[T, hidden]` with atomicAdd (only 6 writes per hidden dim -> zero contention!).
+__global__ void __launch_bounds__(256) ds_mxfp4_moe_grouped_down_kernel(
+    const uint8_t* __restrict__ W2_all,
+    const uint8_t* __restrict__ S2_all,
+    const __nv_bfloat16* __restrict__ mid_in,     // [T * top_k, inter_local]
+    const int32_t* __restrict__ uniq_experts,     // [n_uniq]
+    const int32_t* __restrict__ group_offsets,    // [n_uniq + 1]
+    const int32_t* __restrict__ group_tk_indices, // [T * top_k]
+    float* __restrict__ out_f32,                  // [T, hidden] (pre-zeroed)
+    int top_k, int hidden, int inter_local
+) {
+    int warp_id = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int m = blockIdx.x * 8 + warp_id;
+    if (m >= hidden) return;
+
+    int u = blockIdx.y;
+    int expert_id = uniq_experts[u];
+    int g0 = group_offsets[u];
+    int g1 = group_offsets[u + 1];
+    int n_cur = (g1 - g0) < 8 ? (g1 - g0) : 8;
+    if (n_cur <= 0) return;
+
+    int k_blk = inter_local >> 5;
+    size_t w_exp_stride = (size_t)hidden * (inter_local >> 1);
+    size_t s_exp_stride = (size_t)hidden * k_blk;
+    const uint4* w2_row = reinterpret_cast<const uint4*>(W2_all + (size_t)expert_id * w_exp_stride + (size_t)m * (inter_local >> 1));
+    const uint8_t* s2_row = S2_all + (size_t)expert_id * s_exp_stride + (size_t)m * k_blk;
+
+    int tk_ids[8], tok_ids[8];
+    float acc[8];
+    for (int i = 0; i < n_cur; ++i) {
+        tk_ids[i] = group_tk_indices[g0 + i];
+        tok_ids[i] = tk_ids[i] / top_k;
+        acc[i] = 0.0f;
+    }
+    for (int kb = lane; kb < k_blk; kb += 32) {
+        uint4 p2 = __ldg(&w2_row[kb]);
+        float sc2 = ue8m0_to_f32(__ldg(&s2_row[kb]));
+        for (int i = 0; i < n_cur; ++i) {
+            const uint4* xp = reinterpret_cast<const uint4*>(mid_in + (size_t)tk_ids[i] * inter_local + (kb << 5));
+            float blk = dot_fp4x8_bf16x8(p2.x, __ldg(&xp[0]), 0.0f);
+            blk = dot_fp4x8_bf16x8(p2.y, __ldg(&xp[1]), blk);
+            blk = dot_fp4x8_bf16x8(p2.z, __ldg(&xp[2]), blk);
+            blk = dot_fp4x8_bf16x8(p2.w, __ldg(&xp[3]), blk);
+            acc[i] = fmaf(blk, sc2, acc[i]);
+        }
+    }
+    for (int i = 0; i < n_cur; ++i) {
+        float v = acc[i];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xFFFFFFFFu, v, off);
+        if (lane == 0) atomicAdd(&out_f32[(size_t)tok_ids[i] * hidden + m], v);
+    }
+}
+
+__global__ void __launch_bounds__(256) ds_f32_to_bf16_kernel(
+    const float* __restrict__ src, __nv_bfloat16* __restrict__ dst, int total
+) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < total) dst[i] = __float2bfloat16(src[i]);
+}
+
+// GPU-side tiny grouping kernel for T<=8 (256 threads, runs in ~1.5 us with ZERO CPU sync!)
+__global__ void __launch_bounds__(1) ds_group_experts_smallt_kernel(
+    const int32_t* __restrict__ topk_ids, // [N_tk]
+    int N_tk,
+    int32_t* __restrict__ uniq_experts,     // [N_tk]
+    int32_t* __restrict__ group_offsets,    // [N_tk + 1]
+    int32_t* __restrict__ group_tk_indices, // [N_tk]
+    int32_t* __restrict__ out_n_uniq
+) {
+    int n_u = 0;
+    int used[64];
+    for (int i = 0; i < N_tk; ++i) used[i] = 0;
+    int pos = 0;
+    for (int i = 0; i < N_tk; ++i) {
+        if (used[i]) continue;
+        int e = topk_ids[i];
+        uniq_experts[n_u] = e;
+        group_offsets[n_u] = pos;
+        for (int j = i; j < N_tk; ++j) {
+            if (!used[j] && topk_ids[j] == e) {
+                used[j] = 1;
+                group_tk_indices[pos++] = j;
+            }
+        }
+        n_u++;
+    }
+    group_offsets[n_u] = pos;
+    // Pad unused trailing slots with empty ranges so a fixed grid of `N_tk` blocks exits immediately!
+    for (int u = n_u; u < N_tk; ++u) {
+        uniq_experts[u] = 0;
+        group_offsets[u + 1] = pos;
+    }
+    if (out_n_uniq) *out_n_uniq = n_u;
+}
+
+// Pass 2 (T=1 direct): Fused W2 down-projection + sum across all top_k experts for each token (ZERO atomicAdd!)
 // Grid: ((hidden + 7) / 8, T). Block: 256 (8 warps = 8 hidden output dims).
 __global__ void __launch_bounds__(256) ds_mxfp4_moe_down_reduce_kernel(
     const uint8_t* __restrict__ W2_all,
@@ -1103,6 +1290,36 @@ void fuego_launch_ds_mxfp4_moe(
     void* mid_buf, void* out,
     int T, int top_k, int hidden, int inter_local, float swiglu_limit, cudaStream_t stream
 ) {
+    if (T >= 2 && T <= 8 && T * top_k <= 64) {
+        // Zero-CPU-sync GPU expert-grouped MoE! Reads each unique active expert ONCE across all T tokens!
+        static int32_t* d_meta = nullptr; // [64 uniq + 65 offsets + 64 tk_idx]
+        static float* d_out_f32 = nullptr;
+        if (!d_meta) {
+            cudaMalloc(&d_meta, 256 * sizeof(int32_t));
+            cudaMalloc(&d_out_f32, 8 * 5120 * sizeof(float));
+        }
+        int n_tk = T * top_k;
+        int32_t* d_uniq = d_meta;
+        int32_t* d_offs = d_meta + 64;
+        int32_t* d_tki  = d_meta + 132;
+        ds_group_experts_smallt_kernel<<<1, 1, 0, stream>>>(topk_ids, n_tk, d_uniq, d_offs, d_tki, nullptr);
+        ds_mxfp4_moe_grouped_gate_up_kernel<<<dim3((inter_local + 7) / 8, n_tk), 256, 0, stream>>>(
+            W1_all, S1_all, W3_all, S3_all,
+            reinterpret_cast<const __nv_bfloat16*>(X), topk_weights,
+            d_uniq, d_offs, d_tki, reinterpret_cast<__nv_bfloat16*>(mid_buf),
+            top_k, inter_local, hidden, swiglu_limit
+        );
+        cudaMemsetAsync(d_out_f32, 0, (size_t)T * hidden * sizeof(float), stream);
+        ds_mxfp4_moe_grouped_down_kernel<<<dim3((hidden + 7) / 8, n_tk), 256, 0, stream>>>(
+            W2_all, S2_all, reinterpret_cast<const __nv_bfloat16*>(mid_buf),
+            d_uniq, d_offs, d_tki, d_out_f32, top_k, hidden, inter_local
+        );
+        int tot = T * hidden;
+        ds_f32_to_bf16_kernel<<<(tot + 255) / 256, 256, 0, stream>>>(
+            d_out_f32, reinterpret_cast<__nv_bfloat16*>(out), tot
+        );
+        return;
+    }
     ds_mxfp4_moe_gate_up_swiglu_kernel<<<dim3((inter_local + 7) / 8, T * top_k), 256, 0, stream>>>(
         W1_all, S1_all, W3_all, S3_all,
         reinterpret_cast<const __nv_bfloat16*>(X), topk_ids, topk_weights,

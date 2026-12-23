@@ -228,10 +228,54 @@ impl RdmaGroup {
     /// Execute in-place BF16 AllReduce across all ranks using topology-aware algorithm selection:
     /// - Switch 1-Hop Direct: simultaneous fan-out to all `world_size - 1` peers + local sum.
     /// - Switch Recursive Doubling (world_size == 4, >45 KB): 2-stage exchange (`rank^1`, then `rank^2`).
-    /// - Hub/Star (when non-full-mesh, e.g. 3-node rank1 <-> rank0 <-> rank2):
-    ///   leaves push to hub (rank 0), hub reduces & fans out sum to leaves!
+    /// - DirectRing (world_size == 4): true Bidirectional 2-Hop Ring AllReduce using only left/right
+    ///   neighbors (`(rank+3)%4` and `(rank+1)%4`) -- 2 hops total instead of 3!
+    /// - Hub/Star (world_size == 3 daisy-chain): leaves push to hub (rank 0), hub reduces & fans out.
     pub fn allreduce_bf16(&mut self, buf: &mut [u16], slot: usize) {
         let bytes = buf.len() * 2;
+
+        if self.topo == Topology::DirectRing && self.world_size == 4 {
+            let left = (self.rank + 3) % 4;
+            let right = (self.rank + 1) % 4;
+            if self.peers[left].is_some() && self.peers[right].is_some() {
+                let p_left = self.peers[left].as_ref().unwrap();
+                let p_right = self.peers[right].as_ref().unwrap();
+                let slot2 = (slot + 1) & 3;
+
+                // Hop 1: simultaneously send our local slice to BOTH left and right neighbors!
+                let s1 = self.seq;
+                self.seq += 1;
+                unsafe {
+                    std::ptr::copy_nonoverlapping(buf.as_ptr() as *const u8, p_left.tx_slot(slot) as *mut u8, bytes);
+                    std::ptr::copy_nonoverlapping(buf.as_ptr() as *const u8, p_right.tx_slot(slot) as *mut u8, bytes);
+                }
+                p_left.write_slot(slot, bytes, s1);
+                p_right.write_slot(slot, bytes, s1);
+                p_left.wait_slot(slot, bytes, s1);
+                p_right.wait_slot(slot, bytes, s1);
+
+                // Hop 2: forward rx_left (= A_{r-1}) to right on slot2 so right gets A_{right-2} (its opposite rank)!
+                let s2 = self.seq;
+                self.seq += 1;
+                unsafe {
+                    std::ptr::copy_nonoverlapping(p_left.rx_slot(slot) as *const u8, p_right.tx_slot(slot2) as *mut u8, bytes);
+                }
+                p_right.write_slot(slot2, bytes, s2);
+
+                // Overlap local sum of Hop 1 payloads while Hop 2 is in flight!
+                let rx_l1 = unsafe { std::slice::from_raw_parts(p_left.rx_slot(slot) as *const u16, buf.len()) };
+                let rx_r1 = unsafe { std::slice::from_raw_parts(p_right.rx_slot(slot) as *const u16, buf.len()) };
+                add_bf16_slice(buf, rx_l1);
+                add_bf16_slice(buf, rx_r1);
+
+                // Receive opposite rank's data (A_{r-2}) from left on slot2 and add!
+                p_left.wait_slot(slot2, bytes, s2);
+                let rx_opp = unsafe { std::slice::from_raw_parts(p_left.rx_slot(slot2) as *const u16, buf.len()) };
+                add_bf16_slice(buf, rx_opp);
+                return;
+            }
+        }
+
         let use_hub = self.topo == Topology::DirectRing && self.world_size >= 3;
 
         if use_hub {
@@ -309,6 +353,80 @@ impl RdmaGroup {
             }
         }
     }
+
+    /// Exact global `(best_id, best_val)` argmax across all ranks (for vocab-sharded `lm_head` & Markov head).
+    /// Works identically on Switch (1-Hop Direct) and 4-node DirectRing (2-Hop Bidir)!
+    pub fn allreduce_argmax_f32(&mut self, local_id: u32, local_val: f32, slot: usize) -> (u32, f32) {
+        let mut best = (local_id, local_val);
+        let merge = |a: (u32, f32), b: (u32, f32)| -> (u32, f32) {
+            if b.1 > a.1 || (b.1 == a.1 && b.0 < a.0) { b } else { a }
+        };
+        let pack = |pair: (u32, f32)| -> [u8; 8] {
+            let mut b = [0u8; 8];
+            b[0..4].copy_from_slice(&pair.0.to_le_bytes());
+            b[4..8].copy_from_slice(&pair.1.to_le_bytes());
+            b
+        };
+        let unpack = |ptr: *const c_void| -> (u32, f32) {
+            let mut b = [0u8; 8];
+            unsafe { std::ptr::copy_nonoverlapping(ptr as *const u8, b.as_mut_ptr(), 8) };
+            (
+                u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+                f32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+            )
+        };
+
+        if self.topo == Topology::DirectRing && self.world_size == 4 {
+            let left = (self.rank + 3) % 4;
+            let right = (self.rank + 1) % 4;
+            if self.peers[left].is_some() && self.peers[right].is_some() {
+                let pl = self.peers[left].as_ref().unwrap();
+                let pr = self.peers[right].as_ref().unwrap();
+                let slot2 = (slot + 1) & 3;
+                let s1 = self.seq;
+                self.seq += 1;
+                let raw = pack(best);
+                unsafe {
+                    std::ptr::copy_nonoverlapping(raw.as_ptr(), pl.tx_slot(slot) as *mut u8, 8);
+                    std::ptr::copy_nonoverlapping(raw.as_ptr(), pr.tx_slot(slot) as *mut u8, 8);
+                }
+                pl.write_slot(slot, 8, s1);
+                pr.write_slot(slot, 8, s1);
+                pl.wait_slot(slot, 8, s1);
+                pr.wait_slot(slot, 8, s1);
+                let l_val = unpack(pl.rx_slot(slot));
+                let r_val = unpack(pr.rx_slot(slot));
+                let s2 = self.seq;
+                self.seq += 1;
+                let fwd = pack(l_val);
+                unsafe { std::ptr::copy_nonoverlapping(fwd.as_ptr(), pr.tx_slot(slot2) as *mut u8, 8) };
+                pr.write_slot(slot2, 8, s2);
+                best = merge(best, l_val);
+                best = merge(best, r_val);
+                pl.wait_slot(slot2, 8, s2);
+                best = merge(best, unpack(pl.rx_slot(slot2)));
+                return best;
+            }
+        }
+
+        // Switch 1-Hop Direct (or 2-rank direct)
+        let s = self.seq;
+        self.seq += 1;
+        let raw = pack(best);
+        for r in 0..self.world_size {
+            if r == self.rank { continue; }
+            let p = self.peers[r].as_ref().unwrap();
+            unsafe { std::ptr::copy_nonoverlapping(raw.as_ptr(), p.tx_slot(slot) as *mut u8, 8) };
+            p.write_slot(slot, 8, s);
+        }
+        for r in 0..self.world_size {
+            if r == self.rank { continue; }
+            let p = self.peers[r].as_ref().unwrap();
+            p.wait_slot(slot, 8, s);
+            best = merge(best, unpack(p.rx_slot(slot)));
+        }
+        best
+    }
 }
 
 #[cfg(test)]
@@ -346,5 +464,26 @@ mod tests {
         add_bf16_slice(&mut a, &b);
         let got: Vec<f32> = a.into_iter().map(bf16_to_f32).collect();
         assert_eq!(got, vec![2.0, -1.0, 0.5, 15.5]);
+    }
+
+    #[test]
+    fn test_ring_two_hop_bidir_math() {
+        // Verify exact 4-rank Bidirectional 2-Hop Ring reduction gives identical sum on all 4 ranks!
+        let vals: [Vec<u16>; 4] = [
+            vec![1.0, 2.0, -3.0, 4.5].into_iter().map(f32_to_bf16).collect(),
+            vec![0.5, -1.5, 6.0, 1.0].into_iter().map(f32_to_bf16).collect(),
+            vec![-2.0, 3.0, 1.5, -0.5].into_iter().map(f32_to_bf16).collect(),
+            vec![4.0, 0.5, -2.5, 2.0].into_iter().map(f32_to_bf16).collect(),
+        ];
+        // Hop 1: each rank receives left=(r+3)%4 and right=(r+1)%4
+        // Hop 2: each rank receives opposite=(r+2)%4 forwarded from left
+        for r in 0..4 {
+            let mut acc = vals[r].clone();
+            add_bf16_slice(&mut acc, &vals[(r + 3) % 4]);
+            add_bf16_slice(&mut acc, &vals[(r + 1) % 4]);
+            add_bf16_slice(&mut acc, &vals[(r + 2) % 4]);
+            let got: Vec<f32> = acc.into_iter().map(bf16_to_f32).collect();
+            assert_eq!(got, vec![3.5, 4.0, 2.0, 7.0], "rank {} mismatch", r);
+        }
     }
 }
