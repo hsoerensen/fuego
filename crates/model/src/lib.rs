@@ -4,6 +4,7 @@ pub mod dflash2;
 pub mod engram;
 pub mod muse;
 pub mod safetensors;
+pub mod tp;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LayerAttnKind {

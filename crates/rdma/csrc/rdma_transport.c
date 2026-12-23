@@ -13,7 +13,7 @@
 
 #define MAX_RAILS 2
 #define STRIPE_THRESHOLD (16 * 1024)
-#define N_SLOTS 4
+#define N_SLOTS 8
 
 typedef struct {
     uint32_t qpn;

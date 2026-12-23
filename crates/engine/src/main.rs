@@ -1413,7 +1413,9 @@ fn run_ds1214_tp4(
     )
     .expect("DeepSeekV41Runner TP4 load failed");
     let mut dspark = if use_dspark {
-        Some(DSparkDrafter::load(model_dir, rank, 4, prompt.len().max(16)).expect("DSpark load failed"))
+        let mut ds = DSparkDrafter::load(model_dir, rank, 4, prompt.len().max(16)).expect("DSpark load failed");
+        ds.init_mxfp4_head(runner.head_w.as_ref().unwrap(), runner.stream);
+        Some(ds)
     } else {
         None
     };
@@ -1435,24 +1437,35 @@ fn run_ds1214_tp4(
 
     let mut ar_tokens = vec![first_tok];
     let mut cur = first_tok;
+    runner.reset_profile();
     let t_ar = Instant::now();
+    let mut t_ar_steady = t_ar;
     for step in 0..(n_gen - 1) {
+        if step == 2 {
+            t_ar_steady = Instant::now();
+        }
         let _ = runner.forward_tokens(&[cur], prompt.len() + step).expect("ar step failed");
         let (nt, _) = runner.greedy_head_last_token(1).expect("ar head failed");
         ar_tokens.push(nt);
         cur = nt;
     }
     let dt_ar = t_ar.elapsed().as_secs_f64();
+    let dt_steady = t_ar_steady.elapsed().as_secs_f64();
+    let steady_n = ar_tokens.len().saturating_sub(3);
     if rank == 0 {
         println!(
-            "=== DS1214 TP4 {:?} PLAIN AR ===\n{} tok in {:.3}s = {:.2} tok/s ({:.2} ms/tok) | first10={:?}",
+            "=== DS1214 TP4 {:?} PLAIN AR ===\n{} tok in {:.3}s = {:.2} tok/s ({:.2} ms/tok) | steady({} tok)={:.2} tok/s ({:.2} ms/tok) | first16={:?}",
             topo,
             ar_tokens.len(),
             dt_ar,
             ar_tokens.len() as f64 / dt_ar,
             dt_ar * 1e3 / ar_tokens.len() as f64,
-            &ar_tokens[..ar_tokens.len().min(10)]
+            steady_n,
+            if steady_n > 0 { steady_n as f64 / dt_steady } else { 0.0 },
+            if steady_n > 0 { dt_steady * 1e3 / steady_n as f64 } else { 0.0 },
+            &ar_tokens[..ar_tokens.len().min(16)]
         );
+        runner.print_profile("AR-T1");
     }
 
     // 2. DSpark block-diffusion speculative decode (block_size = 5, exact greedy parity vs AR!)
@@ -1482,6 +1495,16 @@ fn run_ds1214_tp4(
         // Extract last token's main_hidden pointer `[1, 15360]` from prefill
         let mh_stride = runner.cfg.dspark_target_layer_ids.len() * runner.cfg.hidden_size * 2;
         let mut last_mh_idx = prompt.len() - 1;
+        runner.reset_profile();
+
+        let conf_thresh: f32 = std::env::var("FUEGO_DSPARK_CONF_THRESH")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(-1e9);
+        let enable_copy_ext = std::env::var("FUEGO_DSPARK_COPY").map(|v| v != "0").unwrap_or(true);
+        let mut tok_hist: Vec<u32> = Vec::with_capacity(prompt.len() + n_gen + 8);
+        tok_hist.extend_from_slice(prompt);
+        tok_hist.push(ft);
 
         let t_spec = Instant::now();
         while spec_tokens.len() < n_gen {
@@ -1489,7 +1512,7 @@ fn run_ds1214_tp4(
             let mh_ptr = unsafe {
                 (runner.scratch.main_hiddens.ptr as *const u8).add(last_mh_idx * mh_stride) as *const std::ffi::c_void
             };
-            let (draft_toks, _confs) = ds.draft_block_greedy(
+            let (draft_toks, confs) = ds.draft_block_greedy(
                 cur_tok,
                 mh_ptr,
                 kv_len - 1,
@@ -1503,29 +1526,55 @@ fn run_ds1214_tp4(
             );
             draft_ms += td0.elapsed().as_secs_f64() * 1e3;
 
-            // Verify `[cur_tok, draft_0..4]` (6 tokens!) in 1 backbone forward pass!
-            let mut blk = Vec::with_capacity(1 + draft_toks.len());
+            // Optional confidence-gated dynamic verify depth (k = 1..5): skip low-confidence tail draft tokens!
+            let mut k_ver = draft_toks.len();
+            if conf_thresh > -1e8 {
+                for j in 1..draft_toks.len() {
+                    if confs[j] < conf_thresh {
+                        k_ver = j;
+                        break;
+                    }
+                }
+            }
+            // Verify `[cur_tok, draft_0..k_ver]` (+ up to 2 lossless 3-gram copy-window extension tokens when all 5 pass!)
+            let mut blk = Vec::with_capacity(8);
             blk.push(cur_tok);
-            blk.extend_from_slice(&draft_toks);
+            blk.extend_from_slice(&draft_toks[..k_ver]);
+            if enable_copy_ext && k_ver == draft_toks.len() && blk.len() >= 4 && tok_hist.len() >= 6 {
+                let tail3 = &blk[blk.len() - 3..];
+                let h_end = tok_hist.len() - 3;
+                for pos in (0..h_end).rev() {
+                    if tok_hist[pos..pos + 3] == *tail3 {
+                        let avail = (tok_hist.len() - (pos + 3)).min(2);
+                        for j in 0..avail {
+                            blk.push(tok_hist[pos + 3 + j]);
+                        }
+                        break;
+                    }
+                }
+            }
+            let draft_slice = &blk[1..];
 
             let tv0 = Instant::now();
             let preds = runner.verify_block_greedy(&blk, kv_len).expect("verify failed");
             verify_ms += tv0.elapsed().as_secs_f64() * 1e3;
 
             let mut n_match = 0usize;
-            for i in 0..draft_toks.len() {
-                if draft_toks[i] == preds[i].0 {
+            for i in 0..draft_slice.len() {
+                if draft_slice[i] == preds[i].0 {
                     n_match += 1;
                 } else {
                     break;
                 }
             }
             for i in 0..n_match {
+                tok_hist.push(draft_slice[i]);
                 if spec_tokens.len() < n_gen {
-                    spec_tokens.push(draft_toks[i]);
+                    spec_tokens.push(draft_slice[i]);
                 }
             }
             let next_tok = preds[n_match].0;
+            tok_hist.push(next_tok);
             if spec_tokens.len() < n_gen {
                 spec_tokens.push(next_tok);
             }
@@ -1551,6 +1600,7 @@ fn run_ds1214_tp4(
         }
         let dt_spec = t_spec.elapsed().as_secs_f64();
         if rank == 0 {
+            let exact = spec_tokens == ar_tokens;
             println!(
                 "=== DS1214 TP4 {:?} + DSPARK SPEC ===\n{} tok in {:.3}s = {:.2} tok/s ({:.2}x AR) | rounds={} | avg_tok/round={:.2} | draft={:.2}ms verify={:.2}ms | EXACT_MATCH_AR={}",
                 topo,
@@ -1562,8 +1612,22 @@ fn run_ds1214_tp4(
                 total_acc as f64 / rounds as f64,
                 draft_ms / rounds as f64,
                 verify_ms / rounds as f64,
-                spec_tokens == ar_tokens
+                exact
             );
+            if !exact {
+                if let Some(pos) = ar_tokens.iter().zip(spec_tokens.iter()).position(|(a, b)| a != b) {
+                    println!(
+                        "[DS1214 DIVERGE] First mismatch at gen_idx={} (abs_pos={}): AR={} vs SPEC={} | AR[..]={:?} | SPEC[..]={:?}",
+                        pos,
+                        prompt.len() + pos,
+                        ar_tokens[pos],
+                        spec_tokens[pos],
+                        &ar_tokens[pos.saturating_sub(2)..(pos + 4).min(ar_tokens.len())],
+                        &spec_tokens[pos.saturating_sub(2)..(pos + 4).min(spec_tokens.len())],
+                    );
+                }
+            }
+            runner.print_profile("VERIFY-T6");
         }
     }
 }
@@ -1619,6 +1683,22 @@ fn run_ds1214_parity(model_dir: &str, layers_csv: &str, prompt: &[u32], out_bin:
         };
         std::fs::write(path, raw).expect("failed to write out_bin");
         println!("[Fuego DS1214 Parity] Wrote {} floats to {}", hidden.len(), path);
+    }
+    // Check T=1 vs T=6 decode/verify causal equivalence at pos = prompt.len()!
+    if std::env::var("FUEGO_CHECK_T1_T6").as_deref() == Ok("1") {
+        let p_len = prompt.len();
+        let h_t1 = runner.forward_tokens(&[3654], p_len).expect("t1 failed");
+        let (t1_tok, t1_logit) = runner.greedy_head_last_token(1).expect("t1 head failed");
+        let _ = runner.forward_tokens(prompt, 0).expect("re-prefill failed");
+        let blk = [3654u32, 2014, 1184, 94, 36490, 94];
+        let h_t6 = runner.forward_tokens(&blk, p_len).expect("t6 failed");
+        let preds = runner.verify_block_greedy(&blk, p_len).expect("verify failed");
+        let hd = runner.cfg.hidden_size;
+        let max_diff = h_t1[..hd].iter().zip(h_t6[..hd].iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        println!(
+            "[T1 vs T6 Causal Check @ pos={}] max_abs_diff={:.6e} | T1=({}, {:.4}) vs T6[0]=({}, {:.4})",
+            p_len, max_diff, t1_tok, t1_logit, preds[0].0, preds[0].1
+        );
     }
 }
 

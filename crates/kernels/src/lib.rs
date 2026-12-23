@@ -175,6 +175,13 @@ extern "C" {
         w: *const c_void, s: *const u8, x: *const c_void, y: *mut c_void,
         m: i32, k: i32, t: i32, stream: CudaStream,
     );
+    pub fn fuego_launch_ds_shared_mlp_accum(
+        w1: *const c_void, s1: *const u8,
+        w3: *const c_void, s3: *const u8,
+        w2: *const c_void, s2: *const u8,
+        x: *const c_void, mid: *mut c_void, out_accum: *mut c_void,
+        m_inter: i32, k_hidden: i32, t: i32, swiglu_limit: f32, stream: CudaStream,
+    );
     pub fn fuego_launch_ds_mxfp4_moe(
         w1_all: *const u8, s1_all: *const u8,
         w3_all: *const u8, s3_all: *const u8,
@@ -188,12 +195,22 @@ extern "C" {
         out_pre: *mut f32, out_post: *mut f32, out_comb: *mut f32,
         t: i32, hc_dim: i32, sinkhorn_iters: i32, norm_eps: f32, hc_eps: f32, stream: CudaStream,
     );
+    pub fn fuego_launch_ds_mhc_mix_sinkhorn_bf16(
+        x: *const c_void, hc_fn_bf16: *const c_void, hc_scale: *const f32, hc_base: *const f32,
+        out_pre: *mut f32, out_post: *mut f32, out_comb: *mut f32,
+        t: i32, hc_dim: i32, sinkhorn_iters: i32, norm_eps: f32, hc_eps: f32, stream: CudaStream,
+    );
     pub fn fuego_launch_ds_mhc_pre_norm(
         x: *const c_void, pre_mix: *const f32, norm_w: *const c_void, y: *mut c_void,
         t: i32, dim: i32, norm_eps: f32, stream: CudaStream,
     );
     pub fn fuego_launch_ds_mhc_post_combine(
         sub_out: *const c_void, res_in: *const c_void, post: *const f32, comb: *const f32, res_out: *mut c_void,
+        t: i32, dim: i32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_mhc_post_combine_tp4(
+        sub_out: *const c_void, rx1: *const c_void, rx2: *const c_void, rx3: *const c_void,
+        res_in: *const c_void, post: *const f32, comb: *const f32, res_out: *mut c_void,
         t: i32, dim: i32, stream: CudaStream,
     );
     pub fn fuego_launch_ds_moe_gate(
@@ -203,6 +220,17 @@ extern "C" {
     pub fn fuego_launch_ds_sparse_mla_attn(
         q: *const c_void, kv_all: *const c_void, attn_sink: *const f32, topk_idxs: *const i32, out: *mut c_void,
         t: i32, n_heads: i32, topk: i32, softmax_scale: f32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_sparse_mla_attn_dual(
+        q: *const c_void, kv_win: *const c_void, kv_cmp: *const c_void, attn_sink: *const f32,
+        topk_idxs: *const i32, out: *mut c_void,
+        t: i32, n_heads: i32, topk: i32, win_kv_slots: i32, softmax_scale: f32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_sparse_mla_attn_dual_fused(
+        q: *const c_void, kv_win: *const c_void, kv_cmp: *const c_void, attn_sink: *const f32,
+        topk_idxs: *const i32, cos_tab: *const f32, sin_tab: *const f32, pos_ids: *const i32,
+        out: *mut c_void,
+        t: i32, n_heads: i32, topk: i32, win_kv_slots: i32, rope_dim: i32, softmax_scale: f32, stream: CudaStream,
     );
     pub fn fuego_launch_ds_engram_gate(
         h: *mut c_void, kv: *const c_void, qk_w: *const c_void,
@@ -252,6 +280,64 @@ extern "C" {
     );
     pub fn fuego_launch_ds_argmax_f32(
         logits: *const f32, v: i32, out_id: *mut i32, out_val: *mut f32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_add_argmax_f32(
+        a: *const f32, b: *const f32, v: i32, out_id: *mut i32, out_val: *mut f32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_dspark_conf_dot(
+        x_coll: *const c_void, m_emb: *const c_void, conf_w: *const c_void,
+        h_dim: i32, mr: i32, out_val: *mut f32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_fill_pos_pre(
+        pos_ids: *mut i32, pre_mix: *mut f32, start_pos: i32, t: i32, hc_mult: i32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_fill_latent_pos(
+        latent_pos_ids: *mut i32, start_pos: i32, n_new: i32, ratio: i32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_fill_short_topk_idxs(
+        out_idxs: *mut i32, start_pos: i32, t: i32, win: i32, win_kv_slots: i32, win_topk: i32,
+        compress_ratio: i32, cmp_len: i32, stream: CudaStream,
+    );
+    pub fn fuego_launch_l2_prefetch(
+        ptr0: *const c_void, bytes0: usize,
+        ptr1: *const c_void, bytes1: usize,
+        ptr2: *const c_void, bytes2: usize,
+        ptr3: *const c_void, bytes3: usize,
+        stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_quant_bf16_to_mxfp4(
+        src_bf16: *const c_void, out_w: *mut u8, out_s: *mut u8, m: i32, k: i32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_mxfp4_linear_f32(
+        w_fp4: *const u8, s_ue8m0: *const u8, x_bf16: *const c_void, y_f32: *mut f32,
+        m: i32, k: i32, t: i32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_dspark_fill_topk(
+        out_idxs: *mut i32, n_hist: i32, win: i32, bs: i32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_scatter_window_kv_meta(
+        kv_cur: *const c_void, window_kv: *mut c_void, step_meta: *const i32,
+        t: i32, win: i32, head_dim: i32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_fill_short_topk_idxs_meta(
+        out_idxs: *mut i32, step_meta: *const i32, t: i32, win: i32,
+        compress_ratio: i32, max_total_topk: i32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_sparse_mla_attn_dual_fused_meta(
+        q: *const c_void, kv_win: *const c_void, kv_cmp: *const c_void, attn_sink: *const f32,
+        topk_idxs: *const i32, cos_tab: *const f32, sin_tab: *const f32, pos_ids: *const i32,
+        step_meta: *const i32, out: *mut c_void,
+        t: i32, n_heads: i32, win: i32, compress_ratio: i32, rope_dim: i32, softmax_scale: f32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_dspark_scatter_and_topk_meta(
+        kv_cur: *const c_void, kv_win: *mut c_void, topk_idxs: *mut i32, step_meta: *const i32,
+        win: i32, bs: i32, head_dim: i32, fill_topk: i32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_dspark_mla_fused_meta(
+        q: *const c_void, kv_win: *const c_void, kv_cur: *const c_void, attn_sink: *const f32,
+        topk_idxs: *const i32, cos_tab: *const f32, sin_tab: *const f32, pos_ids: *const i32,
+        step_meta: *const i32, out: *mut c_void,
+        bs: i32, n_heads: i32, win: i32, rope_dim: i32, softmax_scale: f32, stream: CudaStream,
     );
     #[allow(dead_code)]
     fn fuego_ds_kernels_self_test(

@@ -207,6 +207,12 @@ impl EngramHashState {
         self.compressed_history.clear();
     }
 
+    pub fn truncate(&mut self, len: usize) {
+        if self.compressed_history.len() > len {
+            self.compressed_history.truncate(len);
+        }
+    }
+
     /// Push `tokens` starting at `start_pos`, returning `[metas.len()][tokens.len() * n_hash_cols]` row IDs.
     pub fn push_and_hash(&mut self, tokens: &[u32], start_pos: usize) -> Vec<Vec<u64>> {
         if self.compressed_history.len() < start_pos + tokens.len() {

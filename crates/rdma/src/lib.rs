@@ -242,7 +242,7 @@ impl RdmaGroup {
             if self.peers[left].is_some() && self.peers[right].is_some() {
                 let p_left = self.peers[left].as_ref().unwrap();
                 let p_right = self.peers[right].as_ref().unwrap();
-                let slot2 = (slot + 1) & 3;
+                let slot2 = (slot + 1) & 7;
 
                 // Hop 1: simultaneously send our local slice to BOTH left and right neighbors!
                 let s1 = self.seq;
@@ -384,7 +384,7 @@ impl RdmaGroup {
             if self.peers[left].is_some() && self.peers[right].is_some() {
                 let pl = self.peers[left].as_ref().unwrap();
                 let pr = self.peers[right].as_ref().unwrap();
-                let slot2 = (slot + 1) & 3;
+                let slot2 = (slot + 1) & 7;
                 let s1 = self.seq;
                 self.seq += 1;
                 let raw = pack(best);
@@ -428,6 +428,199 @@ impl RdmaGroup {
             best = merge(best, unpack(p.rx_slot(slot)));
         }
         best
+    }
+
+    /// Return the 2 UMA TX slot pointers `(tx_left, tx_right)` for zero-copy 4-rank GPU broadcast.
+    #[inline]
+    pub fn uma_2hop_tx_slots(&self, slot: usize) -> (*mut c_void, *mut c_void) {
+        let left = (self.rank + 3) % 4;
+        let right = (self.rank + 1) % 4;
+        (
+            self.peers[left].as_ref().unwrap().tx_slot(slot),
+            self.peers[right].as_ref().unwrap().tx_slot(slot),
+        )
+    }
+
+    pub fn uma_2hop_rx_slots(&self, slot: usize) -> (*const c_void, *const c_void, *const c_void) {
+        let left = (self.rank + 3) % 4;
+        let right = (self.rank + 1) % 4;
+        let slot2 = (slot + 1) & 7;
+        (
+            self.peers[left].as_ref().unwrap().rx_slot(slot),
+            self.peers[right].as_ref().unwrap().rx_slot(slot),
+            self.peers[left].as_ref().unwrap().rx_slot(slot2),
+        )
+    }
+
+    /// True Switch 1-Hop Direct UMA TX slots (all 3 peers simultaneously, zero Hop-2 relay!).
+    pub fn uma_1hop_tx_slots(&self, slot: usize) -> (*mut c_void, *mut c_void, *mut c_void) {
+        let p1 = (self.rank + 1) % 4;
+        let p2 = (self.rank + 2) % 4;
+        let p3 = (self.rank + 3) % 4;
+        (
+            self.peers[p1].as_ref().unwrap().tx_slot(slot),
+            self.peers[p2].as_ref().unwrap().tx_slot(slot),
+            self.peers[p3].as_ref().unwrap().tx_slot(slot),
+        )
+    }
+
+    pub fn uma_1hop_rx_slots(&self, slot: usize) -> (*const c_void, *const c_void, *const c_void) {
+        let p1 = (self.rank + 1) % 4;
+        let p2 = (self.rank + 2) % 4;
+        let p3 = (self.rank + 3) % 4;
+        (
+            self.peers[p1].as_ref().unwrap().rx_slot(slot),
+            self.peers[p2].as_ref().unwrap().rx_slot(slot),
+            self.peers[p3].as_ref().unwrap().rx_slot(slot),
+        )
+    }
+
+    /// Execute true 1-Hop Direct Switch UMA exchange (all 3 peers in parallel, zero Hop-2 CPU memcpy or RTT!).
+    /// Requires full-mesh Switch peers (`Topology::Switch`).
+    #[inline]
+    pub fn exchange_uma_1hop(&mut self, slot: usize, bytes: usize) -> (*const c_void, *const c_void, *const c_void) {
+        let p1 = (self.rank + 1) % 4;
+        let p2 = (self.rank + 2) % 4;
+        let p3 = (self.rank + 3) % 4;
+        let s = self.seq;
+        self.seq += 1;
+
+        let peer1 = self.peers[p1].as_ref().unwrap();
+        let peer2 = self.peers[p2].as_ref().unwrap();
+        let peer3 = self.peers[p3].as_ref().unwrap();
+        peer1.write_slot(slot, bytes, s);
+        peer2.write_slot(slot, bytes, s);
+        peer3.write_slot(slot, bytes, s);
+        peer1.wait_slot(slot, bytes, s);
+        peer2.wait_slot(slot, bytes, s);
+        peer3.wait_slot(slot, bytes, s);
+        (peer1.rx_slot(slot), peer2.rx_slot(slot), peer3.rx_slot(slot))
+    }
+
+    /// True 1-Hop Direct Switch Broadcast (root sends to all 3 peers simultaneously in 1 hop!).
+    pub fn broadcast_bytes_1hop(&mut self, root_rank: usize, buf: &mut [u8], slot: usize) {
+        let bytes = buf.len();
+        if bytes == 0 || self.world_size <= 1 {
+            return;
+        }
+        let s = self.seq;
+        self.seq += 1;
+        if self.rank == root_rank {
+            for r in 0..self.world_size {
+                if r != root_rank {
+                    let p = self.peers[r].as_ref().unwrap();
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(buf.as_ptr(), p.tx_slot(slot) as *mut u8, bytes);
+                    }
+                    p.write_slot(slot, bytes, s);
+                }
+            }
+        } else {
+            let p_root = self.peers[root_rank].as_ref().unwrap();
+            p_root.wait_slot(slot, bytes, s);
+            unsafe {
+                std::ptr::copy_nonoverlapping(p_root.rx_slot(slot) as *const u8, buf.as_mut_ptr(), bytes);
+            }
+        }
+    }
+
+    /// Execute zero-copy UMA 2-hop Bidirectional RDMA exchange on GPU-populated TX slots!
+    /// Returns `(rx_left, rx_right, rx_opp)` UMA pointers directly readable by GPU fused post-combine kernel!
+    /// Zero D2H copies, zero H2D copies, zero CPU BF16 arithmetic!
+    #[inline]
+    pub fn exchange_uma_2hop(&mut self, slot: usize, bytes: usize) -> (*const c_void, *const c_void, *const c_void) {
+        let left = (self.rank + 3) % 4;
+        let right = (self.rank + 1) % 4;
+        let slot2 = (slot + 1) & 7;
+        let s1 = self.seq;
+        self.seq += 1;
+        let s2 = self.seq;
+        self.seq += 1;
+
+        let pl = self.peers[left].as_ref().unwrap();
+        let pr = self.peers[right].as_ref().unwrap();
+        // Hop 1: RDMA write directly from GPU-written UMA tx_slot to left and right neighbors!
+        pl.write_slot(slot, bytes, s1);
+        pr.write_slot(slot, bytes, s1);
+        pl.wait_slot(slot, bytes, s1);
+        let rx_left = pl.rx_slot(slot);
+        // Hop 2: immediately forward rx_left (= A_{r-1}) to right neighbor while waiting for rx_right!
+        unsafe {
+            std::ptr::copy_nonoverlapping(rx_left as *const u8, pr.tx_slot(slot2) as *mut u8, bytes);
+        }
+        pr.write_slot(slot2, bytes, s2);
+        pr.wait_slot(slot, bytes, s1);
+        let rx_right = pr.rx_slot(slot);
+        pl.wait_slot(slot2, bytes, s2);
+        let rx_opp = pl.rx_slot(slot2);
+        (rx_left, rx_right, rx_opp)
+    }
+
+    /// Broadcast `buf` from `root_rank` to all other ranks (works on Switch & DirectRing via 2-hop relay!).
+    pub fn broadcast_bytes(&mut self, root_rank: usize, buf: &mut [u8], slot: usize) {
+        let bytes = buf.len();
+        if bytes == 0 || self.world_size <= 1 {
+            return;
+        }
+        if self.world_size == 4 {
+            let left = (root_rank + 3) % 4;
+            let right = (root_rank + 1) % 4;
+            let opp = (root_rank + 2) % 4;
+            let slot2 = (slot + 1) & 7;
+            let s1 = self.seq;
+            self.seq += 1;
+            let s2 = self.seq;
+            self.seq += 1;
+
+            if self.rank == root_rank {
+                let pl = self.peers[left].as_ref().unwrap();
+                let pr = self.peers[right].as_ref().unwrap();
+                unsafe {
+                    std::ptr::copy_nonoverlapping(buf.as_ptr(), pl.tx_slot(slot) as *mut u8, bytes);
+                    std::ptr::copy_nonoverlapping(buf.as_ptr(), pr.tx_slot(slot) as *mut u8, bytes);
+                }
+                pl.write_slot(slot, bytes, s1);
+                pr.write_slot(slot, bytes, s1);
+            } else if self.rank == left {
+                let p_root = self.peers[root_rank].as_ref().unwrap();
+                p_root.wait_slot(slot, bytes, s1);
+                unsafe {
+                    std::ptr::copy_nonoverlapping(p_root.rx_slot(slot) as *const u8, buf.as_mut_ptr(), bytes);
+                }
+            } else if self.rank == right {
+                let p_root = self.peers[root_rank].as_ref().unwrap();
+                p_root.wait_slot(slot, bytes, s1);
+                unsafe {
+                    std::ptr::copy_nonoverlapping(p_root.rx_slot(slot) as *const u8, buf.as_mut_ptr(), bytes);
+                }
+                let p_opp = self.peers[opp].as_ref().unwrap();
+                unsafe {
+                    std::ptr::copy_nonoverlapping(buf.as_ptr(), p_opp.tx_slot(slot2) as *mut u8, bytes);
+                }
+                p_opp.write_slot(slot2, bytes, s2);
+            } else if self.rank == opp {
+                let p_right = self.peers[right].as_ref().unwrap();
+                p_right.wait_slot(slot2, bytes, s2);
+                unsafe {
+                    std::ptr::copy_nonoverlapping(p_right.rx_slot(slot2) as *const u8, buf.as_mut_ptr(), bytes);
+                }
+            }
+            return;
+        }
+        let s = self.seq;
+        self.seq += 1;
+        if self.rank == root_rank {
+            for r in 0..self.world_size {
+                if r == root_rank { continue; }
+                let p = self.peers[r].as_ref().unwrap();
+                unsafe { std::ptr::copy_nonoverlapping(buf.as_ptr(), p.tx_slot(slot) as *mut u8, bytes); }
+                p.write_slot(slot, bytes, s);
+            }
+        } else {
+            let p = self.peers[root_rank].as_ref().unwrap();
+            p.wait_slot(slot, bytes, s);
+            unsafe { std::ptr::copy_nonoverlapping(p.rx_slot(slot) as *const u8, buf.as_mut_ptr(), bytes); }
+        }
     }
 }
 

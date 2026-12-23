@@ -492,16 +492,7 @@ impl MuseGlimmerRunner {
             }
         }
         if let Some(ref grp) = rdma_group {
-            for p_opt in &grp.peers {
-                if let Some(ref peer) = p_opt {
-                    let (tx_p, bytes) = peer.tx_base();
-                    let (rx_p, _) = peer.rx_base();
-                    unsafe {
-                        assert_eq!(spark_cuda_host_register(tx_p, bytes), 0, "cudaHostRegister group tx failed");
-                        assert_eq!(spark_cuda_host_register(rx_p, bytes), 0, "cudaHostRegister group rx failed");
-                    }
-                }
-            }
+            crate::tp::register_rdma_group_uma(grp);
         }
 
         let layout = TpShardLayout::for_muse(tp_rank, tp_size);
@@ -819,10 +810,10 @@ impl MuseGlimmerRunner {
         }
     }
 
-    // ---- TP2 / TP3 / TP4 unified split-half enqueue helpers ----
+    // ---- TP2 / TP3 / TP4 unified split-half enqueue helpers (DRY via crate::tp!) ----
     fn is_hub_group(&self) -> bool {
         if let Some(ref g) = self.rdma_group {
-            g.topo == Topology::DirectRing && g.world_size >= 3
+            g.topo == Topology::DirectRing && g.world_size == 3
         } else {
             false
         }
@@ -830,6 +821,19 @@ impl MuseGlimmerRunner {
 
     fn group_peer_slots(&self, slot: usize) -> (Vec<*mut c_void>, Vec<*const c_void>) {
         let g = self.rdma_group.as_ref().unwrap();
+        if g.world_size == 4 {
+            // Shared Switch 1-Hop Direct / Ring 2-Hop UMA layout (slots 0/1 for attn, 2/3 for mlp)!
+            let tp_slot = if slot == 0 { 0 } else { 2 };
+            if crate::tp::use_switch_1hop_uma(g) {
+                let (t1, t2, t3) = g.uma_1hop_tx_slots(tp_slot);
+                let (r1, r2, r3) = g.uma_1hop_rx_slots(tp_slot);
+                return (vec![t1, t2, t3], vec![r1, r2, r3]);
+            } else {
+                let (tx_l, tx_r) = g.uma_2hop_tx_slots(tp_slot);
+                let (rx_l, rx_r, rx_opp) = g.uma_2hop_rx_slots(tp_slot);
+                return (vec![tx_l, tx_r], vec![rx_l, rx_r, rx_opp]);
+            }
+        }
         let mut txs = Vec::new();
         let mut rxs = Vec::new();
         for r in 0..g.world_size {
@@ -1059,6 +1063,12 @@ impl MuseGlimmerRunner {
         let stream = self.stream;
         let d_o_out = self.d_o_out.ptr;
         let grp = self.rdma_group.as_mut().unwrap();
+        if grp.world_size == 4 {
+            // Shared Switch 1-Hop Direct / Ring 2-Hop UMA exchange (same path as DS1214!)
+            let tp_slot = if slot == 0 { 0 } else { 2 };
+            let _ = crate::tp::uma_exchange_4(grp, tp_slot, act_bytes);
+            return;
+        }
         let s = grp.seq;
         grp.seq += 1;
 
@@ -1092,7 +1102,7 @@ impl MuseGlimmerRunner {
                 p0.wait_slot(slot, act_bytes, s);
             }
         } else {
-            // Full-mesh Switch 1-Hop Direct (TP3/TP4 CRS812): simultaneous fan-out + simultaneous wait!
+            // Full-mesh Switch 1-Hop Direct (TP3 CRS812): simultaneous fan-out + simultaneous wait!
             for r in 0..grp.world_size {
                 if r != rank {
                     grp.peers[r].as_ref().unwrap().write_slot(slot, act_bytes, s);
