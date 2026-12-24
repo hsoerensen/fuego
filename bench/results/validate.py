@@ -72,7 +72,7 @@ def check_score_map(scores, ctx, allow_pct=False):
 
 def validate():
     data = json.loads(REPORT.read_text(encoding="utf-8"))
-    req(set(data) == {"version", "status", "references", "speed", "quality"}, "Unexpected top-level keys")
+    req({"version", "status", "references", "speed", "quality"} <= set(data) <= {"version", "status", "references", "speed", "quality", "concurrency_sweep"}, "Unexpected top-level keys")
     req(data["version"] == 1, "version must be 1")
 
     # References
@@ -177,13 +177,79 @@ def validate():
             req(isinstance(iv["quantization"], str) and len(iv["quantization"]) > 0, f"quality.{key}.index_v1.quantization invalid")
             req("revision" in run["source"], f"quality.{key}: index_v1 requires source.revision")
 
-    # Readiness Gate
+    # Optional Stage 4: Concurrency Sweep (required for shared-use streaks, optional for solo-only ready profiles)
+    if "concurrency_sweep" in data:
+        cs_map = data["concurrency_sweep"]
+        req(isinstance(cs_map, dict) and set(cs_map) <= set(PROFILES), "concurrency_sweep contains unknown profile")
+        for key, meta in cs_map.items():
+            req(isinstance(meta, dict) and set(meta) == {"artifact", "sha256", "revision", "measured_at"},
+                f"concurrency_sweep.{key}: invalid keys")
+            req(bool(HEX64.match(str(meta["sha256"]))), f"concurrency_sweep.{key}: invalid sha256")
+            req(bool(HEX40.match(str(meta["revision"]))), f"concurrency_sweep.{key}: invalid revision")
+            req(bool(ISO_UTC.match(str(meta["measured_at"]))), f"concurrency_sweep.{key}: invalid measured_at")
+            rel = meta["artifact"]
+            req(isinstance(rel, str) and not rel.startswith("/") and ".." not in Path(rel).parts, f"concurrency_sweep.{key}: bad artifact path")
+            art = ROOT / rel
+            req(art.is_file(), f"concurrency_sweep.{key}: missing artifact {rel}")
+            req(hashlib.sha256(art.read_bytes()).hexdigest() == meta["sha256"], f"concurrency_sweep.{key}: sha256 mismatch")
+            art_obj = json.loads(art.read_text(encoding="utf-8"))
+            req(art_obj.get("setup") == key and art_obj.get("engine_revision") == meta["revision"],
+                f"concurrency_sweep.{key}: artifact setup/revision mismatch")
+            req(isinstance(art_obj.get("max_concurrent_slots"), int) and art_obj["max_concurrent_slots"] > 0,
+                f"concurrency_sweep.{key}: missing positive max_concurrent_slots")
+            req(isinstance(art_obj.get("sizes"), dict) and len(art_obj["sizes"]) > 0,
+                f"concurrency_sweep.{key}: sizes must be non-empty")
+            for sz_k, sz_obj in art_obj["sizes"].items():
+                req(sz_k in {"1024", "8192", "32768"}, f"concurrency_sweep.{key}: invalid size {sz_k}")
+                req(sz_obj.get("stop_reason") in {"decline", "capacity_exceeded", "safety_limit"},
+                    f"concurrency_sweep.{key}.{sz_k}: invalid stop_reason")
+                req(type(sz_obj.get("peak_confirmed")) is bool, f"concurrency_sweep.{key}.{sz_k}: missing peak_confirmed")
+                if sz_obj["stop_reason"] == "safety_limit":
+                    req(sz_obj["peak_confirmed"] is False, f"concurrency_sweep.{key}.{sz_k}: safety_limit must have peak_confirmed=false")
+                lvls = sz_obj.get("levels")
+                req(isinstance(lvls, dict) and "1" in lvls, f"concurrency_sweep.{key}.{sz_k}: missing level 1")
+                for c_str, lv in lvls.items():
+                    st = lv.get("status")
+                    req(st in {"ok", "capacity_exceeded"}, f"concurrency_sweep.{key}.{sz_k}.c{c_str}: invalid status")
+                    if st == "capacity_exceeded":
+                        req(c_str != "1" and lv.get("reason") == "server_capacity" and lv.get("confirmed") is True,
+                            f"concurrency_sweep.{key}.{sz_k}.c{c_str}: capacity_exceeded must have reason=server_capacity and confirmed=true")
+                    elif c_str != "1":
+                        reps = lv.get("repeats")
+                        req(isinstance(reps, list) and len(reps) == 3, f"concurrency_sweep.{key}.{sz_k}.c{c_str}: expected 3 repeats")
+
+    # Readiness Gate (Stages 1-3 strictly enforced for every ready profile)
+    proto_path = ROOT / "bench/results/quality_v1_protocol.json"
+    pinned_proto_sha = hashlib.sha256(proto_path.read_bytes()).hexdigest() if proto_path.is_file() else None
     for key, st in status.items():
         if st == "ready":
             req(key in speed, f"ready profile {key} missing speed")
             req(key in quality and quality[key].get("scores"), f"ready profile {key} missing quality scores")
             model = PROFILES[key][0]
             req(model in refs, f"ready profile {key} missing references")
+            sp_entry = speed[key]
+            q_entry = quality[key]
+            req(q_entry.get("exact_match_ar") is True, f"ready profile {key}: requires exact_match_ar=true")
+            req("revision" in sp_entry["source"] and "revision" in q_entry["source"], f"ready profile {key}: requires source.revision on speed and quality")
+            req(sp_entry["source"]["revision"] == q_entry["source"]["revision"], f"ready profile {key}: speed and quality revisions must match")
+            req("index_v1" in q_entry, f"ready profile {key}: requires index_v1 FIRE Score v1")
+            if pinned_proto_sha:
+                req(q_entry["index_v1"]["protocol_sha256"] == pinned_proto_sha, f"ready profile {key}: protocol_sha256 mismatch")
+            for suite_k in ("mmlu_pro", "gpqa", "livecodebench", "ifeval"):
+                sv = q_entry["scores"].get(suite_k)
+                req(isinstance(sv, list) and len(sv) == 2 and sv[1] == 60, f"ready profile {key}: missing 60-item FIRE suite {suite_k}")
+            for diag_k, diag_tot in (("gsm8k", 40), ("humaneval", 20)):
+                dv = q_entry["scores"].get(diag_k)
+                req(isinstance(dv, list) and len(dv) == 2 and dv[1] == diag_tot, f"ready profile {key}: missing diagnostic {diag_k}/{diag_tot}")
+            ev_art_rel = q_entry["source"].get("artifact")
+            req(bool(ev_art_rel), f"ready profile {key}: requires quality artifact")
+            ev_art = json.loads((ROOT / ev_art_rel).read_text(encoding="utf-8"))
+            req(ev_art.get("parity_matched") == 5 and ev_art.get("parity_total") == 5,
+                f"ready profile {key}: eval artifact must record parity_matched=5, parity_total=5")
+            sp_art_rel = sp_entry["source"].get("artifact")
+            req(bool(sp_art_rel), f"ready profile {key}: requires speed artifact")
+            sp_art = json.loads((ROOT / sp_art_rel).read_text(encoding="utf-8"))
+            req("context_sweep" in sp_art, f"ready profile {key}: speed artifact must include 18-trial context_sweep")
 
     print(f"OK: {REPORT.relative_to(ROOT)} validated ({len(speed)} speed, {len(quality)} quality, ready={[k for k,v in status.items() if v=='ready']})")
 

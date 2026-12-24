@@ -87,9 +87,15 @@ def sse_chat(url: str, model: str, messages, max_tokens: int = 256, reasoning_ef
     ttft_ms = (t_first - t0) * 1e3
     total_ms = (t_end - t0) * 1e3
     gen_s = max(t_end - t_first, 1e-6)
-    comp_toks = int(usage.get("completion_tokens") or timings.get("completion_tokens") or chunks)
-    prompt_toks = int(usage.get("prompt_tokens") or timings.get("prompt_tokens") or 0)
-    cached_toks = int(timings.get("cached_prefix_tokens") or 0)
+    if "completion_tokens" not in usage and "completion_tokens" not in timings:
+        raise RuntimeError("Missing completion_tokens in both usage and timings")
+    if "prompt_tokens" not in usage and "prompt_tokens" not in timings:
+        raise RuntimeError("Missing prompt_tokens in both usage and timings")
+    if "cached_prefix_tokens" not in timings:
+        raise RuntimeError("Missing cached_prefix_tokens in timings")
+    comp_toks = int(usage["completion_tokens"] if "completion_tokens" in usage else timings["completion_tokens"])
+    prompt_toks = int(usage["prompt_tokens"] if "prompt_tokens" in usage else timings["prompt_tokens"])
+    cached_toks = int(timings["cached_prefix_tokens"])
     decode_tps = ((comp_toks - 1) / gen_s) if comp_toks > 1 else (comp_toks / max(total_ms * 1e-3, 1e-6))
     return {
         "prompt_tokens": prompt_toks,

@@ -11,8 +11,8 @@ Every published `"ready"` configuration must pass all gates below on a **single 
 ### A. Local DGX Spark Profiles (`bench/results/v1.json`)
 Each profile is uniquely keyed by model family, Spark count, and interconnect topology:
 - `1 Spark`: `local` (single DGX Spark, no RDMA)
-- `2 Sparks`: `switch` (400GbE ConnectX-7 switch) and `ring` (direct 200GbE dual-rail QSFP cable)
-- `4 Sparks`: `switch` (400GbE switch 1-hop full mesh) and `ring` (physical 4-node direct QSFP ring)
+- `2 Sparks`: `switch` (200GbE dual-rail ConnectX-7 per Spark via 400GbE switch fabric) and `ring` (direct 200GbE dual-rail QSFP cable)
+- `4 Sparks`: `switch` (200GbE dual-rail ConnectX-7 per Spark via 400GbE switch fabric, 1-hop full mesh) and `ring` (physical 4-node direct QSFP ring)
 - `8 Sparks`: reserved (`planned`)
 
 ### B. Pre-Flight Environment Checks (Mandatory Before Every Run)
@@ -54,16 +54,17 @@ Run all 4 stages on the **same `engine_revision`** with deterministic greedy dec
    - Exact `256` visible output tokens per trial (`completion_tokens == 256`), recording `prompt_id`, `prompt_tokens`, `cached_prefix_tokens`, `completion_tokens`, `ttft_ms`, `decode_tps`, `total_ms`.
    - Metadata fields: `model`, `setup`, `topology`, `engine_revision`, `output_budget: 256`, `reasoning_effort: "none"`.
 
-### Stage 4: Adaptive Multi-User Concurrency Sweep (`bench/muse_concurrency_sweep.py`)
+### Stage 4: Adaptive Multi-User Concurrency Sweep (`bench/muse_concurrency_sweep.py`, separately required for shared-use results; optional for solo-only `"ready"` releases)
 - Output artifact: `bench/results/runs/<profile>/concurrency_sweep.json`, referenced from top-level `v1.json` `"concurrency_sweep"`.
 - Target sizes: `1024`, `8192`, `32768` (starting with `8192`).
-- **Level 1**: Anchored directly to validated Stage 3 `context_sweep` fresh trials (`{"status": "ok", "source": "context_sweep_anchor"}`).
+- **Level 1**: Anchored directly to validated Stage 3 `context_sweep` fresh trials (`{"status": "ok", "source": "context_sweep_anchor"}`), verifying matching `setup`, `model`, `topology`, and `engine_revision`.
 - **Adaptive search (`c = 2, 4, 8, 16, ...`)**:
-  - Balanced unique fresh prompts per concurrent slot (calibrated within `+/- 32` of target length, `cached_prefix_tokens <= 68`, `256` visible output tokens per user).
-  - Exactly `3` full repeats (`repeat: 1..3`) per level, recording `wall_ms` across the full batch and every slot's individual `ttft_ms`, `decode_tps`, `total_ms` (measured from submission including any queueing), `prompt_tokens`, `cached_prefix_tokens`, `completion_tokens`, and `ok`.
-  - Score per repeat = `sum(completion_tokens) / (wall_ms / 1000.0)`; level score = median across the 3 repeats.
-  - On first drop below best observed throughput, run a fresh 3-repeat confirmation recheck (store confirmed pass in `repeats`, preserve initial pass in `recheck_initial_repeats`, set `rechecked: true`).
-  - Once decline or `capacity_exceeded` is confirmed, refine intermediate midpoints around `best_c` to pinpoint `peak_concurrency`.
+  - Balanced unique fresh prompts per concurrent slot (unique `prompt_id` per pass/recheck, calibrated within `+/- 32` of target length, `cached_prefix_tokens` strictly `0` or `68`, `256` visible output tokens per user).
+  - Exactly `3` full repeats (`repeat: 1..3`) per level, starting `wall_ms` cleanly at simultaneous barrier release and recording every slot's individual `ttft_ms`, `decode_tps`, `total_ms` (measured from submission including any queueing), `prompt_tokens`, `cached_prefix_tokens`, `completion_tokens`, and `ok`.
+  - Score per repeat = unrounded `1000.0 * sum(completion_tokens) / wall_ms`; level score = unrounded median across the 3 repeats. Ties break strictly toward smaller `c` via `(rate, -c)`.
+  - On first drop/tie below best observed rank, run a fresh 3-repeat confirmation recheck (store confirmed pass in `repeats`, preserve initial pass in `recheck_initial_repeats`, set `rechecked: true`).
+  - Only reproducible explicit server capacity rejections (confirmed across two independent attempts) record `{"status": "capacity_exceeded", "reason": "server_capacity", "confirmed": true}` (zero raw exception strings). Any malformed token count, cache violation, missing usage field, or network error aborts the sweep.
+  - Once decline or `capacity_exceeded` is confirmed, refine intermediate midpoints around `best_c` and recompute `peak_concurrency` across all `status == "ok"` levels by unrounded `(rate, -c)`.
   - Retain all tested qualifying levels including the decline; omit higher unattempted levels after a hard `capacity_exceeded` or `safety_limit` stop.
   - Include top-level `max_concurrent_slots` (for transparent queue disclosure) and per-size `stop_reason` (`"decline" | "capacity_exceeded" | "safety_limit"`), `peak_concurrency`, and `peak_confirmed` (`false` on `safety_limit`).
   - Publish only completed sweeps, never partial levels.
@@ -75,7 +76,7 @@ Run all 4 stages on the **same `engine_revision`** with deterministic greedy dec
 Cloud frontier reference models are kept strictly separate from local Spark profiles:
 - **Zero paid APIs**: Subscription-CLI access only (`access_path: "subscription-cli"`).
 - **Pure weights only**: `tools_enabled: false`, `web_search_enabled: false`.
-- **Snapshot & date tracking**: Record UTC `measured_at` (`Z`) in `cloud_v1.json`, `eval.json`, and `speed.json`, plus `model_version` if returned. Reject any model whose snapshot changes between `eval.json` and `speed.json`.
+- **Snapshot & date tracking**: Record UTC `measured_at` (`Z`) inside BOTH `eval.json` and `speed.json`, with the registry `cloud_v1.json` entry `measured_at` set to the later of the two timestamps, plus optional `model_version` if returned by the client. Reject any model whose `model_version` snapshot changes between `eval.json` and `speed.json`.
 - **Quality**: Exact same 240-question FIRE Score v1 protocol (`protocol_sha256: 43482404...`), graded via `scripts/eval_broad.py`.
 - **Speed**: Real end-to-end streamed timing (including CLI and network overhead) across 3 independent fresh trials per measured length (`1024`, `8192`, `32768`, optionally `short`), exact `256` visible output tokens, zero hidden reasoning tokens, zero estimated counts. If a client cannot measure a size cleanly without hidden reasoning tokens or streaming deltas, leave that size unplotted and disclose honestly.
 
