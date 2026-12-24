@@ -13,10 +13,17 @@ import time
 import urllib.request
 
 
-def post_chat(base_url: str, messages, max_tokens: int = 384, temperature: float = 0.0,
+def detect_model(base_url: str) -> str:
+    req = urllib.request.Request(f"{base_url.rstrip('/')}/v1/models")
+    with urllib.request.urlopen(req, timeout=15) as r:
+        data = json.loads(r.read().decode("utf-8"))
+        return data["data"][0]["id"]
+
+
+def post_chat(base_url: str, model: str, messages, max_tokens: int = 384, temperature: float = 0.0,
               use_spec: bool = True, reasoning_effort: str = "none"):
     body = json.dumps({
-        "model": "muse-glimmer-1.5-30b-nvfp4",
+        "model": model,
         "messages": messages,
         "max_tokens": max_tokens,
         "temperature": temperature,
@@ -24,7 +31,7 @@ def post_chat(base_url: str, messages, max_tokens: int = 384, temperature: float
         "reasoning_effort": reasoning_effort,
     }).encode("utf-8")
     req = urllib.request.Request(
-        f"{base_url}/v1/chat/completions",
+        f"{base_url.rstrip('/')}/v1/chat/completions",
         data=body,
         headers={"Content-Type": "application/json"},
     )
@@ -92,15 +99,22 @@ def check_humaneval(prompt: str, completion: str, test_code: str, entry_point: s
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", default="http://127.0.0.1:8080")
+    ap.add_argument("--model", default=None)
+    ap.add_argument("--evaldata", default="./evaldata")
     ap.add_argument("--gsm8k", type=int, default=40)
     ap.add_argument("--humaneval", type=int, default=20)
+    ap.add_argument("--parity-prompts", type=int, default=0)
+    ap.add_argument("--parity-tokens", type=int, default=64)
     ap.add_argument("--max-tokens", type=int, default=384)
     ap.add_argument("--use-spec", type=int, default=1)
     ap.add_argument("--temperature", type=float, default=0.0)
     ap.add_argument("--reasoning-effort", default="none")
     ap.add_argument("--label", default="run")
+    ap.add_argument("--topology", default=None)
+    ap.add_argument("--out", default=None)
     args = ap.parse_args()
 
+    model = args.model or detect_model(args.url)
     use_spec = bool(args.use_spec)
     total_toks = 0
     total_decode_s = 0.0
@@ -113,21 +127,24 @@ def main():
 
     gsm_ok = 0
     if args.gsm8k > 0:
-        with open("./evaldata/gsm8k_test.jsonl") as f:
+        with open(f"{args.evaldata.rstrip('/')}/gsm8k_test.jsonl") as f:
             rows = [json.loads(line) for _, line in zip(range(args.gsm8k), f)]
         for i, row in enumerate(rows):
             msgs = [
                 {"role": "system", "content": "Solve the math problem step by step concisely, then write the final numeric answer on the last line as: #### <number>"},
                 {"role": "user", "content": row["question"]},
             ]
-            resp = post_chat(args.url, msgs, max_tokens=args.max_tokens, temperature=args.temperature,
+            resp = post_chat(args.url, model, msgs, max_tokens=args.max_tokens, temperature=args.temperature,
                              use_spec=use_spec, reasoning_effort=args.reasoning_effort)
-            ans = resp["choices"][0]["message"]["content"]
+            msg = resp["choices"][0]["message"]
+            ans = msg.get("content") or msg.get("reasoning_content") or ""
             gold = extract_gsm8k_gold(row["answer"])
             pred = extract_gsm8k_pred(ans)
             ok = numbers_equal(pred, gold)
             if ok:
                 gsm_ok += 1
+            elif (i - gsm_ok) < 3:
+                print(f"  [GSM8K MISS #{i+1}] gold={gold!r} pred={pred!r} tail={ans[-120:]!r}", flush=True)
             t = resp["timings"]
             mode_name = t["mode"]
             total_toks += t["completion_tokens"]
@@ -147,16 +164,17 @@ def main():
 
     he_ok = 0
     if args.humaneval > 0:
-        with open("./evaldata/humaneval.jsonl") as f:
+        with open(f"{args.evaldata.rstrip('/')}/humaneval.jsonl") as f:
             rows = [json.loads(line) for _, line in zip(range(args.humaneval), f)]
         for i, row in enumerate(rows):
             msgs = [
                 {"role": "system", "content": "You are an expert Python programmer. Return ONLY the complete Python function inside a ```python code block with no extra explanation."},
                 {"role": "user", "content": f"Complete the following Python function:\n\n```python\n{row['prompt']}```"},
             ]
-            resp = post_chat(args.url, msgs, max_tokens=args.max_tokens, temperature=args.temperature,
+            resp = post_chat(args.url, model, msgs, max_tokens=args.max_tokens, temperature=args.temperature,
                              use_spec=use_spec, reasoning_effort=args.reasoning_effort)
-            ans = resp["choices"][0]["message"]["content"]
+            msg = resp["choices"][0]["message"]
+            ans = msg.get("content") or msg.get("reasoning_content") or ""
             ok = check_humaneval(row["prompt"], ans, row["test"], row["entry_point"])
             if ok:
                 he_ok += 1
@@ -177,6 +195,31 @@ def main():
                     flush=True,
                 )
 
+    parity_matched = 0
+    parity_total = 0
+    if args.parity_prompts > 0:
+        parity_qs = [
+            "Write a Python function to compute the nth Fibonacci number iteratively.",
+            "Explain TCP three-way handshake in three concise bullet points.",
+            "Write a Rust function that reverses a string slice.",
+            "Return a JSON object with keys name, port, and enabled for a web server.",
+            "Solve step by step: what is 17 * 23 + 45?",
+        ][: args.parity_prompts]
+        for pi, q in enumerate(parity_qs):
+            msgs = [{"role": "user", "content": q}]
+            r_ar = post_chat(args.url, model, msgs, max_tokens=args.parity_tokens, temperature=0.0,
+                             use_spec=False, reasoning_effort=args.reasoning_effort)
+            r_sp = post_chat(args.url, model, msgs, max_tokens=args.parity_tokens, temperature=0.0,
+                             use_spec=True, reasoning_effort=args.reasoning_effort)
+            a_ar = (r_ar["choices"][0]["message"].get("content") or "")
+            a_sp = (r_sp["choices"][0]["message"].get("content") or "")
+            parity_total += 1
+            if a_ar == a_sp:
+                parity_matched += 1
+            else:
+                print(f"  [PARITY DIFF #{pi+1}] ar={a_ar[:100]!r} vs sp={a_sp[:100]!r}", flush=True)
+            print(f"[{args.label}] PARITY {pi+1}/{len(parity_qs)}: exact={a_ar == a_sp}", flush=True)
+
     agg_tps = total_toks / total_decode_s if total_decode_s > 0 else 0.0
     agg_tpr = total_toks / total_rounds if total_rounds > 0 else 0.0
     agg_draft = draft_ms_acc / total_rounds if total_rounds > 0 else 0.0
@@ -185,6 +228,7 @@ def main():
 
     summary = {
         "label": args.label,
+        "model": model,
         "mode": mode_name,
         "gsm8k_correct": gsm_ok,
         "gsm8k_total": args.gsm8k,
@@ -200,6 +244,16 @@ def main():
         "saguaro_misses": total_misses,
         "saguaro_hit_rate_pct": round(sag_rate, 1),
     }
+    if parity_total > 0:
+        summary["exact_match_ar"] = (parity_matched == parity_total)
+        summary["parity_matched"] = parity_matched
+        summary["parity_total"] = parity_total
+    if args.topology:
+        summary["topology"] = args.topology
+    if args.out:
+        with open(args.out, "w", encoding="utf-8") as f:
+            json.dump(summary, f, indent=2)
+            f.write("\n")
     print("\nSUMMARY_JSON:" + json.dumps(summary), flush=True)
 
 

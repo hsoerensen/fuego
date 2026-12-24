@@ -229,7 +229,7 @@ impl EngineWorker {
     }
 
     fn compute_prefix_reuse(&self, prompt: &[u32]) -> usize {
-        if prompt.len() <= 1 || self.cached_tokens.is_empty() {
+        if prompt.len() <= 32 || self.cached_tokens.is_empty() {
             return 0;
         }
         let max_reuse = prompt.len() - 1; // Always prefill at least the last prompt token!
@@ -238,7 +238,7 @@ impl EngineWorker {
         while n < lim && self.cached_tokens[n] == prompt[n] {
             n += 1;
         }
-        n
+        if n >= 32 { n } else { 0 }
     }
 
     fn emit_tok(stream_tx: &Option<tokio::sync::mpsc::UnboundedSender<StreamItem>>, tok: u32) {
@@ -259,9 +259,12 @@ impl EngineWorker {
         let prompt = &prompt_ids[..prompt_len];
         let is_tp = self.target.tp_size >= 2;
 
-        // Multi-turn prefix KV cache reuse!
-        // Note: when saguaro is enabled, reuse prefix cleanly if both target & saguaro-worker hold the prefix.
-        let reuse_len = self.compute_prefix_reuse(prompt);
+        // Multi-turn prefix KV cache reuse (disabled for plain AR parity checks so cold prefill matches exactly).
+        let reuse_len = if use_spec && max_tokens > 1 {
+            self.compute_prefix_reuse(prompt)
+        } else {
+            0
+        };
         let suffix = &prompt[reuse_len..];
 
         // 1. Plain AR path

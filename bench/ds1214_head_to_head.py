@@ -146,10 +146,13 @@ def main():
     ap.add_argument("--skip-ar", action="store_true")
     ap.add_argument("--concurrency", default="1,4,8", help="Comma-separated multi-user concurrency levels (e.g. 1,4,8,16)")
     ap.add_argument("--conc-tokens", type=int, default=128)
+    ap.add_argument("--reasoning-effort", default="none")
+    ap.add_argument("--topology", default=None)
     ap.add_argument("--api-key", default=None)
     args = ap.parse_args()
     import os
     api_key = args.api_key or os.environ.get("OPENAI_API_KEY")
+    base_extra = {"reasoning_effort": args.reasoning_effort} if args.reasoning_effort else None
 
     # Auto-detect model id from /v1/models
     model = args.model
@@ -162,14 +165,16 @@ def main():
     print(f"=== Benchmarking [{args.label}] url={args.url} model={model} ===", flush=True)
 
     # Warmup (short 16-tok request so CUDA graphs & caches are warm)
-    _ = sse_chat(args.url, model, [{"role": "user", "content": "Say hello in five words."}], 16, api_key=api_key)
+    _ = sse_chat(args.url, model, [{"role": "user", "content": "Say hello in five words."}], 16, extra=base_extra, api_key=api_key)
 
     results = {"label": args.label, "url": args.url, "model": model, "workloads": {}, "prefill": {}, "prefix_cache": {}, "concurrency": {}}
+    if args.topology:
+        results["topology"] = args.topology
 
     # 1. 5 Decode workloads
     tps_list = []
     for name, prompt, max_tok in WORKLOADS:
-        res = sse_chat(args.url, model, [{"role": "user", "content": prompt}], max_tok, api_key=api_key)
+        res = sse_chat(args.url, model, [{"role": "user", "content": prompt}], max_tok, extra=base_extra, api_key=api_key)
         results["workloads"][name] = res
         tps_list.append(res["decode_tps"])
         tm = res.get("timings") or {}
@@ -190,7 +195,7 @@ def main():
     # 2. Cold Prefill (512, 1024, 2048, 4096 approx tokens, unique prefix per length!)
     for target_len in [512, 1024, 2048, 4096]:
         p_txt = f"[COLD_RUN_{args.label}_{target_len}_{int(time.time())}]\n" + make_filler_prompt(target_len)
-        res = sse_chat(args.url, model, [{"role": "user", "content": p_txt}], 4, api_key=api_key)
+        res = sse_chat(args.url, model, [{"role": "user", "content": p_txt}], 4, extra=base_extra, api_key=api_key)
         ptok = res["prompt_tokens"] or target_len
         pf_ms = res.get("timings", {}).get("prefill_ms") or res["ttft_ms"]
         pf_tps = round(ptok / max(pf_ms * 1e-3, 1e-6), 1)
@@ -207,7 +212,7 @@ def main():
 
     # 3. Multi-turn Prefix KV Cache Reuse (~1024-tok shared doc)
     shared_doc = f"[PREFIX_TEST_{int(time.time())}]\n" + make_filler_prompt(1024)
-    t1 = sse_chat(args.url, model, [{"role": "user", "content": shared_doc}], 32, api_key=api_key)
+    t1 = sse_chat(args.url, model, [{"role": "user", "content": shared_doc}], 32, extra=base_extra, api_key=api_key)
     t2 = sse_chat(
         args.url,
         model,
@@ -217,6 +222,7 @@ def main():
             {"role": "user", "content": "Now list three bullet points on RoCEv2 overlap."},
         ],
         32,
+        extra=base_extra,
         api_key=api_key,
     )
     results["prefix_cache"] = {
@@ -248,7 +254,7 @@ def main():
         c = int(c_str)
         def run_one(i):
             prompt = f"[CONC_C{c}_U{i}_{int(time.time())}] " + conc_prompts[i % len(conc_prompts)]
-            return sse_chat(args.url, model, [{"role": "user", "content": prompt}], args.conc_tokens, api_key=api_key)
+            return sse_chat(args.url, model, [{"role": "user", "content": prompt}], args.conc_tokens, extra=base_extra, api_key=api_key)
         t_c0 = time.perf_counter()
         with concurrent.futures.ThreadPoolExecutor(max_workers=c) as ex:
             outs = list(ex.map(run_one, range(c)))
@@ -259,6 +265,10 @@ def main():
         avg_ttft = round(sum(o["ttft_ms"] for o in outs) / len(outs), 1)
         accs = [o.get("timings", {}).get("avg_tok_per_round", 0) for o in outs if o.get("timings", {}).get("avg_tok_per_round", 0) > 0]
         avg_acc = round(sum(accs) / len(accs), 2) if accs else 0.0
+        drs = [o.get("timings", {}).get("draft_ms_avg", 0) for o in outs if o.get("timings", {}).get("draft_ms_avg", 0) > 0]
+        vrs = [o.get("timings", {}).get("verify_ms_avg", 0) for o in outs if o.get("timings", {}).get("verify_ms_avg", 0) > 0]
+        avg_dr = round(sum(drs) / len(drs), 2) if drs else 0.0
+        avg_vr = round(sum(vrs) / len(vrs), 2) if vrs else 0.0
         results["concurrency"][str(c)] = {
             "users": c,
             "total_tokens": tot_toks,
@@ -267,11 +277,14 @@ def main():
             "per_user_tps": avg_user_tps,
             "avg_ttft_ms": avg_ttft,
             "avg_acc": avg_acc,
+            "avg_draft_ms": avg_dr,
+            "avg_verify_ms": avg_vr,
         }
         acc_str = f" | acc={avg_acc:.2f}" if avg_acc > 0 else ""
+        dv_str = f" | dr={avg_dr:.1f}ms ver={avg_vr:.1f}ms" if (avg_dr > 0 or avg_vr > 0) else ""
         print(
             f"  [concurrency c={c:2d}] {tot_toks:4d} tok in {wall_s:5.2f}s | agg={agg_tps:6.1f} tok/s | "
-            f"per_user={avg_user_tps:5.1f} tok/s | avg_TTFT={avg_ttft:6.1f}ms{acc_str}",
+            f"per_user={avg_user_tps:5.1f} tok/s | avg_TTFT={avg_ttft:6.1f}ms{acc_str}{dv_str}",
             flush=True,
         )
 

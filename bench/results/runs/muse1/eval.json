@@ -1,0 +1,22 @@
+{
+  "label": "muse1-local",
+  "mode": "tp1-dflash2",
+  "gsm8k_correct": 39,
+  "gsm8k_total": 40,
+  "humaneval_pass": 20,
+  "humaneval_total": 20,
+  "total_completion_tokens": 6205,
+  "total_decode_s": 75.813,
+  "sustained_tok_per_sec": 81.85,
+  "avg_tok_per_round": 8.75,
+  "avg_draft_ms": 14.42,
+  "avg_verify_ms": 92.47,
+  "saguaro_hits": 0,
+  "saguaro_misses": 0,
+  "saguaro_hit_rate_pct": 0.0,
+  "exact_match_ar": true,
+  "parity_matched": 5,
+  "parity_total": 5,
+  "model": "muse-glimmer-1.5-30b-nvfp4",
+  "topology": "local"
+}

@@ -12,7 +12,7 @@ REPORT = ROOT / "bench/results/v1.json"
 
 PROFILES = {
     "muse1": ("muse", 1, "local"),
-    "muse2": ("muse", 2, "unspecified"),
+    "muse2": ("muse", 2, "switch"),
     "muse4": ("muse", 4, "switch"),
     "deep4-switch": ("deep", 4, "switch"),
     "deep4-ring": ("deep", 4, "ring"),
@@ -106,10 +106,11 @@ def validate():
         req(run.get("model") == model and run.get("sparks") == sparks and run.get("topology") == topo,
             f"speed.{key}: hardware/model mismatch")
         fields = set(run) - {"model", "sparks", "topology", "source"}
-        if model == "deep":
+        src_kind = run.get("source", {}).get("kind")
+        if model == "deep" or src_kind == "sse":
             check_source(run["source"], {"sse"}, f"speed.{key}")
             req(fields == {"decode", "prefill", "concurrency", "prefix_ms", "prefix_gain"},
-                f"speed.{key}: incomplete deep fields")
+                f"speed.{key}: incomplete sse fields")
             req(set(run["decode"]) == WORKLOADS, f"speed.{key}: incomplete workloads")
             req(set(run["prefill"]) == {"512", "1024", "2048", "4096"}, f"speed.{key}: incomplete prefill")
             req({"1", "4"} <= set(run["concurrency"]), f"speed.{key}: missing concurrency levels")
