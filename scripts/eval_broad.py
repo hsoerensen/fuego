@@ -7,7 +7,8 @@ Evaluates deterministic, stratified 60-item suites pinned by bench/results/quali
   - Coding:                LiveCodeBench v6 (30 AtCoder stdin + 30 LeetCode functional, all tests, pass@1)
   - Instruction Following: IFEval (60 items across all 25 instruction types, strict prompt accuracy)
 
-Verifies dataset task_ids_sha256 against the committed protocol manifest at runtime.
+In --protocol mode, enforces exact harness_sha256, pinned langdetect/nltk dependencies, decoding settings,
+and runtime task_ids_sha256 verification before scoring.
 """
 import argparse
 import base64
@@ -17,14 +18,26 @@ import pickle
 import re
 import subprocess
 import sys
+import tempfile
 import urllib.request
 import zlib
 from pathlib import Path
 
 try:
+    import langdetect
+    from langdetect import DetectorFactory
     from langdetect import detect as _langdetect_detect
 except Exception:
+    langdetect = None
+    DetectorFactory = None
     _langdetect_detect = None
+
+try:
+    import nltk
+    from nltk.tokenize import sent_tokenize as _nltk_sent_tokenize
+except Exception:
+    nltk = None
+    _nltk_sent_tokenize = None
 
 
 def detect_model(base_url: str) -> str:
@@ -76,88 +89,36 @@ def check_relation(count: int, target: int, relation: str) -> bool:
     return count == target
 
 
-# Official IFEval language verification: uses langdetect when installed, otherwise strict script + lexical check
-_SCRIPT_RANGES = {
-    "ar": (0x0600, 0x06FF), "fa": (0x0600, 0x06FF), "ur": (0x0600, 0x06FF),
-    "ru": (0x0400, 0x04FF), "bg": (0x0400, 0x04FF), "uk": (0x0400, 0x04FF),
-    "hi": (0x0900, 0x097F), "mr": (0x0900, 0x097F), "ne": (0x0900, 0x097F),
-    "bn": (0x0980, 0x09FF), "pa": (0x0A00, 0x0A7F), "gu": (0x0A80, 0x0AFF),
-    "ta": (0x0B80, 0x0BFF), "te": (0x0C00, 0x0C7F), "kn": (0x0C80, 0x0CFF),
-    "ml": (0x0D00, 0x0D7F), "th": (0x0E00, 0x0E7F), "he": (0x0590, 0x05FF),
-    "el": (0x0370, 0x03FF), "ko": (0xAC00, 0xD7AF), "ja": (0x3040, 0x30FF),
-    "zh-cn": (0x4E00, 0x9FFF), "zh": (0x4E00, 0x9FFF),
-}
-_LATIN_STOPWORDS = {
-    "en": {"the", "and", "of", "to", "in", "is", "that", "for", "with", "this"},
-    "pt": {"de", "que", "em", "para", "com", "uma", "nao", "não", "por", "como", "mais", "dos", "das", "seu", "sua", "são", "você", "também"},
-    "fi": {"ja", "on", "ei", "että", "oli", "kun", "tai", "sen", "myös", "vain", "voi", "ovat", "ole", "hän", "se", "kuin", "mutta", "sekä"},
-    "es": {"de", "la", "que", "el", "en", "los", "del", "las", "por", "con", "para", "una", "como", "más", "pero", "sus"},
-    "fr": {"de", "la", "le", "et", "les", "des", "en", "un", "une", "que", "pour", "dans", "qui", "sur", "pas", "plus", "avec"},
-    "de": {"der", "die", "und", "in", "den", "von", "zu", "das", "mit", "sich", "des", "auf", "für", "ist", "nicht", "ein", "eine"},
-    "it": {"di", "che", "la", "il", "per", "un", "in", "non", "una", "sono", "con", "dei", "del", "anche", "come", "più"},
-    "nl": {"de", "het", "een", "van", "en", "in", "op", "te", "dat", "voor", "met", "zijn", "niet", "ook", "aan"},
-    "sw": {"na", "ya", "wa", "kwa", "ni", "katika", "la", "za", "au", "kama", "lakini", "pia", "hii", "hiyo"},
-    "id": {"yang", "dan", "di", "ke", "dari", "ini", "untuk", "dengan", "pada", "tidak", "juga", "adalah", "atau"},
-    "vi": {"của", "và", "các", "là", "trong", "cho", "không", "được", "với", "một", "những", "người", "có"},
-}
-
-
 def check_response_language(text: str, lang: str) -> bool:
     t = text.strip()
-    if len(t) < 5 or not lang:
+    if not t or not lang:
         return False
-    lang = lang.lower()
-    if _langdetect_detect is not None:
-        try:
-            got = _langdetect_detect(t).lower()
-            return got == lang or got.split("-")[0] == lang.split("-")[0]
-        except Exception:
-            return False
-    letters = [ch for ch in t if ch.isalpha()]
-    if len(letters) < 5:
+    if _langdetect_detect is None or DetectorFactory is None:
+        raise RuntimeError("langdetect is required for strict IFEval language grading")
+    # Re-seed deterministically before each call so grading is order-independent.
+    DetectorFactory.seed = 0
+    try:
+        got = _langdetect_detect(t).lower()
+        target = lang.lower()
+        return got == target or got.split("-")[0] == target.split("-")[0]
+    except Exception:
         return False
-    if lang in _SCRIPT_RANGES:
-        lo, hi = _SCRIPT_RANGES[lang]
-        in_script = sum(1 for ch in letters if lo <= ord(ch) <= hi)
-        if in_script / len(letters) < 0.65:
-            return False
-        if lang == "ur":
-            # Urdu uses distinct Nastaliq/retroflex letters (ٹ ڈ ڑ ں ہ ے) or Urdu function words (ہے، کی، کے، میں، اور، کو)
-            ur_markers = set("ٹڈڑںہےےۓ")
-            ur_words = {"ہے", "ہیں", "کی", "کے", "میں", "اور", "کو", "سے", "کا", "نہیں", "تھا", "تھی"}
-            words = set(re.findall(r"[\u0600-\u06FF]+", t))
-            return any(ch in ur_markers for ch in t) or len(words & ur_words) >= 2
-        if lang == "fa":
-            # Persian function words (است، در، به، از، که، را، با، این، برای، می) and absence of Urdu retroflexes
-            ur_only = set("ٹڈڑںے")
-            if sum(1 for ch in t if ch in ur_only) >= 2:
-                return False
-            fa_words = {"است", "در", "به", "از", "که", "را", "با", "این", "برای", "یک", "های", "شود"}
-            words = set(re.findall(r"[\u0600-\u06FF]+", t))
-            return len(words & fa_words) >= 2
-        return True
-    if lang in _LATIN_STOPWORDS:
-        words = [w.lower() for w in re.findall(r"[^\W\d_]+", t, re.UNICODE)]
-        if len(words) < 3:
-            return False
-        target_hits = sum(1 for w in words if w in _LATIN_STOPWORDS[lang])
-        en_hits = sum(1 for w in words if w in _LATIN_STOPWORDS["en"])
-        if lang != "en" and en_hits > target_hits * 1.2 and en_hits >= 3:
-            return False
-        return target_hits >= max(2, int(len(words) * 0.06))
-    return False
 
 
-def _count_sentences_ifeval(text: str) -> int:
-    # Matches official NLTK sentence boundary behavior closely (abbreviations & decimal numbers preserved)
-    cleaned = re.sub(r"\b(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|St|vs|etc|e\.g|i\.e)\.", lambda m: m.group(0).replace(".", ""), text)
-    cleaned = re.sub(r"(?<=\d)\.(?=\d)", "", cleaned)
-    sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+|\n+", cleaned.strip()) if re.search(r"[A-Za-z0-9]", s)]
-    return len(sents)
+def count_sentences_ifeval(text: str) -> int:
+    t = text.strip()
+    if not t:
+        return 0
+    if _nltk_sent_tokenize is None:
+        raise RuntimeError("nltk (punkt_tab) is required for strict IFEval sentence counting")
+    return len(_nltk_sent_tokenize(t))
 
 
 def check_ifeval_instruction(iid: str, kw: dict, text: str) -> bool:
     t = text.strip()
+    # Reject empty or whitespace-only responses on every strict IFEval constraint.
+    if not t:
+        return False
     if iid == "punctuation:no_comma":
         return "," not in t
     if iid == "change_case:english_lowercase":
@@ -172,12 +133,17 @@ def check_ifeval_instruction(iid: str, kw: dict, text: str) -> bool:
         words = re.findall(r"\w+", t)
         return check_relation(len(words), int(kw.get("num_words", 1)), kw.get("relation", "at least"))
     if iid == "length_constraints:number_sentences":
-        return check_relation(_count_sentences_ifeval(t), int(kw.get("num_sentences", 1)), kw.get("relation", "at least"))
+        return check_relation(count_sentences_ifeval(t), int(kw.get("num_sentences", 1)), kw.get("relation", "at least"))
     if iid == "length_constraints:number_paragraphs":
-        paras = [p.strip() for p in t.split("***") if p.strip()]
-        if len(paras) == 1 and "***" not in t:
-            paras = [p.strip() for p in re.split(r"\n\s*\n", t) if p.strip()]
-        return len(paras) == int(kw.get("num_paragraphs", 1))
+        # Exact Google IFEval ParagraphChecker: paragraphs separated by *** divider.
+        target_p = int(kw.get("num_paragraphs", 1))
+        parts = re.split(r"\s?\*\*\*\s?", t)
+        non_empty = [p for p in parts if p.strip()]
+        if target_p > 1 and "***" not in t:
+            return False
+        if len(parts) != target_p:
+            return False
+        return len(non_empty) == target_p
     if iid == "length_constraints:nth_paragraph_first_word":
         paras = [p.strip() for p in re.split(r"\n\s*\n", t) if p.strip()]
         num_p = kw.get("num_paragraphs")
@@ -266,13 +232,23 @@ def decode_lcb_tests(row: dict):
     return pub + priv
 
 
-_LCB_STDIN_HARNESS = r"""
-import io, json, sys, traceback
+_RLIMIT_PRELUDE = r"""
+import resource
+try:
+    resource.setrlimit(resource.RLIMIT_CPU, (8, 8))
+    resource.setrlimit(resource.RLIMIT_FSIZE, (1024 * 1024, 1024 * 1024))
+    resource.setrlimit(resource.RLIMIT_AS, (768 * 1024 * 1024, 768 * 1024 * 1024))
+except Exception:
+    pass
+"""
+
+_LCB_STDIN_HARNESS = _RLIMIT_PRELUDE + r"""
+import io, json, sys
 payload = json.loads(sys.stdin.read())
 code = payload["code"]
 tests = payload["tests"]
 compiled = compile(code, "<solution>", "exec")
-for idx, tc in enumerate(tests):
+for tc in tests:
     old_in, old_out = sys.stdin, sys.stdout
     sys.stdin = io.StringIO(str(tc.get("input", "")))
     buf = io.StringIO()
@@ -299,7 +275,7 @@ for idx, tc in enumerate(tests):
 sys.exit(0)
 """
 
-_LCB_FUNC_HARNESS = r"""
+_LCB_FUNC_HARNESS = _RLIMIT_PRELUDE + r"""
 import collections, functools, heapq, itertools, json, math, re, sys, typing
 from typing import *
 payload = json.loads(sys.stdin.read())
@@ -337,7 +313,7 @@ sys.exit(0)
 
 def check_livecodebench(row: dict, code: str) -> bool:
     tests = decode_lcb_tests(row)
-    if not tests:
+    if not tests or not code.strip():
         return False
     ttype = tests[0].get("testtype", "stdin")
     meta = row.get("metadata") or "{}"
@@ -355,17 +331,20 @@ def check_livecodebench(row: dict, code: str) -> bool:
     else:
         payload = json.dumps({"code": code, "tests": tests})
         harness = _LCB_STDIN_HARNESS
-    try:
-        res = subprocess.run(
-            [sys.executable, "-c", harness],
-            input=payload,
-            capture_output=True,
-            text=True,
-            timeout=12,
-        )
-        return res.returncode == 0
-    except Exception:
-        return False
+    with tempfile.TemporaryDirectory(prefix="fuego_lcb_") as tmpdir:
+        try:
+            res = subprocess.run(
+                [sys.executable, "-I", "-c", harness],
+                input=payload,
+                capture_output=True,
+                text=True,
+                cwd=tmpdir,
+                env={"PATH": "/usr/bin:/bin", "PYTHONNOUSERSITE": "1"},
+                timeout=12,
+            )
+            return res.returncode == 0
+        except Exception:
+            return False
 
 
 def verify_task_ids_digest(suite_name: str, rows: list, protocol: dict) -> str:
@@ -389,6 +368,32 @@ def verify_task_ids_digest(suite_name: str, rows: list, protocol: dict) -> str:
     return digest
 
 
+def enforce_protocol(protocol: dict, args):
+    # 1. Verify exact harness digest
+    self_sha = hashlib.sha256(Path(__file__).resolve().read_bytes()).hexdigest()
+    expected_sha = protocol.get("harness_sha256", "")
+    if self_sha != expected_sha:
+        raise RuntimeError(f"harness_sha256 mismatch: got {self_sha}, protocol requires {expected_sha}")
+    # 2. Verify pinned grading dependencies
+    if langdetect is None or nltk is None:
+        raise RuntimeError("Protocol mode requires pinned langdetect and nltk packages")
+    # 3. Enforce decoding parameters
+    dec = protocol["decoding"]
+    if args.reasoning_effort != dec["reasoning_effort"]:
+        raise RuntimeError(f"reasoning_effort {args.reasoning_effort!r} != protocol {dec['reasoning_effort']!r}")
+    if args.temperature != dec["temperature"]:
+        raise RuntimeError(f"temperature {args.temperature} != protocol {dec['temperature']}")
+    # 4. Enforce full suite counts when all suites are required
+    for s_key, flag_val in [
+        ("mmlu_pro", args.mmlu_pro),
+        ("gpqa", args.gpqa),
+        ("livecodebench", args.livecodebench),
+        ("ifeval", args.ifeval),
+    ]:
+        if flag_val != protocol["suites"][s_key]["total"]:
+            raise RuntimeError(f"Protocol mode requires {s_key}={protocol['suites'][s_key]['total']}, got {flag_val}")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", default="http://127.0.0.1:18080")
@@ -400,10 +405,12 @@ def main():
     ap.add_argument("--ifeval", type=int, default=0)
     ap.add_argument("--livecodebench", type=int, default=0)
     ap.add_argument("--max-tokens", type=int, default=512)
+    ap.add_argument("--temperature", type=float, default=0.0)
     ap.add_argument("--reasoning-effort", default="none")
     ap.add_argument("--topology", default=None)
     ap.add_argument("--weights-revision", default=None)
     ap.add_argument("--quantization", default=None)
+    ap.add_argument("--merge-diagnostic", default=None, help="Optional eval_fuego.py JSON to preserve diagnostic + parity fields")
     ap.add_argument("--label", default="broad")
     ap.add_argument("--out", default=None)
     args = ap.parse_args()
@@ -415,6 +422,14 @@ def main():
         raw_p = p.read_bytes()
         protocol_sha256 = hashlib.sha256(raw_p).hexdigest()
         protocol = json.loads(raw_p.decode("utf-8"))
+        enforce_protocol(protocol, args)
+
+    max_tok_map = protocol["decoding"]["max_tokens"] if protocol else {
+        "mmlu_pro": args.max_tokens,
+        "gpqa": args.max_tokens,
+        "livecodebench": max(args.max_tokens, 768),
+        "ifeval": args.max_tokens,
+    }
 
     model = args.model or detect_model(args.url)
     mode_name = ""
@@ -431,14 +446,14 @@ def main():
                 {"role": "system", "content": "Solve concisely and end with your final choice as \\boxed{A}, \\boxed{B}, \\boxed{C}, or \\boxed{D}."},
                 {"role": "user", "content": r["problem"]},
             ]
-            resp = post_chat(args.url, model, msgs, max_tokens=args.max_tokens, reasoning_effort=args.reasoning_effort)
+            resp = post_chat(args.url, model, msgs, max_tokens=max_tok_map["gpqa"], temperature=args.temperature, reasoning_effort=args.reasoning_effort)
             mode_name = resp.get("timings", {}).get("mode", mode_name)
             ans = resp["choices"][0]["message"].get("content") or ""
             gold = extract_choice(r["solution"], "ABCD")
             pred = extract_choice(ans, "ABCD")
             if pred == gold and gold:
                 ok += 1
-            if (i + 1) % 10 == 0 or i == 0:
+            if (i + 1) % 15 == 0 or i == 0:
                 print(f"[{args.label}] GPQA {i+1}/{len(rows)}: acc={ok}/{i+1}", flush=True)
         scores["gpqa"] = [ok, len(rows)]
 
@@ -454,14 +469,14 @@ def main():
                 {"role": "system", "content": "Choose the single correct option letter. End with \\boxed{LETTER}."},
                 {"role": "user", "content": f"{r['question']}\n\n{opts}"},
             ]
-            resp = post_chat(args.url, model, msgs, max_tokens=args.max_tokens, reasoning_effort=args.reasoning_effort)
+            resp = post_chat(args.url, model, msgs, max_tokens=max_tok_map["mmlu_pro"], temperature=args.temperature, reasoning_effort=args.reasoning_effort)
             mode_name = resp.get("timings", {}).get("mode", mode_name)
             ans = resp["choices"][0]["message"].get("content") or ""
             gold = str(r["answer"]).strip().upper()
             pred = extract_choice(ans, letters[: len(r["options"])])
             if pred == gold and gold:
                 ok += 1
-            if (i + 1) % 10 == 0 or i == 0:
+            if (i + 1) % 15 == 0 or i == 0:
                 print(f"[{args.label}] MMLU-Pro {i+1}/{len(rows)}: acc={ok}/{i+1}", flush=True)
         scores["mmlu_pro"] = [ok, len(rows)]
 
@@ -472,7 +487,7 @@ def main():
         ok = 0
         for i, r in enumerate(rows):
             msgs = [{"role": "user", "content": r["prompt"]}]
-            resp = post_chat(args.url, model, msgs, max_tokens=args.max_tokens, reasoning_effort=args.reasoning_effort)
+            resp = post_chat(args.url, model, msgs, max_tokens=max_tok_map["ifeval"], temperature=args.temperature, reasoning_effort=args.reasoning_effort)
             mode_name = resp.get("timings", {}).get("mode", mode_name)
             ans = resp["choices"][0]["message"].get("content") or ""
             all_ok = True
@@ -482,7 +497,7 @@ def main():
                     break
             if all_ok:
                 ok += 1
-            if (i + 1) % 10 == 0 or i == 0:
+            if (i + 1) % 15 == 0 or i == 0:
                 print(f"[{args.label}] IFEval {i+1}/{len(rows)}: strict_prompt={ok}/{i+1}", flush=True)
         scores["ifeval"] = [ok, len(rows)]
 
@@ -500,19 +515,31 @@ def main():
                 sys_msg = "Write a complete, standalone Python 3 solution reading from stdin and writing to stdout. Output ONLY the code inside a ```python``` block."
                 user_msg = r["question_content"]
             msgs = [{"role": "system", "content": sys_msg}, {"role": "user", "content": user_msg}]
-            resp = post_chat(args.url, model, msgs, max_tokens=max(args.max_tokens, 768), reasoning_effort=args.reasoning_effort)
+            resp = post_chat(args.url, model, msgs, max_tokens=max_tok_map["livecodebench"], temperature=args.temperature, reasoning_effort=args.reasoning_effort)
             mode_name = resp.get("timings", {}).get("mode", mode_name)
             ans = resp["choices"][0]["message"].get("content") or ""
             code = extract_python_block(ans)
             if check_livecodebench(r, code):
                 ok += 1
-            if (i + 1) % 10 == 0 or i == 0:
+            if (i + 1) % 15 == 0 or i == 0:
                 print(f"[{args.label}] LiveCodeBench {i+1}/{len(rows)}: pass@1={ok}/{i+1}", flush=True)
         scores["livecodebench"] = [ok, len(rows)]
 
     summary = {"label": args.label, "model": model, "mode": mode_name, "scores": scores, "task_ids_sha256": digests}
     if args.topology:
         summary["topology"] = args.topology
+    if args.merge_diagnostic:
+        diag = json.loads(Path(args.merge_diagnostic).read_text(encoding="utf-8"))
+        for k in (
+            "gsm8k_correct", "gsm8k_total", "humaneval_pass", "humaneval_total",
+            "exact_match_ar", "parity_matched", "parity_total",
+        ):
+            if k in diag:
+                summary[k] = diag[k]
+        if "gsm8k_correct" in diag and "gsm8k_total" in diag:
+            summary["scores"]["gsm8k"] = [diag["gsm8k_correct"], diag["gsm8k_total"]]
+        if "humaneval_pass" in diag and "humaneval_total" in diag:
+            summary["scores"]["humaneval"] = [diag["humaneval_pass"], diag["humaneval_total"]]
     if protocol_sha256 and args.weights_revision and args.quantization:
         summary["index_v1"] = {
             "protocol_sha256": protocol_sha256,
