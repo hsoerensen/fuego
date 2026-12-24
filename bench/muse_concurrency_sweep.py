@@ -230,6 +230,7 @@ def main():
     _ = sse_chat(args.url, model, [{"role": "user", "content": "Say ready in one word."}], max_tokens=8)
 
     harness_sha = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    helper_sha = hashlib.sha256((Path(__file__).resolve().parent / "muse_context_sweep.py").read_bytes()).hexdigest()
     sizes_list = [s.strip() for s in args.sizes.split(",") if s.strip()]
     l1_map = {}
     anchor_sha = None
@@ -249,6 +250,7 @@ def main():
         "max_seq": args.max_seq,
         "max_concurrent_slots": args.max_concurrent_slots,
         "harness_sha256": harness_sha,
+        "helper_sha256": helper_sha,
     }
     ckpt_path = Path(args.checkpoint) if args.checkpoint else None
     ckpt = load_or_init_checkpoint(ckpt_path, ckpt_meta)
