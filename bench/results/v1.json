@@ -1,0 +1,245 @@
+{
+  "version": 1,
+  "status": {
+    "muse1": "tuning",
+    "muse2": "tuning",
+    "muse4": "ready",
+    "deep4-switch": "tuning",
+    "deep4-ring": "tuning"
+  },
+  "references": {
+    "muse": {
+      "model_card": {
+        "label": "meta-models/Muse-Glimmer-1.5-30B-NVFP4",
+        "url": "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4"
+      },
+      "drafter_card": {
+        "label": "meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant",
+        "url": "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant"
+      },
+      "harness": {
+        "speed": "scripts/bench_specsched.py",
+        "quality": "scripts/eval_fuego.py"
+      }
+    },
+    "deep": {
+      "model_card": {
+        "label": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+        "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214"
+      },
+      "harness": {
+        "speed": "bench/ds1214_head_to_head.py",
+        "quality": "scripts/eval_fuego.py"
+      }
+    }
+  },
+  "speed": {
+    "muse1": {
+      "model": "muse",
+      "sparks": 1,
+      "topology": "local",
+      "source": {
+        "kind": "engine-report",
+        "sha256": "79168692a849ba10404a31a7e7304f73478550e245023a12b8584f7c0ce8d4df",
+        "revision": "02bd2f4ddab14a36d6504a23f3044b7bc23a98ec",
+        "measured_at": "2026-12-23T16:03:00Z"
+      },
+      "exact": true,
+      "decode": {
+        "coding": 122.0
+      },
+      "prefill": {
+        "4096": {
+          "tokens": 4096,
+          "tps": 1526.0
+        }
+      }
+    },
+    "muse2": {
+      "model": "muse",
+      "sparks": 2,
+      "topology": "unspecified",
+      "source": {
+        "kind": "engine-report",
+        "sha256": "79168692a849ba10404a31a7e7304f73478550e245023a12b8584f7c0ce8d4df",
+        "revision": "02bd2f4ddab14a36d6504a23f3044b7bc23a98ec",
+        "measured_at": "2026-12-23T16:03:00Z"
+      },
+      "exact": true,
+      "decode": {
+        "coding": 171.2
+      },
+      "prefill": {
+        "4096": {
+          "tokens": 4096,
+          "tps": 1944.0
+        }
+      }
+    },
+    "muse4": {
+      "model": "muse",
+      "sparks": 4,
+      "topology": "switch",
+      "source": {
+        "kind": "engine-report",
+        "sha256": "79168692a849ba10404a31a7e7304f73478550e245023a12b8584f7c0ce8d4df",
+        "revision": "02bd2f4ddab14a36d6504a23f3044b7bc23a98ec",
+        "measured_at": "2026-12-23T16:03:00Z"
+      },
+      "exact": true,
+      "decode": {
+        "coding": 252.7
+      },
+      "prefill": {
+        "4096": {
+          "tokens": 4096,
+          "tps": 1981.0
+        }
+      }
+    },
+    "deep4-switch": {
+      "model": "deep",
+      "sparks": 4,
+      "topology": "switch",
+      "source": {
+        "kind": "sse",
+        "sha256": "53a8d183bcdafd490e45d3433b96e6b8882d6dc214c07bc8dce25ee796c433c3",
+        "artifact": "bench/results/runs/deep4-switch/speed.json",
+        "measured_at": "2026-12-24T14:58:00Z"
+      },
+      "decode": {
+        "code_python": 110.6,
+        "code_rust": 118.77,
+        "chat_tech": 70.92,
+        "json_struct": 130.02,
+        "agentic_edit": 80.07
+      },
+      "prefill": {
+        "512": {
+          "tokens": 562,
+          "tps": 2068.0
+        },
+        "1024": {
+          "tokens": 1091,
+          "tps": 3162.7
+        },
+        "2048": {
+          "tokens": 2147,
+          "tps": 4359.0
+        },
+        "4096": {
+          "tokens": 4259,
+          "tps": 5251.5
+        }
+      },
+      "concurrency": {
+        "1": {
+          "aggregate": 124.16,
+          "ttft_ms": 93.5
+        },
+        "4": {
+          "aggregate": 123.37,
+          "ttft_ms": 156.7
+        },
+        "8": {
+          "aggregate": 179.79,
+          "ttft_ms": 211.1
+        },
+        "12": {
+          "aggregate": 215.87,
+          "ttft_ms": 265.4
+        },
+        "16": {
+          "aggregate": 251.81,
+          "ttft_ms": 280.7
+        }
+      },
+      "prefix_ms": 118.09,
+      "prefix_gain": 2.83
+    },
+    "deep4-ring": {
+      "model": "deep",
+      "sparks": 4,
+      "topology": "ring",
+      "source": {
+        "kind": "sse",
+        "sha256": "4094120a6db47d3c7dbb8556530ba3c5e00f9d47aa5e6303ef3dc404bb672720",
+        "artifact": "bench/results/runs/deep4-ring/speed.json",
+        "measured_at": "2026-12-24T07:31:00Z"
+      },
+      "decode": {
+        "code_python": 103.6,
+        "code_rust": 83.89,
+        "chat_tech": 71.74,
+        "json_struct": 132.16,
+        "agentic_edit": 118.96
+      },
+      "prefill": {
+        "512": {
+          "tokens": 560,
+          "tps": 1558.7
+        },
+        "1024": {
+          "tokens": 1089,
+          "tps": 1089.2
+        },
+        "2048": {
+          "tokens": 2145,
+          "tps": 1331.5
+        },
+        "4096": {
+          "tokens": 4257,
+          "tps": 4632.5
+        }
+      },
+      "concurrency": {
+        "1": {
+          "aggregate": 114.41,
+          "ttft_ms": 98.9
+        },
+        "4": {
+          "aggregate": 111.32,
+          "ttft_ms": 163.9
+        },
+        "8": {
+          "aggregate": 159.02,
+          "ttft_ms": 220.2
+        },
+        "12": {
+          "aggregate": 221.21,
+          "ttft_ms": 246.8
+        },
+        "16": {
+          "aggregate": 239.0,
+          "ttft_ms": 314.0
+        }
+      },
+      "prefix_ms": 106.84,
+      "prefix_gain": 3.75
+    }
+  },
+  "quality": {
+    "muse4": {
+      "model": "muse",
+      "sparks": 4,
+      "topology": "switch",
+      "source": {
+        "kind": "engine-report",
+        "sha256": "79168692a849ba10404a31a7e7304f73478550e245023a12b8584f7c0ce8d4df",
+        "revision": "02bd2f4ddab14a36d6504a23f3044b7bc23a98ec",
+        "measured_at": "2026-12-23T16:03:00Z"
+      },
+      "exact_match_ar": true,
+      "scores": {
+        "gsm8k": [
+          39,
+          40
+        ],
+        "humaneval": [
+          20,
+          20
+        ]
+      }
+    }
+  }
+}
