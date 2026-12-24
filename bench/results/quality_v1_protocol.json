@@ -1,0 +1,87 @@
+{
+  "version": 1,
+  "protocol_id": "fuego-quality-v1",
+  "scoring": {
+    "method": "equal_weight_macro_average",
+    "scale": 100,
+    "require_all_suites": true,
+    "weights": {
+      "mmlu_pro": 0.25,
+      "gpqa": 0.25,
+      "livecodebench": 0.25,
+      "ifeval": 0.25
+    }
+  },
+  "decoding": {
+    "temperature": 0.0,
+    "top_p": 1.0,
+    "reasoning_effort": "none",
+    "use_spec": true,
+    "exact_match_ar_required": true,
+    "max_tokens": {
+      "mmlu_pro": 512,
+      "gpqa": 512,
+      "livecodebench": 768,
+      "ifeval": 512
+    }
+  },
+  "harness": "scripts/eval_broad.py",
+  "suites": {
+    "mmlu_pro": {
+      "category": "Knowledge",
+      "dataset": "TIGER-Lab/MMLU-Pro",
+      "dataset_url": "https://huggingface.co/datasets/TIGER-Lab/MMLU-Pro",
+      "dataset_revision": "b189ec765aa7ed75c8acfea42df31fdae71f97be",
+      "split": "test",
+      "selection": "first_60_deterministic",
+      "total": 60,
+      "metric": "accuracy",
+      "task_ids_sha256": "7b8af2e1d87a6d7aed594242ffb2e58b9cc76e54d069f20b919bd1cb89da7293"
+    },
+    "gpqa": {
+      "category": "Reasoning",
+      "dataset": "fingertap/GPQA-Diamond",
+      "dataset_url": "https://huggingface.co/datasets/fingertap/GPQA-Diamond",
+      "dataset_revision": "68be7564497676e07a77a042fdb587deb88c51c3",
+      "split": "test",
+      "selection": "first_60_deterministic",
+      "total": 60,
+      "metric": "accuracy",
+      "task_ids_sha256": "38e3e106764f5f7d8a534450704b8d5b27b59ef7d9f0e9bb4e38ec10988d1cbb"
+    },
+    "livecodebench": {
+      "category": "Coding",
+      "dataset": "livecodebench/code_generation_lite",
+      "dataset_url": "https://huggingface.co/datasets/livecodebench/code_generation_lite",
+      "dataset_revision": "0fe84c3912ea0c4d4a78037083943e8f0c4dd505",
+      "split": "test6",
+      "selection": "first_60_deterministic",
+      "total": 60,
+      "metric": "pass@1",
+      "task_ids_sha256": "9fe67f7234452eaa43909933c96444e01f23590e7919c6e532533f87f230ced1"
+    },
+    "ifeval": {
+      "category": "Instruction Following",
+      "dataset": "google/IFEval",
+      "dataset_url": "https://huggingface.co/datasets/google/IFEval",
+      "dataset_revision": "966cd89545d6b6acfd7638bc708b98261ca58e84",
+      "split": "train",
+      "selection": "first_60_deterministic",
+      "total": 60,
+      "metric": "strict_prompt_accuracy",
+      "task_ids_sha256": "259959b14bc0af606ffea7f809d088aac6db7e715e99662d4cdddcaa5bf791cd"
+    }
+  },
+  "diagnostics": {
+    "gsm8k": {
+      "total": 40,
+      "metric": "accuracy",
+      "harness": "scripts/eval_fuego.py"
+    },
+    "humaneval": {
+      "total": 20,
+      "metric": "pass@1",
+      "harness": "scripts/eval_fuego.py"
+    }
+  }
+}
