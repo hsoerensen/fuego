@@ -68,6 +68,15 @@ Run Stages 1-3 for every solo `"ready"` release (plus Stage 4 for shared-use con
   - Retain all tested qualifying levels including the decline; omit higher unattempted levels after a hard `capacity_exceeded` or `safety_limit` stop.
   - Include top-level `max_concurrent_slots` (for transparent queue disclosure) and per-size `stop_reason` (`"decline" | "capacity_exceeded" | "safety_limit"`), `peak_concurrency`, and `peak_confirmed` (`false` on `safety_limit`).
   - Publish only completed sweeps, never partial levels.
+- **Productive Concurrency & Speed Score v1 Derived Rule** (computed by the website directly from raw sweep artifacts; no extra artifact fields required):
+  - Per input size, let `solo_ttft_median` be the unrounded median of the 3 fresh solo `ttft_ms` trials from Stage 3 `context_sweep`.
+  - For each completed level `c` (including solo `c = 1`), pool all requests across the 3 final repeats (`3 * c` requests, including queueing in `ttft_ms`).
+  - Level `c` **qualifies** iff BOTH hold (unrounded comparisons):
+    1. Arithmetic mean of per-request `decode_tps` is strictly `> 10.0`.
+    2. At least `90%` of pooled requests satisfy `ttft_ms <= 2.0 * solo_ttft_median`.
+  - **Peak usable throughput (`35%` weight)**: highest median total tok/s among qualifying levels (ties broken to fewer agents); that same level's pooled arithmetic mean `ttft_ms` supplies the **loaded wait (`10%` weight)** input.
+  - **Productive agent capacity (`10%` weight)**: independently, the largest qualifying measured count `n` (no hard cap at 16) scores `20 * log2(n)` for `1 <= n <= 16`, and `100 - 320 / n` for `n > 16`.
+  - Preserve all measured unqualified levels in the artifact (never omit them). Do not compute a score when sweeps are unmeasured or zero levels qualify; mark safety-limited sweeps as best observed rather than confirmed peak.
 
 ---
 
