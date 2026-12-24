@@ -703,7 +703,12 @@ static void launch_nvfp4_seg_internal(
     const uint8_t* W, const __nv_fp8_e4m3* S, const SegDesc& seg,
     const __nv_bfloat16* X, int M, int K, int T, cudaStream_t stream
 ) {
-    if (T == 1) {
+    static int s_fast_t1_gemv = -1;
+    if (s_fast_t1_gemv < 0) {
+        const char* e = getenv("FUEGO_MUSE_FAST_T1_GEMV");
+        s_fast_t1_gemv = (e && e[0] == '1') ? 1 : 0;
+    }
+    if (T == 1 && s_fast_t1_gemv) {
         int blocks = (M + 7) / 8;
         nvfp4_w4a16_gemv_t1_seg_kernel<<<blocks, 256, 0, stream>>>(W, S, seg, X, M, K);
         return;
