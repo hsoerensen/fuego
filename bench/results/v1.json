@@ -332,13 +332,29 @@
       "topology": "local",
       "source": {
         "kind": "eval",
-        "sha256": "855be33e3322ab2231a44590c1a280df862603edb4ad9e9eb116475c9166e860",
+        "sha256": "6706f1b6d5f4ee6b1535c2af102eb24e0d3d8f8a00a6449fc4449d64a2f50c83",
+        "revision": "84e1536f7ac36b5fcf2739fa78116143b8d37e3e",
         "artifact": "bench/results/runs/muse1/eval.json",
-        "measured_at": "2026-12-24T16:45:00Z",
-        "revision": "84e1536f7ac36b5fcf2739fa78116143b8d37e3e"
+        "measured_at": "2026-12-24T18:23:00Z"
       },
       "exact_match_ar": true,
       "scores": {
+        "gpqa": [
+          35,
+          60
+        ],
+        "mmlu_pro": [
+          38,
+          60
+        ],
+        "ifeval": [
+          45,
+          60
+        ],
+        "livecodebench": [
+          32,
+          60
+        ],
         "gsm8k": [
           39,
           40
@@ -347,6 +363,11 @@
           20,
           20
         ]
+      },
+      "index_v1": {
+        "protocol_sha256": "4348240469357cc5c931d14f881af06a4b3e6640c7cce7c7f09063c836c34ff0",
+        "weights_revision": "10be8b0abc62ea899ac715f7d9ad29517b203604",
+        "quantization": "NVFP4"
       }
     },
     "muse2": {
