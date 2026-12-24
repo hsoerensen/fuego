@@ -1440,29 +1440,22 @@ impl DeepSeekV41Runner {
         {
             let layer = &self.layers[idx];
             unsafe {
-            fuego_launch_ds_mhc_mix_sinkhorn_bf16(
+            fuego_launch_ds_mhc_mix_and_pre_norm_bf16(
                 self.scratch.h_stream.ptr,
                 layer.hc_attn_fn.ptr,
                 layer.hc_attn_scale.ptr as *const f32,
                 layer.hc_attn_base.ptr as *const f32,
+                self.scratch.pre_mix.ptr as *const f32,
+                layer.attn_norm.ptr,
                 self.scratch.pre_mix_next.ptr as *mut f32,
                 self.scratch.post_mix.ptr as *mut f32,
                 self.scratch.comb_mix.ptr as *mut f32,
-                t as i32,
-                hc_dim,
-                hc_iters,
-                norm_eps,
-                hc_eps,
-                stream,
-            );
-            fuego_launch_ds_mhc_pre_norm(
-                self.scratch.h_stream.ptr,
-                self.scratch.pre_mix.ptr as *const f32,
-                layer.attn_norm.ptr,
                 self.scratch.x_norm.ptr,
                 t as i32,
                 h_dim as i32,
+                hc_iters,
                 norm_eps,
+                hc_eps,
                 stream,
             );
             }
@@ -2700,29 +2693,22 @@ impl DeepSeekV41Runner {
         {
             let layer = &self.layers[idx];
             unsafe {
-                fuego_launch_ds_mhc_mix_sinkhorn_bf16(
+                fuego_launch_ds_mhc_mix_and_pre_norm_bf16(
                     self.scratch.h_stream_alt.ptr,
                     layer.hc_ffn_fn.ptr,
                     layer.hc_ffn_scale.ptr as *const f32,
                     layer.hc_ffn_base.ptr as *const f32,
+                    self.scratch.pre_mix_next.ptr as *const f32,
+                    layer.ffn_norm.ptr,
                     self.scratch.pre_mix.ptr as *mut f32, // next layer's pre_mix!
                     self.scratch.post_mix.ptr as *mut f32,
                     self.scratch.comb_mix.ptr as *mut f32,
-                    t as i32,
-                    hc_dim,
-                    hc_iters,
-                    norm_eps,
-                    hc_eps,
-                    stream,
-                );
-                fuego_launch_ds_mhc_pre_norm(
-                    self.scratch.h_stream_alt.ptr,
-                    self.scratch.pre_mix_next.ptr as *const f32,
-                    layer.ffn_norm.ptr,
                     self.scratch.x_norm.ptr,
                     t as i32,
                     h_dim as i32,
+                    hc_iters,
                     norm_eps,
+                    hc_eps,
                     stream,
                 );
             }
@@ -4129,14 +4115,14 @@ impl DeepSeekV41Runner {
             {
                 let layer = &self.layers[idx];
                 unsafe {
-                    fuego_launch_ds_mhc_mix_sinkhorn_bf16(
-                        self.scratch.h_stream.ptr, layer.hc_attn_fn.ptr,
-                        layer.hc_attn_scale.ptr as *const f32, layer.hc_attn_base.ptr as *const f32,
-                        self.scratch.pre_mix_next.ptr as *mut f32, self.scratch.post_mix.ptr as *mut f32,
-                        self.scratch.comb_mix.ptr as *mut f32,
-                        t as i32, hc_dim, hc_iters, norm_eps, hc_eps, stream,
-                    );
                     if use_f16_path {
+                        fuego_launch_ds_mhc_mix_sinkhorn_bf16(
+                            self.scratch.h_stream.ptr, layer.hc_attn_fn.ptr,
+                            layer.hc_attn_scale.ptr as *const f32, layer.hc_attn_base.ptr as *const f32,
+                            self.scratch.pre_mix_next.ptr as *mut f32, self.scratch.post_mix.ptr as *mut f32,
+                            self.scratch.comb_mix.ptr as *mut f32,
+                            t as i32, hc_dim, hc_iters, norm_eps, hc_eps, stream,
+                        );
                         fuego_launch_ds_mhc_pre_norm_dual(
                             self.scratch.h_stream.ptr, self.scratch.pre_mix.ptr as *const f32,
                             layer.attn_norm.ptr, self.scratch.x_norm.ptr, self.scratch.x_norm_f16.ptr,
@@ -4153,10 +4139,13 @@ impl DeepSeekV41Runner {
                         );
                         layer.wq_b.gemm_f16in(self.scratch.qr.ptr, self.scratch.q.ptr, t, stream);
                     } else {
-                        fuego_launch_ds_mhc_pre_norm(
-                            self.scratch.h_stream.ptr, self.scratch.pre_mix.ptr as *const f32,
-                            layer.attn_norm.ptr, self.scratch.x_norm.ptr,
-                            t as i32, h_dim as i32, norm_eps, stream,
+                        fuego_launch_ds_mhc_mix_and_pre_norm_bf16(
+                            self.scratch.h_stream.ptr, layer.hc_attn_fn.ptr,
+                            layer.hc_attn_scale.ptr as *const f32, layer.hc_attn_base.ptr as *const f32,
+                            self.scratch.pre_mix.ptr as *const f32, layer.attn_norm.ptr,
+                            self.scratch.pre_mix_next.ptr as *mut f32, self.scratch.post_mix.ptr as *mut f32,
+                            self.scratch.comb_mix.ptr as *mut f32, self.scratch.x_norm.ptr,
+                            t as i32, h_dim as i32, hc_iters, norm_eps, hc_eps, stream,
                         );
                         layer.wq_a.gemm(self.scratch.x_norm.ptr, self.scratch.qr.ptr, t, stream);
                         layer.wkv.gemm(self.scratch.x_norm.ptr, self.scratch.kv_cur.ptr, t, stream);
@@ -4325,9 +4314,9 @@ impl DeepSeekV41Runner {
                 }
             }
 
-            // 5. Attn RDMA + Post Combine
+            // 5. Attn RDMA + Post Combine (FP8 Reduce-Scatter + AllGather for T > 24 cuts RDMA 4x!)
             if self.layout.tp_size == 4 && self.rdma.is_some() {
-                if t <= 256 {
+                if t <= 24 {
                     let (rx1, rx2, rx3) = crate::tp::uma_allreduce_4_exchange(
                         self.rdma.as_mut().unwrap(), self.scratch.sub_out.ptr, 0, t * h_dim, stream,
                     );
@@ -4362,24 +4351,27 @@ impl DeepSeekV41Runner {
             {
                 let layer = &self.layers[idx];
                 unsafe {
-                    fuego_launch_ds_mhc_mix_sinkhorn_bf16(
-                        self.scratch.h_stream_alt.ptr, layer.hc_ffn_fn.ptr,
-                        layer.hc_ffn_scale.ptr as *const f32, layer.hc_ffn_base.ptr as *const f32,
-                        self.scratch.pre_mix.ptr as *mut f32, self.scratch.post_mix.ptr as *mut f32,
-                        self.scratch.comb_mix.ptr as *mut f32,
-                        t as i32, hc_dim, hc_iters, norm_eps, hc_eps, stream,
-                    );
                     if use_f16_moe {
+                        fuego_launch_ds_mhc_mix_sinkhorn_bf16(
+                            self.scratch.h_stream_alt.ptr, layer.hc_ffn_fn.ptr,
+                            layer.hc_ffn_scale.ptr as *const f32, layer.hc_ffn_base.ptr as *const f32,
+                            self.scratch.pre_mix.ptr as *mut f32, self.scratch.post_mix.ptr as *mut f32,
+                            self.scratch.comb_mix.ptr as *mut f32,
+                            t as i32, hc_dim, hc_iters, norm_eps, hc_eps, stream,
+                        );
                         fuego_launch_ds_mhc_pre_norm_dual(
                             self.scratch.h_stream_alt.ptr, self.scratch.pre_mix_next.ptr as *const f32,
                             layer.ffn_norm.ptr, self.scratch.x_norm.ptr, self.scratch.x_norm_f16.ptr,
                             t as i32, h_dim as i32, norm_eps, stream,
                         );
                     } else {
-                        fuego_launch_ds_mhc_pre_norm(
-                            self.scratch.h_stream_alt.ptr, self.scratch.pre_mix_next.ptr as *const f32,
-                            layer.ffn_norm.ptr, self.scratch.x_norm.ptr,
-                            t as i32, h_dim as i32, norm_eps, stream,
+                        fuego_launch_ds_mhc_mix_and_pre_norm_bf16(
+                            self.scratch.h_stream_alt.ptr, layer.hc_ffn_fn.ptr,
+                            layer.hc_ffn_scale.ptr as *const f32, layer.hc_ffn_base.ptr as *const f32,
+                            self.scratch.pre_mix_next.ptr as *const f32, layer.ffn_norm.ptr,
+                            self.scratch.pre_mix.ptr as *mut f32, self.scratch.post_mix.ptr as *mut f32,
+                            self.scratch.comb_mix.ptr as *mut f32, self.scratch.x_norm.ptr,
+                            t as i32, h_dim as i32, hc_iters, norm_eps, hc_eps, stream,
                         );
                     }
                     fuego_launch_ds_bf16_linear(
@@ -4429,7 +4421,7 @@ impl DeepSeekV41Runner {
 
             // 7. FFN RDMA + Post Combine
             if self.layout.tp_size == 4 && self.rdma.is_some() {
-                if t <= 256 {
+                if t <= 24 {
                     let (frx1, frx2, frx3) = crate::tp::uma_allreduce_4_exchange(
                         self.rdma.as_mut().unwrap(), self.scratch.sub_out.ptr, 2, t * h_dim, stream,
                     );
@@ -5323,11 +5315,34 @@ impl DSparkDrafter {
         cos_win: *const f32,
         sin_win: *const f32,
         scratch: &mut DsScratch,
-        mut rdma: Option<&mut RdmaGroup>,
+        rdma: Option<&mut RdmaGroup>,
         stream: CudaStream,
     ) -> (Vec<u32>, Vec<f32>) {
-        let bs = self.run_dspark_backbone_and_logits(
+        self.draft_block_greedy_deferred(
             last_token_id, main_hidden_ptr, 0, start_pos, embed_w, head_w,
+            cos_win, sin_win, scratch, rdma, stream, -1e9,
+        )
+    }
+
+    /// Deferred single-`main_proj` linear DSpark draft step with early confidence-gated Markov stop!
+    #[allow(clippy::too_many_arguments)]
+    pub fn draft_block_greedy_deferred(
+        &mut self,
+        last_token_id: u32,
+        main_hidden_ptr: *const c_void, // [pending_prev_n + 1, 15360] BF16
+        pending_prev_n: usize,
+        start_pos: usize,
+        embed_w: &DeviceBuf,
+        head_w: &DeviceBuf,
+        cos_win: *const f32,
+        sin_win: *const f32,
+        scratch: &mut DsScratch,
+        mut rdma: Option<&mut RdmaGroup>,
+        stream: CudaStream,
+        conf_thresh: f32,
+    ) -> (Vec<u32>, Vec<f32>) {
+        let bs = self.run_dspark_backbone_and_logits(
+            last_token_id, main_hidden_ptr, pending_prev_n, start_pos, embed_w, head_w,
             cos_win, sin_win, scratch, &mut rdma, stream,
         );
         let h_dim = self.cfg.hidden_size;
@@ -5378,9 +5393,13 @@ impl DSparkDrafter {
             } else {
                 local_tok
             };
+            let conf = f32::from_le_bytes(conf_buf);
             out_tokens.push(next_tok);
-            out_confs.push(f32::from_le_bytes(conf_buf));
+            out_confs.push(conf);
             prev_tok = next_tok;
+            if step >= 1 && conf < conf_thresh {
+                break;
+            }
         }
         (out_tokens, out_confs)
     }
@@ -5920,25 +5939,31 @@ impl DSparkDrafter {
 
         let mut drafts: Vec<Vec<u32>> = (0..b).map(|_| Vec::with_capacity(bs)).collect();
         let mut prev_toks: Vec<u32> = last_tokens.to_vec();
+        let mut prev_i32: Vec<i32> = vec![0; b];
         let mut id_raw = vec![0u8; b * 4];
         let mut val_raw = vec![0u8; b * 4];
         for step in 0..bs {
+            for i in 0..b {
+                prev_i32[i] = prev_toks[i] as i32;
+            }
             unsafe {
-                for i in 0..b {
-                    let emb_ptr = (self.markov_embed.ptr as *const u8).add((prev_toks[i] as usize) * mr * 2) as *const c_void;
-                    let base_ptr = (self.block_logits.ptr as *const f32).add((i * bs + step) * vl);
-                    fuego_launch_ds_dspark_markov_fp8_argmax(
-                        self.markov_fp8_w.as_ref().unwrap().ptr,
-                        self.markov_fp8_s.as_ref().unwrap().ptr as *const u8,
-                        emb_ptr,
-                        base_ptr,
-                        vl as i32,
-                        mr as i32,
-                        (scratch.argmax_id.ptr as *mut i32).add(i),
-                        (scratch.argmax_val.ptr as *mut f32).add(i),
-                        stream,
-                    );
-                }
+                spark_cuda_stream_sync(stream);
+                spark_cuda_memcpy_h2d(scratch.dspark_nhist_dev.ptr, prev_i32.as_ptr() as *const c_void, b * 4);
+                fuego_launch_ds_dspark_markov_fp8_argmax_batched(
+                    self.markov_fp8_w.as_ref().unwrap().ptr,
+                    self.markov_fp8_s.as_ref().unwrap().ptr as *const u8,
+                    self.markov_embed.ptr,
+                    scratch.dspark_nhist_dev.ptr as *const i32,
+                    self.block_logits.ptr as *const f32,
+                    b as i32,
+                    bs as i32,
+                    step as i32,
+                    vl as i32,
+                    mr as i32,
+                    scratch.argmax_id.ptr as *mut i32,
+                    scratch.argmax_val.ptr as *mut f32,
+                    stream,
+                );
                 spark_cuda_stream_sync(stream);
                 spark_cuda_memcpy_d2h(id_raw.as_mut_ptr() as *mut c_void, scratch.argmax_id.ptr, b * 4);
                 spark_cuda_memcpy_d2h(val_raw.as_mut_ptr() as *mut c_void, scratch.argmax_val.ptr, b * 4);

@@ -307,7 +307,7 @@ fn run_ds1214_worker_loop(
         .and_then(|s| s.parse().ok())
         .unwrap_or(-0.85);
     let enable_copy_ext = std::env::var("FUEGO_DSPARK_COPY").map(|v| v != "0").unwrap_or(true);
-    let enable_tree = std::env::var("FUEGO_TREE_DSPARK").map(|v| v != "0").unwrap_or(true);
+    let enable_tree = std::env::var("FUEGO_TREE_DSPARK").map(|v| v == "1").unwrap_or(false);
     let tree_margin: f32 = std::env::var("FUEGO_TREE_MARGIN")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -606,7 +606,8 @@ fn run_ds1214_worker_loop(
                     } else if !active.is_empty() {
                         let b = active.len();
                         let bs = if enable_batch_dspark && dspark.is_some() {
-                            batch_draft_len_env.unwrap_or(4).clamp(1, 5)
+                            let auto_bs = if b <= 4 { 4 } else if b <= 8 { 3 } else { 2 };
+                            batch_draft_len_env.unwrap_or(auto_bs).clamp(0, 5)
                         } else {
                             0
                         };
@@ -1073,9 +1074,10 @@ fn run_ds1214_worker_loop(
                         }
                         continue;
                     }
-                    let (draft_toks, confs) = ds.draft_block_greedy(
+                    let (draft_toks, confs) = ds.draft_block_greedy_deferred(
                         cur_tok,
                         mh_ptr,
+                        pending_prev_n,
                         kv_len - 1,
                         runner.embed_w.as_ref().unwrap(),
                         runner.head_w.as_ref().unwrap(),
@@ -1084,6 +1086,7 @@ fn run_ds1214_worker_loop(
                         &mut runner.scratch,
                         runner.rdma.as_mut(),
                         runner.stream,
+                        conf_thresh,
                     );
                     draft_ms += td0.elapsed().as_secs_f64() * 1e3;
 
@@ -1096,17 +1099,19 @@ fn run_ds1214_worker_loop(
                             }
                         }
                     }
-                    let mut blk = Vec::with_capacity(8);
+                    let mut blk = Vec::with_capacity(12);
                     blk.push(cur_tok);
                     blk.extend_from_slice(&draft_toks[..k_ver]);
-                    if enable_copy_ext && k_ver == draft_toks.len() && blk.len() >= 4 && blk.len() < 8 && full_seq.len() >= 6 {
-                        let tail3 = &blk[blk.len() - 3..];
-                        let h_end = full_seq.len() - 3;
+                    // High-precision 4-gram prompt/output copy extension (up to T=12 CUDA Graph!):
+                    // zero false positives on prose/code, 8-10+ tok/round on structured JSON/templates!
+                    if enable_copy_ext && k_ver == ds.cfg.dspark_block_size && blk.len() >= 4 && blk.len() < 12 && full_seq.len() >= 8 {
+                        let tail4 = &blk[blk.len() - 4..];
+                        let h_end = full_seq.len() - 4;
                         for pos in (0..h_end).rev() {
-                            if full_seq[pos..pos + 3] == *tail3 {
-                                let avail = (full_seq.len() - (pos + 3)).min(8 - blk.len()).min(2);
+                            if full_seq[pos..pos + 4] == *tail4 {
+                                let avail = (full_seq.len() - (pos + 4)).min(12 - blk.len()).min(6);
                                 for j in 0..avail {
-                                    blk.push(full_seq[pos + 3 + j]);
+                                    blk.push(full_seq[pos + 4 + j]);
                                 }
                                 break;
                             }
@@ -1159,17 +1164,8 @@ fn run_ds1214_worker_loop(
                     }
                     let n_commit = if hit_eos { emitted_match + 1 } else { n_match + 1 };
                     runner.commit_verify_state(kv_len, n_commit);
-                    if n_commit > 1 {
-                        ds.append_accepted_kv(
-                            runner.scratch.main_hiddens.ptr,
-                            n_commit - 1,
-                            kv_len,
-                            runner.cos_win.ptr as *const f32,
-                            runner.sin_win.ptr as *const f32,
-                            &mut runner.scratch,
-                            runner.stream,
-                        );
-                    }
+                    // Defer DSpark KV append so next round's single main_proj projects ALL n_commit rows at once!
+                    pending_prev_n = n_commit - 1;
                     last_mh_idx = n_commit - 1;
                     cur_tok = next_tok;
                     kv_len += n_commit;

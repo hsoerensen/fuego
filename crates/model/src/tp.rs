@@ -10,8 +10,9 @@ use std::ffi::c_void;
 
 use fuego_kernels::{
     fuego_launch_ds_bf16_add_inplace, fuego_launch_ds_bf16_to_wire_fp8,
-    fuego_launch_ds_wire_fp8_reduce_bf16, fuego_launch_l2_prefetch, spark_cuda_host_register,
-    spark_cuda_memcpy_d2d_async, spark_cuda_stream_sync, spark_launch_broadcast3_bf16, CudaStream,
+    fuego_launch_ds_wire_fp8_reduce4_and_bcast_fp8, fuego_launch_ds_wire_fp8_reduce_bf16,
+    fuego_launch_l2_prefetch, spark_cuda_host_register, spark_cuda_memcpy_d2d_async,
+    spark_cuda_stream_sync, spark_launch_broadcast3_bf16, CudaStream,
 };
 use fuego_rdma::{RdmaGroup, Topology};
 
@@ -170,12 +171,13 @@ pub fn uma_allreduce_4_ring_bw_inplace(
                 let chunk_el = (total_elems - base_el).min(MAX_SW_FP8);
                 let (q_off, q_len) = split4_32(base_el, chunk_el);
 
-                // Step 1: 1-Hop Reduce-Scatter (send quarter p directly to peer p over dual 200G rails!)
+                // Step 1: 1-Hop Zero-Incast Staggered Reduce-Scatter (every port receives from 1 peer at a time!)
                 let seq_rs = grp.seq;
                 grp.seq += 1;
                 unsafe {
-                    for p in 0..4 {
-                        if p != rank && q_len[p] > 0 {
+                    for step in 1..4 {
+                        let p = (rank + step) % 4;
+                        if q_len[p] > 0 {
                             let peer = grp.peers[p].as_ref().unwrap();
                             let src = (buf_gpu as *const u8).add(q_off[p] * 2) as *const c_void;
                             fuego_launch_ds_bf16_to_wire_fp8(src, peer.tx_slot(0), q_len[p] as i32, stream);
@@ -183,59 +185,62 @@ pub fn uma_allreduce_4_ring_bw_inplace(
                     }
                     spark_cuda_stream_sync(stream);
                 }
-                for p in 0..4 {
-                    if p != rank && q_len[p] > 0 {
+                for step in 1..4 {
+                    let p = (rank + step) % 4;
+                    if q_len[p] > 0 {
                         grp.peers[p].as_ref().unwrap().write_slot(0, wire_sz(q_len[p]), seq_rs);
                     }
                 }
                 let my_n = q_len[rank];
-                for p in 0..4 {
-                    if p != rank && my_n > 0 {
+                for step in 1..4 {
+                    let p = (rank + step) % 4;
+                    if my_n > 0 {
                         grp.peers[p].as_ref().unwrap().wait_slot(0, wire_sz(my_n), seq_rs);
                     }
                 }
-                // Reduce all 3 peers' FP8 wire buffers into my quarter + quantize reduced quarter ONCE for AllGather!
+                // Fused 1-pass 4-way FP8 reduce + re-quantize directly into all 3 AllGather TX slots!
                 let seq_ag = grp.seq;
                 grp.seq += 1;
                 if my_n > 0 {
                     let my_dst = unsafe { (buf_gpu as *mut u8).add(q_off[rank] * 2) as *mut c_void };
-                    let first_p = if rank == 0 { 1 } else { 0 };
-                    let first_tx = grp.peers[first_p].as_ref().unwrap().tx_slot(1);
+                    let p1 = (rank + 1) % 4;
+                    let p2 = (rank + 2) % 4;
+                    let p3 = (rank + 3) % 4;
+                    let peer1 = grp.peers[p1].as_ref().unwrap();
+                    let peer2 = grp.peers[p2].as_ref().unwrap();
+                    let peer3 = grp.peers[p3].as_ref().unwrap();
                     unsafe {
-                        for p in 0..4 {
-                            if p != rank {
-                                let rx = grp.peers[p].as_ref().unwrap().rx_slot(0);
-                                fuego_launch_ds_wire_fp8_reduce_bf16(my_dst, rx, my_n as i32, 0, stream);
-                            }
-                        }
-                        fuego_launch_ds_bf16_to_wire_fp8(my_dst as *const c_void, first_tx, my_n as i32, stream);
-                        for p in 0..4 {
-                            if p != rank && p != first_p {
-                                spark_cuda_memcpy_d2d_async(
-                                    grp.peers[p].as_ref().unwrap().tx_slot(1),
-                                    first_tx as *const c_void,
-                                    wire_sz(my_n),
-                                    stream,
-                                );
-                            }
-                        }
+                        fuego_launch_ds_wire_fp8_reduce4_and_bcast_fp8(
+                            my_dst,
+                            peer1.rx_slot(0),
+                            peer2.rx_slot(0),
+                            peer3.rx_slot(0),
+                            peer1.tx_slot(1),
+                            peer2.tx_slot(1),
+                            peer3.tx_slot(1),
+                            my_n as i32,
+                            stream,
+                        );
                         spark_cuda_stream_sync(stream);
                     }
                 }
-                // Step 2: 1-Hop AllGather (broadcast my reduced quarter directly to all 3 peers simultaneously!)
-                for p in 0..4 {
-                    if p != rank && my_n > 0 {
+                // Step 2: 1-Hop Zero-Incast Staggered AllGather!
+                for step in 1..4 {
+                    let p = (rank + step) % 4;
+                    if my_n > 0 {
                         grp.peers[p].as_ref().unwrap().write_slot(1, wire_sz(my_n), seq_ag);
                     }
                 }
-                for p in 0..4 {
-                    if p != rank && q_len[p] > 0 {
+                for step in 1..4 {
+                    let p = (rank + step) % 4;
+                    if q_len[p] > 0 {
                         grp.peers[p].as_ref().unwrap().wait_slot(1, wire_sz(q_len[p]), seq_ag);
                     }
                 }
                 unsafe {
-                    for p in 0..4 {
-                        if p != rank && q_len[p] > 0 {
+                    for step in 1..4 {
+                        let p = (rank + step) % 4;
+                        if q_len[p] > 0 {
                             let dst = (buf_gpu as *mut u8).add(q_off[p] * 2) as *mut c_void;
                             let rx = grp.peers[p].as_ref().unwrap().rx_slot(1);
                             fuego_launch_ds_wire_fp8_reduce_bf16(dst, rx, q_len[p] as i32, 1, stream);

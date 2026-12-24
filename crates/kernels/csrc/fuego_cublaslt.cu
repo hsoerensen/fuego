@@ -287,8 +287,19 @@ __global__ void __launch_bounds__(256) fuego_scatter_add_bf16_to_f32_kernel(
 __global__ void __launch_bounds__(256) fuego_f32_to_bf16_kernel(
     const float* __restrict__ src, __nv_bfloat16* __restrict__ dst, int total
 ) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx < total) dst[idx] = __float2bfloat16(src[idx]);
+    int idx4 = blockIdx.x * blockDim.x + threadIdx.x;
+    int base = idx4 << 2;
+    if (base + 3 < total) {
+        float4 v = __ldg(reinterpret_cast<const float4*>(src + base));
+        __nv_bfloat162 p0 = __floats2bfloat162_rn(v.x, v.y);
+        __nv_bfloat162 p1 = __floats2bfloat162_rn(v.z, v.w);
+        uint2 u;
+        u.x = *reinterpret_cast<const uint32_t*>(&p0);
+        u.y = *reinterpret_cast<const uint32_t*>(&p1);
+        *reinterpret_cast<uint2*>(dst + base) = u;
+    } else {
+        for (int i = base; i < total && i < base + 4; ++i) dst[i] = __float2bfloat16(src[i]);
+    }
 }
 
 // ---- Persistent cuBLASLt state & scratch buffers ----
@@ -1249,40 +1260,54 @@ __global__ void __launch_bounds__(256) fuego_moe_prefill_tc_mxf4_k64_kernel(
     }
 }
 
-// Fast 128-Token Single-Sweep Persistent-M4 W2 Prefill Kernel (ZERO double weight reads at 4K prefill!)
-// 8 warps = 4 M-warps (64 rows) x 2 N-warps (64 tokens each = 128 tokens per sweep!).
-// Static SMEM = 36 KB (sX[128][288]) + 2.5 KB (sXS) + 8 KB (sW[64][128]) + 0.5 KB (sWS) = 47 KB <= 48 KB!
+// Cache-streaming (evict-first) 128-bit weight load: keeps X4 (10.5 MB) and M4 (7.1 MB) pinned in GB10 24 MB L2!
+__device__ __forceinline__ uint4 fuego_ld_cs_u4(const void* ptr) {
+    uint4 r;
+    asm volatile("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];\n"
+                 : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
+                 : "l"(ptr));
+    return r;
+}
+
+__device__ __forceinline__ void fuego_red_add_bf16x2(__nv_bfloat162* addr, __nv_bfloat162 val) {
+    uint32_t v = *reinterpret_cast<const uint32_t*>(&val);
+    asm volatile("red.global.add.noftz.bf16x2 [%0], %1;\n" :: "l"(addr), "r"(v) : "memory");
+}
+
+// Fast 128-Token Single-Sweep Persistent-M4 Multi-Tile W2 Prefill Kernel!
+// Launches dim3(384, 8): sweeps all 384 experts on one 5.2 MB Out_bf16 slice at a time so
+// M4 (7.1 MB) + Out_bf16_slice (5.2 MB) BOTH stay 100% pinned in GB10's 24 MB L2 cache,
+// and uses native Blackwell red.global.add.noftz.bf16x2 (zero Out_f32, zero f32_to_bf16)!
 __global__ void __launch_bounds__(256) fuego_moe_prefill_tc_mxf4_w2_fast_kernel(
     const uint8_t* __restrict__ W2, const uint8_t* __restrict__ S2,
     const uint8_t* __restrict__ M4, const uint8_t* __restrict__ MS,
     const int32_t* __restrict__ offs, const int32_t* __restrict__ gtki,
-    float* __restrict__ Out_f32, int top_k, int M, int K
+    __nv_bfloat16* __restrict__ Out_bf16, int top_k, int M, int K, int m_tiles_per_cta, int n_sweeps
 ) {
-    int e = blockIdx.y;
+    int e = blockIdx.x / n_sweeps;
+    int sw = blockIdx.x - e * n_sweeps;
     int g0 = offs[e], g1 = offs[e + 1];
-    if (g1 <= g0) return;
+    if (g0 + sw * 128 >= g1) return;
+    bool hot_e = (g1 - g0) > 128;
 
     int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31, g = lane >> 2, ti = lane & 3;
-    int wm = wid >> 1;      // 0..3 -> 16 rows/warp (64 rows/CTA)
-    int wn = wid & 1;       // 0..1 -> 64 tokens/warp (8 x n8 tiles = 128 tokens/CTA!)
-    int wn_tok0 = wn * 64;
+    int wm = wid >> 1;      // 0..3 -> 16 rows/warp (64 rows/inner tile)
+    int wn = wid & 1;       // 0..1 -> interleaved 64 tokens/warp (8 x n8 tiles = 128 tokens/CTA!)
     int kb64 = K >> 6, kb32 = K >> 5, halfK = K >> 1;
     size_t ws = (size_t)M * halfK, ss = (size_t)M * kb32;
     const uint8_t* We = W2 + (size_t)e * ws;
     const uint8_t* Se = S2 + (size_t)e * ss;
 
-    int m_blk = blockIdx.x * 64;
-    int m_base = m_blk + wm * 16;
-    int gm0 = m_base + g, gm1 = gm0 + 8;
+    int m_chunk_start = blockIdx.y * (m_tiles_per_cta * 64);
     int r_sub = tid >> 3, c16 = (tid & 7) << 4;
 
     __shared__ int32_t  s_tok[128];
-    __shared__ uint8_t  sX[128][288];  // exact K=576 (halfK=288): 36 KB!
+    __shared__ uint8_t  sX[128][288];  // exact K=576 (halfK=288): 36 KB PINNED across all 10 M-tiles!
     __shared__ uint16_t sXS[128][9];   // 2.25 KB
     __shared__ uint8_t  sW[64][128];   // 8 KB
     __shared__ uint16_t sWS[64][4];    // 512 B
 
-    for (int gb = g0; gb < g1; gb += 128) {
+    for (int gb = g0 + sw * 128; gb < g1; gb += n_sweeps * 128) {
         int n_cur = min(128, g1 - gb);
         if (tid < 128) s_tok[tid] = (tid < n_cur) ? (gtki[gb + tid] / top_k) : -1;
         __syncthreads();
@@ -1303,69 +1328,113 @@ __global__ void __launch_bounds__(256) fuego_moe_prefill_tc_mxf4_w2_fast_kernel(
         }
         __syncthreads();
 
-        int n_wn = max(0, min(64, n_cur - wn_tok0));
-        int n_nt = (n_wn + 7) >> 3;
-        float c0[8]={0}, c1[8]={0}, c2[8]={0}, c3[8]={0};
-        for (int k64_0 = 0; k64_0 < kb64; k64_0 += 4) {
-            int rem = min(4, kb64 - k64_0);
-            int byte_off = (k64_0 << 5) + c16;
-            bool in_k = (c16 < (rem << 5));
-            #pragma unroll
-            for (int p = 0; p < 2; ++p) {
-                int lr = p * 32 + r_sub, gr = m_blk + lr;
-                if (gr < M && in_k) {
-                    *reinterpret_cast<uint4*>(&sW[lr][c16]) = __ldg(reinterpret_cast<const uint4*>(We + (size_t)gr * halfK + byte_off));
-                    if ((tid & 7) < rem) {
-                        int sub = tid & 7;
-                        sWS[lr][sub] = __ldg(reinterpret_cast<const uint16_t*>(Se + (size_t)gr * kb32 + ((k64_0 + sub) << 1)));
+        int n_tiles_tot = (n_cur + 7) >> 3;
+        int n_nt = (n_tiles_tot - wn + 1) >> 1; // interleaved wn: BOTH wn=0 and wn=1 busy for any n_cur >= 16!
+        if (n_nt < 0) n_nt = 0;
+
+        for (int mt = 0; mt < m_tiles_per_cta; ++mt) {
+            int m_blk = m_chunk_start + mt * 64;
+            if (m_blk >= M) break;
+            int m_base = m_blk + wm * 16;
+
+            float c0[8]={0}, c1[8]={0}, c2[8]={0}, c3[8]={0};
+            for (int k64_0 = 0; k64_0 < kb64; k64_0 += 4) {
+                int rem = min(4, kb64 - k64_0);
+                int byte_off = (k64_0 << 5) + c16;
+                bool in_k = (c16 < (rem << 5));
+                #pragma unroll
+                for (int p = 0; p < 2; ++p) {
+                    int lr = p * 32 + r_sub, gr = m_blk + lr;
+                    if (gr < M && in_k) {
+                        const void* wp = We + (size_t)gr * halfK + byte_off;
+                        *reinterpret_cast<uint4*>(&sW[lr][c16]) = hot_e ? __ldg(reinterpret_cast<const uint4*>(wp)) : fuego_ld_cs_u4(wp);
+                        if ((tid & 7) < rem) {
+                            int sub = tid & 7;
+                            sWS[lr][sub] = __ldg(reinterpret_cast<const uint16_t*>(Se + (size_t)gr * kb32 + ((k64_0 + sub) << 1)));
+                        }
+                    } else {
+                        *reinterpret_cast<uint4*>(&sW[lr][c16]) = make_uint4(0,0,0,0);
+                        if ((tid & 7) < 4) sWS[lr][tid & 7] = 0u;
                     }
-                } else {
-                    *reinterpret_cast<uint4*>(&sW[lr][c16]) = make_uint4(0,0,0,0);
-                    if ((tid & 7) < 4) sWS[lr][tid & 7] = 0u;
                 }
-            }
-            __syncthreads();
-            int lr0 = wm * 16 + g, lr1 = lr0 + 8;
-            if (m_base < M && n_nt > 0) {
-                #pragma unroll 1
-                for (int sub = 0; sub < rem; ++sub) {
-                    int so = sub << 5;
-                    int xo = (k64_0 + sub) << 5;
-                    uint32_t a0 = *reinterpret_cast<const uint32_t*>(&sW[lr0][so + (ti << 2)]);
-                    uint32_t a1 = *reinterpret_cast<const uint32_t*>(&sW[lr1][so + (ti << 2)]);
-                    uint32_t a2 = *reinterpret_cast<const uint32_t*>(&sW[lr0][so + 16 + (ti << 2)]);
-                    uint32_t a3 = *reinterpret_cast<const uint32_t*>(&sW[lr1][so + 16 + (ti << 2)]);
-                    uint32_t sA = (ti == 0) ? (uint32_t)sWS[lr0][sub] : ((ti == 1) ? (uint32_t)sWS[lr1][sub] : 0u);
-                    #pragma unroll
-                    for (int nt = 0; nt < 8; ++nt) {
-                        if (nt < n_nt) {
-                            int tok = wn_tok0 + (nt << 3) + g;
-                            uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sX[tok][xo + (ti << 2)]);
-                            uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sX[tok][xo + 16 + (ti << 2)]);
-                            uint32_t sB = (ti == 0) ? (uint32_t)sXS[tok][k64_0 + sub] : 0u;
-                            fuego_mma_m16n8k64_mxf4(c0[nt], c1[nt], c2[nt], c3[nt], a0, a1, a2, a3, b0, b1, sA, sB);
+                __syncthreads();
+                int lr0 = wm * 16 + g, lr1 = lr0 + 8;
+                if (m_base < M && n_nt > 0) {
+                    #pragma unroll 1
+                    for (int sub = 0; sub < rem; ++sub) {
+                        int so = sub << 5;
+                        int xo = (k64_0 + sub) << 5;
+                        uint32_t a0 = *reinterpret_cast<const uint32_t*>(&sW[lr0][so + (ti << 2)]);
+                        uint32_t a1 = *reinterpret_cast<const uint32_t*>(&sW[lr1][so + (ti << 2)]);
+                        uint32_t a2 = *reinterpret_cast<const uint32_t*>(&sW[lr0][so + 16 + (ti << 2)]);
+                        uint32_t a3 = *reinterpret_cast<const uint32_t*>(&sW[lr1][so + 16 + (ti << 2)]);
+                        uint32_t sA = (ti == 0) ? (uint32_t)sWS[lr0][sub] : ((ti == 1) ? (uint32_t)sWS[lr1][sub] : 0u);
+                        #pragma unroll
+                        for (int nt = 0; nt < 8; ++nt) {
+                            if (nt < n_nt) {
+                                int tok = ((nt << 1) + wn) * 8 + g;
+                                uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sX[tok][xo + (ti << 2)]);
+                                uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sX[tok][xo + 16 + (ti << 2)]);
+                                uint32_t sB = (ti == 0) ? (uint32_t)sXS[tok][k64_0 + sub] : 0u;
+                                fuego_mma_m16n8k64_mxf4(c0[nt], c1[nt], c2[nt], c3[nt], a0, a1, a2, a3, b0, b1, sA, sB);
+                            }
                         }
                     }
                 }
+                __syncthreads();
             }
-            __syncthreads();
-        }
-        if (m_base < M && n_nt > 0) {
-            #pragma unroll
-            for (int nt = 0; nt < 8; ++nt) {
-                if (nt < n_nt) {
-                    int t0 = wn_tok0 + (nt << 3) + (ti << 1), t1 = t0 + 1;
-                    if (t0 < n_cur) { int tok = s_tok[t0]; if (gm0 < M) atomicAdd(&Out_f32[(size_t)tok * M + gm0], c0[nt]); if (gm1 < M) atomicAdd(&Out_f32[(size_t)tok * M + gm1], c2[nt]); }
-                    if (t1 < n_cur) { int tok = s_tok[t1]; if (gm0 < M) atomicAdd(&Out_f32[(size_t)tok * M + gm0], c1[nt]); if (gm1 < M) atomicAdd(&Out_f32[(size_t)tok * M + gm1], c3[nt]); }
+            // Coalesced 64-col SMEM epilogue reusing sW[64][128] (8 KB = 32 x 64 floats!) -> 16x fewer L2 atomic sectors!
+            float* sOut = reinterpret_cast<float*>(&sW[0][0]); // [32][64] floats
+            int lm0 = wm * 16 + g, lm1 = lm0 + 8;
+            for (int c_blk = 0; c_blk < n_cur; c_blk += 32) {
+                int c_cur = min(32, n_cur - c_blk);
+                int nt_base = c_blk >> 4; // 32 tokens = 2 nt steps per wn!
+                if (m_base < M) {
+                    #pragma unroll
+                    for (int d = 0; d < 2; ++d) {
+                        int nt = nt_base + d;
+                        if (nt < n_nt) {
+                            int lt0 = (d * 2 + wn) * 8 + (ti << 1);
+                            int lt1 = lt0 + 1;
+                            if (lt0 < c_cur) {
+                                sOut[lt0 * 64 + lm0] = c0[nt];
+                                sOut[lt0 * 64 + lm1] = c2[nt];
+                            }
+                            if (lt1 < c_cur) {
+                                sOut[lt1 * 64 + lm0] = c1[nt];
+                                sOut[lt1 * 64 + lm1] = c3[nt];
+                            }
+                        }
+                    }
                 }
+                __syncthreads();
+                // 32 coalesced bf16x2 (128B cacheline!) hardware red.global.add.noftz.bf16x2 per token,
+                // 8 tokens concurrently across 256 threads!
+                int col2 = tid & 31;       // 0..31 -> 64 bf16 cols
+                int gm = m_blk + (col2 << 1);
+                int t_sub = tid >> 5;      // 0..7 (8 tokens concurrently!)
+                if (gm + 1 < M) {
+                    for (int lt = t_sub; lt < c_cur; lt += 8) {
+                        int tok = s_tok[c_blk + lt];
+                        __nv_bfloat162 pair = __floats2bfloat162_rn(
+                            sOut[lt * 64 + (col2 << 1)],
+                            sOut[lt * 64 + (col2 << 1) + 1]
+                        );
+                        fuego_red_add_bf16x2(
+                            reinterpret_cast<__nv_bfloat162*>(Out_bf16 + (size_t)tok * M + gm),
+                            pair
+                        );
+                    }
+                }
+                __syncthreads();
             }
         }
-        __syncthreads();
     }
 }
 
-// Fused Single-Pass W1 + W3 + Clamped SwiGLU * route_w -> M4 (MXFP4 + UE8M0) Prefill Kernel!
-// Eliminates 112 MB/layer Out1/Out3 BF16 DRAM traffic + fuego_moe_swiglu_to_mxf4_kernel AND halves X4 reads!
+// Fused 128-Token Single-Sweep W1 + W3 + Clamped SwiGLU * route_w -> M4 (MXFP4 + UE8M0) Prefill Kernel!
+// 128-token sweep reads W1+W3 ONCE for 99.5% of experts at 4K prefill, uses ld.global.cs to keep X4 hot in L2,
+// halves X4 loads (reused by both W1 and W3), and eliminates Out1/Out3 (113 MB/layer) + swiglu_to_mxf4 kernel!
 __global__ void __launch_bounds__(256) fuego_moe_prefill_tc_mxf4_gu_fast_kernel(
     const uint8_t* __restrict__ W1, const uint8_t* __restrict__ S1,
     const uint8_t* __restrict__ W3, const uint8_t* __restrict__ S3,
@@ -1373,18 +1442,20 @@ __global__ void __launch_bounds__(256) fuego_moe_prefill_tc_mxf4_gu_fast_kernel(
     const float* __restrict__ wts,
     const int32_t* __restrict__ offs, const int32_t* __restrict__ gtki,
     uint8_t* __restrict__ M4, uint8_t* __restrict__ MS,
-    int top_k, int inter, int hidden, float swiglu_limit
+    int top_k, int inter, int hidden, float swiglu_limit, int n_sweeps
 ) {
-    int e = blockIdx.y;
+    int e = blockIdx.x / n_sweeps;
+    int sw = blockIdx.x - e * n_sweeps;
     int g0 = offs[e], g1 = offs[e + 1];
-    if (g1 <= g0) return;
+    if (g0 + sw * 128 >= g1) return;
+    bool hot_e = (g1 - g0) > 128;
 
-    int m_base = blockIdx.x * 64;
+    int m_base = blockIdx.y * 64;
     if (m_base >= inter) return;
 
     int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
     int wm = wid >> 1;      // 0..3 -> 16 rows/warp (64 rows/CTA = exact 2 MXFP4 scale blocks!)
-    int wn = wid & 1;       // 0..1 -> 32 tokens/warp (4 x n8 tiles)
+    int wn = wid & 1;       // 0..1 -> 64 tokens/warp (8 x n8 tiles = 128 tokens/sweep!)
     int g = lane >> 2, ti = lane & 3;
     int kb64 = hidden >> 6, kb32 = hidden >> 5, halfK = hidden >> 1;
     int halfM = inter >> 1, kbM = inter >> 5;
@@ -1396,24 +1467,23 @@ __global__ void __launch_bounds__(256) fuego_moe_prefill_tc_mxf4_gu_fast_kernel(
     const uint8_t* S3e = S3 + (size_t)e * ss;
 
     int r_sub = tid >> 3, c16 = (tid & 7) << 4;
-    int wn_tok0 = wn * 32;
 
-    __shared__ int32_t s_tk[64];
-    __shared__ float   s_wt[64];
-    // Union tile staging (17 KB) and epilogue SwiGLU quantization buffer (16 KB) -> 18 KB total SMEM!
+    __shared__ int32_t s_tk[128];
+    __shared__ float   s_wt[128];
+    // Union: 25.5 KB K-tile staging (sX[128][128] + sW[64][128]) vs 16 KB epilogue buffer (half-sweep 64 tokens at a time)
     __shared__ union {
         struct {
             uint8_t  sW[64][128];   // 8 KB
             uint16_t sWS[64][4];    // 512 B
-            uint8_t  sX[64][128];   // 8 KB
-            uint16_t sXS[64][4];    // 512 B
+            uint8_t  sX[128][128];  // 16 KB (128 tokens!)
+            uint16_t sXS[128][4];   // 1 KB
         } k;
-        float out[64][64];          // 16 KB [tok 0..63][local_m 0..63]
+        float out[64][64];          // 16 KB [tok_in_half 0..63][local_m 0..63]
     } sm;
 
-    for (int gb = g0; gb < g1; gb += 64) {
-        int n_cur = min(64, g1 - gb);
-        if (tid < 64) {
+    for (int gb = g0 + sw * 128; gb < g1; gb += n_sweeps * 128) {
+        int n_cur = min(128, g1 - gb);
+        if (tid < 128) {
             if (tid < n_cur) {
                 int tk = gtki[gb + tid];
                 s_tk[tid] = tk;
@@ -1425,38 +1495,43 @@ __global__ void __launch_bounds__(256) fuego_moe_prefill_tc_mxf4_gu_fast_kernel(
         }
         __syncthreads();
 
-        int n_wn = max(0, min(32, n_cur - wn_tok0));
-        int n_nt = (n_wn + 7) >> 3;
-        float cg0[4]={0}, cg1[4]={0}, cg2[4]={0}, cg3[4]={0};
-        float cu0[4]={0}, cu1[4]={0}, cu2[4]={0}, cu3[4]={0};
+        int n_tiles_tot = (n_cur + 7) >> 3;
+        int n_nt = (n_tiles_tot - wn + 1) >> 1; // interleaved wn: BOTH wn=0 and wn=1 busy for any n_cur >= 16!
+        if (n_nt < 0) n_nt = 0;
+        float cg0[8]={0}, cg1[8]={0}, cg2[8]={0}, cg3[8]={0};
+        float cu0[8]={0}, cu1[8]={0}, cu2[8]={0}, cu3[8]={0};
 
+        int n_load = ((n_cur + 7) >> 3) << 3;
         for (int k64_0 = 0; k64_0 < kb64; k64_0 += 4) {
             int rem = min(4, kb64 - k64_0);
             int byte_off = (k64_0 << 5) + c16;
             bool in_k = (c16 < (rem << 5));
 
-            // 1. Load X4 [64, 256] ONCE into SMEM (reused by BOTH W1 and W3!)
+            // 1. Load X4 [n_cur<=128, 256] ONCE into SMEM (reused by BOTH W1 and W3!)
             #pragma unroll
-            for (int p = 0; p < 2; ++p) {
+            for (int p = 0; p < 4; ++p) {
                 int tr = p * 32 + r_sub;
-                if (tr < n_cur && in_k) {
-                    int tok = s_tk[tr] / top_k;
-                    *reinterpret_cast<uint4*>(&sm.k.sX[tr][c16]) = __ldg(reinterpret_cast<const uint4*>(X4 + (size_t)tok * halfK + byte_off));
-                    if ((tid & 7) < rem) {
-                        int sub = tid & 7;
-                        sm.k.sXS[tr][sub] = __ldg(reinterpret_cast<const uint16_t*>(XS + (size_t)tok * kb32 + ((k64_0 + sub) << 1)));
+                if (tr < n_load) {
+                    if (tr < n_cur && in_k) {
+                        int tok = s_tk[tr] / top_k;
+                        *reinterpret_cast<uint4*>(&sm.k.sX[tr][c16]) = __ldg(reinterpret_cast<const uint4*>(X4 + (size_t)tok * halfK + byte_off));
+                        if ((tid & 7) < rem) {
+                            int sub = tid & 7;
+                            sm.k.sXS[tr][sub] = __ldg(reinterpret_cast<const uint16_t*>(XS + (size_t)tok * kb32 + ((k64_0 + sub) << 1)));
+                        }
+                    } else {
+                        *reinterpret_cast<uint4*>(&sm.k.sX[tr][c16]) = make_uint4(0, 0, 0, 0);
+                        if ((tid & 7) < 4) sm.k.sXS[tr][tid & 7] = 0u;
                     }
-                } else {
-                    *reinterpret_cast<uint4*>(&sm.k.sX[tr][c16]) = make_uint4(0, 0, 0, 0);
-                    if ((tid & 7) < 4) sm.k.sXS[tr][tid & 7] = 0u;
                 }
             }
-            // 2. Load W1 [64, 256]
+            // 2. Load W1 [64, 256] (L2-cached when hot_e shares across concurrent sweeps, cs otherwise!)
             #pragma unroll
             for (int p = 0; p < 2; ++p) {
                 int lr = p * 32 + r_sub, gr = m_base + lr;
                 if (gr < inter && in_k) {
-                    *reinterpret_cast<uint4*>(&sm.k.sW[lr][c16]) = __ldg(reinterpret_cast<const uint4*>(W1e + (size_t)gr * halfK + byte_off));
+                    const void* wp = W1e + (size_t)gr * halfK + byte_off;
+                    *reinterpret_cast<uint4*>(&sm.k.sW[lr][c16]) = hot_e ? __ldg(reinterpret_cast<const uint4*>(wp)) : fuego_ld_cs_u4(wp);
                     if ((tid & 7) < rem) {
                         int sub = tid & 7;
                         sm.k.sWS[lr][sub] = __ldg(reinterpret_cast<const uint16_t*>(S1e + (size_t)gr * kb32 + ((k64_0 + sub) << 1)));
@@ -1479,9 +1554,9 @@ __global__ void __launch_bounds__(256) fuego_moe_prefill_tc_mxf4_gu_fast_kernel(
                     uint32_t a3 = *reinterpret_cast<const uint32_t*>(&sm.k.sW[lr1][so + 16 + (ti << 2)]);
                     uint32_t sA = (ti == 0) ? (uint32_t)sm.k.sWS[lr0][sub] : ((ti == 1) ? (uint32_t)sm.k.sWS[lr1][sub] : 0u);
                     #pragma unroll
-                    for (int nt = 0; nt < 4; ++nt) {
+                    for (int nt = 0; nt < 8; ++nt) {
                         if (nt < n_nt) {
-                            int tok = wn_tok0 + (nt << 3) + g;
+                            int tok = ((nt << 1) + wn) * 8 + g;
                             uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sm.k.sX[tok][so + (ti << 2)]);
                             uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sm.k.sX[tok][so + 16 + (ti << 2)]);
                             uint32_t sB = (ti == 0) ? (uint32_t)sm.k.sXS[tok][sub] : 0u;
@@ -1497,7 +1572,8 @@ __global__ void __launch_bounds__(256) fuego_moe_prefill_tc_mxf4_gu_fast_kernel(
             for (int p = 0; p < 2; ++p) {
                 int lr = p * 32 + r_sub, gr = m_base + lr;
                 if (gr < inter && in_k) {
-                    *reinterpret_cast<uint4*>(&sm.k.sW[lr][c16]) = __ldg(reinterpret_cast<const uint4*>(W3e + (size_t)gr * halfK + byte_off));
+                    const void* wp = W3e + (size_t)gr * halfK + byte_off;
+                    *reinterpret_cast<uint4*>(&sm.k.sW[lr][c16]) = hot_e ? __ldg(reinterpret_cast<const uint4*>(wp)) : fuego_ld_cs_u4(wp);
                     if ((tid & 7) < rem) {
                         int sub = tid & 7;
                         sm.k.sWS[lr][sub] = __ldg(reinterpret_cast<const uint16_t*>(S3e + (size_t)gr * kb32 + ((k64_0 + sub) << 1)));
@@ -1519,9 +1595,9 @@ __global__ void __launch_bounds__(256) fuego_moe_prefill_tc_mxf4_gu_fast_kernel(
                     uint32_t a3 = *reinterpret_cast<const uint32_t*>(&sm.k.sW[lr1][so + 16 + (ti << 2)]);
                     uint32_t sA = (ti == 0) ? (uint32_t)sm.k.sWS[lr0][sub] : ((ti == 1) ? (uint32_t)sm.k.sWS[lr1][sub] : 0u);
                     #pragma unroll
-                    for (int nt = 0; nt < 4; ++nt) {
+                    for (int nt = 0; nt < 8; ++nt) {
                         if (nt < n_nt) {
-                            int tok = wn_tok0 + (nt << 3) + g;
+                            int tok = ((nt << 1) + wn) * 8 + g;
                             uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sm.k.sX[tok][so + (ti << 2)]);
                             uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sm.k.sX[tok][so + 16 + (ti << 2)]);
                             uint32_t sB = (ti == 0) ? (uint32_t)sm.k.sXS[tok][sub] : 0u;
@@ -1533,7 +1609,7 @@ __global__ void __launch_bounds__(256) fuego_moe_prefill_tc_mxf4_gu_fast_kernel(
             __syncthreads();
         }
 
-        // Epilogue: fused Clamped SwiGLU * route_w -> sm.out[tok][local_m] -> direct MXFP4 + UE8M0 store!
+        // Epilogue in two 64-token halves (half=0: nt 0..3, half=1: nt 4..7) using 16 KB union sm.out[64][64]
         auto swiglu_w = [&](float gv, float uv, float wt) -> float {
             if (swiglu_limit > 0.0f) {
                 uv = fminf(fmaxf(uv, -swiglu_limit), swiglu_limit);
@@ -1542,61 +1618,64 @@ __global__ void __launch_bounds__(256) fuego_moe_prefill_tc_mxf4_gu_fast_kernel(
             return (gv / (1.0f + expf(-gv))) * uv * wt;
         };
         int lm0 = wm * 16 + g, lm1 = lm0 + 8;
-        if (n_nt > 0) {
+        int n_blks_m = min(2, (inter - m_base) >> 5);
+        for (int half = 0; half < 2; ++half) {
+            int h_off = half * 64;
+            int h_cur = min(64, max(0, n_cur - h_off));
+            if (h_cur <= 0) break;
+            int nt_base = half * 4;
             #pragma unroll
-            for (int nt = 0; nt < 4; ++nt) {
+            for (int d = 0; d < 4; ++d) {
+                int nt = nt_base + d;
                 if (nt < n_nt) {
-                    int t0 = wn_tok0 + (nt << 3) + (ti << 1), t1 = t0 + 1;
-                    if (t0 < n_cur) {
-                        float w0 = s_wt[t0];
+                    int t0 = (d * 2 + wn) * 8 + (ti << 1), t1 = t0 + 1;
+                    if (t0 < h_cur) {
+                        float w0 = s_wt[h_off + t0];
                         sm.out[t0][lm0] = swiglu_w(cg0[nt], cu0[nt], w0);
                         sm.out[t0][lm1] = swiglu_w(cg2[nt], cu2[nt], w0);
                     }
-                    if (t1 < n_cur) {
-                        float w1 = s_wt[t1];
+                    if (t1 < h_cur) {
+                        float w1 = s_wt[h_off + t1];
                         sm.out[t1][lm0] = swiglu_w(cg1[nt], cu1[nt], w1);
                         sm.out[t1][lm1] = swiglu_w(cg3[nt], cu3[nt], w1);
                     }
                 }
             }
-        }
-        __syncthreads();
+            __syncthreads();
 
-        // Quantize [n_cur, 64] -> 2 MXFP4 blocks per token directly in warps (zero DRAM intermediate!)
-        int n_blks_m = min(2, (inter - m_base) >> 5);
-        int tot_b = n_cur * n_blks_m;
-        for (int b = wid; b < tot_b; b += 8) {
-            int tr = b / n_blks_m;
-            int mb = b - tr * n_blks_m;
-            int tk = s_tk[tr];
-            float v = sm.out[tr][(mb << 5) + lane];
-            float mx = fabsf(v);
-            #pragma unroll
-            for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, off));
-            uint8_t ue8 = 0u; float inv_sc = 0.0f;
-            if (mx > 0.0f) {
-                uint32_t bits = __float_as_uint(mx * (1.0f / 6.0f));
-                int ex = (int)((bits >> 23) & 0xFFu);
-                if ((bits & 0x7FFFFFu) != 0u) ex += 1;
-                ex = max(1, min(254, ex));
-                ue8 = (uint8_t)ex;
-                inv_sc = __uint_as_float((uint32_t)(254 - ex) << 23);
+            int tot_b = h_cur * n_blks_m;
+            for (int b = wid; b < tot_b; b += 8) {
+                int tr = b / n_blks_m;
+                int mb = b - tr * n_blks_m;
+                int tk = s_tk[h_off + tr];
+                float v = sm.out[tr][(mb << 5) + lane];
+                float mx = fabsf(v);
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, off));
+                uint8_t ue8 = 0u; float inv_sc = 0.0f;
+                if (mx > 0.0f) {
+                    uint32_t bits = __float_as_uint(mx * (1.0f / 6.0f));
+                    int ex = (int)((bits >> 23) & 0xFFu);
+                    if ((bits & 0x7FFFFFu) != 0u) ex += 1;
+                    ex = max(1, min(254, ex));
+                    ue8 = (uint8_t)ex;
+                    inv_sc = __uint_as_float((uint32_t)(254 - ex) << 23);
+                }
+                uint8_t q = quant_f32_to_e2m1(v * inv_sc);
+                uint32_t qh = __shfl_down_sync(0xFFFFFFFFu, (uint32_t)q, 1);
+                uint32_t pair = (uint32_t)(q | ((qh & 0xFu) << 4));
+                uint32_t p1 = __shfl_down_sync(0xFFFFFFFFu, pair, 2);
+                uint32_t p2 = __shfl_down_sync(0xFFFFFFFFu, pair, 4);
+                uint32_t p3 = __shfl_down_sync(0xFFFFFFFFu, pair, 6);
+                int m_off_b = (m_base >> 1) + (mb << 4);
+                if ((lane & 7) == 0) {
+                    uint32_t w32 = pair | (p1 << 8) | (p2 << 16) | (p3 << 24);
+                    reinterpret_cast<uint32_t*>(M4 + (size_t)tk * halfM + m_off_b)[lane >> 3] = w32;
+                }
+                if (lane == 0) MS[(size_t)tk * kbM + (m_base >> 5) + mb] = ue8;
             }
-            uint8_t q = quant_f32_to_e2m1(v * inv_sc);
-            uint32_t qh = __shfl_down_sync(0xFFFFFFFFu, (uint32_t)q, 1);
-            uint32_t pair = (uint32_t)(q | ((qh & 0xFu) << 4));
-            // Pack 4 pairs (8 FP4) into uint32_t for 4x fewer global writes!
-            uint32_t p1 = __shfl_down_sync(0xFFFFFFFFu, pair, 2);
-            uint32_t p2 = __shfl_down_sync(0xFFFFFFFFu, pair, 4);
-            uint32_t p3 = __shfl_down_sync(0xFFFFFFFFu, pair, 6);
-            int m_off_b = (m_base >> 1) + (mb << 4);
-            if ((lane & 7) == 0) {
-                uint32_t w32 = pair | (p1 << 8) | (p2 << 16) | (p3 << 24);
-                reinterpret_cast<uint32_t*>(M4 + (size_t)tk * halfM + m_off_b)[lane >> 3] = w32;
-            }
-            if (lane == 0) MS[(size_t)tk * kbM + (m_base >> 5) + mb] = ue8;
+            __syncthreads();
         }
-        __syncthreads();
     }
 }
 
@@ -1647,7 +1726,7 @@ extern "C" int fuego_launch_ds_mxfp4_moe_prefill(
         const char* ev = getenv("FUEGO_MOE_PREFILL_MXF4");
         use_k64 = (ev && ev[0] == '0') ? 0 : 1;
     }
-    if (use_k64 && T >= 64 && (hidden & 63) == 0 && (inter_local & 63) == 0) {
+    if (use_k64 && T >= 20 && (hidden & 63) == 0 && (inter_local & 63) == 0) {
         if (mid_elems > g_moe_up_cap) {
             if (g_moe_up_bf16) cudaFree(g_moe_up_bf16);
             g_moe_up_cap = mid_elems + (mid_elems >> 2);
@@ -1658,29 +1737,49 @@ extern "C" int fuego_launch_ds_mxfp4_moe_prefill(
             reinterpret_cast<const __nv_bfloat16*>(X_bf16), dXfp8, dXs, T, hidden
         );
         int mt = (inter_local + 63) / 64;
-        // 128-token single-sweep W1 & W3 (reads all 384 experts ONCE across 4K prefill!)
-        fuego_moe_prefill_tc_mxf4_k64_kernel<0><<<dim3(2 * mt, N_EXPERTS), 256, 0, stream>>>(
-            W1_all, S1_all, W3_all, S3_all, dXfp8, dXs, g_moe_offs, g_moe_tki,
-            g_moe_mid_bf16, g_moe_up_bf16, nullptr, top_k, inter_local, hidden, mt
-        );
-        int m_blks = (int)(mid_elems >> 5);
-        fuego_moe_swiglu_to_mxf4_kernel<<<(m_blks + 3) / 4, 128, 0, stream>>>(
-            g_moe_mid_bf16, g_moe_up_bf16, topk_weights, dMfp8, dMs, n_tk, inter_local, swiglu_limit
-        );
-        cudaMemsetAsync(g_moe_out_f32, 0, out_elems * sizeof(float), stream);
-        if (inter_local <= 576) {
-            fuego_moe_prefill_tc_mxf4_w2_fast_kernel<<<dim3((hidden + 63) / 64, N_EXPERTS), 256, 0, stream>>>(
-                W2_all, S2_all, dMfp8, dMs, g_moe_offs, g_moe_tki, g_moe_out_f32, top_k, hidden, inter_local
+        int n_sweeps = (T >= 1536) ? 4 : ((T >= 768) ? 2 : 1);
+        static int use_fused_gu = -1;
+        if (use_fused_gu < 0) {
+            const char* ev = getenv("FUEGO_MOE_PREFILL_FUSED_GU");
+            use_fused_gu = (ev && ev[0] == '0') ? 0 : 1;
+        }
+        if (use_fused_gu) {
+            // Concurrent multi-sweep fused W1+W3+SwiGLU->M4: adjacent sweeps share hot expert W in L2!
+            fuego_moe_prefill_tc_mxf4_gu_fast_kernel<<<dim3(N_EXPERTS * n_sweeps, mt), 256, 0, stream>>>(
+                W1_all, S1_all, W3_all, S3_all, dXfp8, dXs, topk_weights, g_moe_offs, g_moe_tki,
+                dMfp8, dMs, top_k, inter_local, hidden, swiglu_limit, n_sweeps
             );
         } else {
+            fuego_moe_prefill_tc_mxf4_k64_kernel<0><<<dim3(2 * mt, N_EXPERTS), 256, 0, stream>>>(
+                W1_all, S1_all, W3_all, S3_all, dXfp8, dXs, g_moe_offs, g_moe_tki,
+                g_moe_mid_bf16, g_moe_up_bf16, nullptr, top_k, inter_local, hidden, mt
+            );
+            int m_blks = (int)(mid_elems >> 5);
+            fuego_moe_swiglu_to_mxf4_kernel<<<(m_blks + 3) / 4, 128, 0, stream>>>(
+                g_moe_mid_bf16, g_moe_up_bf16, topk_weights, dMfp8, dMs, n_tk, inter_local, swiglu_limit
+            );
+        }
+        if (inter_local <= 576 && (hidden & 1) == 0) {
+            cudaMemsetAsync(out_bf16, 0, out_elems * sizeof(__nv_bfloat16), stream);
+            int n_m64 = (hidden + 63) / 64;
+            int m_tiles_per_cta = (n_m64 >= 40) ? 10 : ((n_m64 >= 16) ? 4 : 1);
+            int n_m_chunks = (n_m64 + m_tiles_per_cta - 1) / m_tiles_per_cta;
+            // Grid (N_EXPERTS * n_sweeps, n_m_chunks): adjacent sweeps share hot expert W2 in L2 while
+            // M4 (7.1 MB) + Out_bf16_slice (5.2 MB) BOTH stay 100% pinned in GB10's 24 MB L2 cache!
+            fuego_moe_prefill_tc_mxf4_w2_fast_kernel<<<dim3(N_EXPERTS * n_sweeps, n_m_chunks), 256, 0, stream>>>(
+                W2_all, S2_all, dMfp8, dMs, g_moe_offs, g_moe_tki,
+                reinterpret_cast<__nv_bfloat16*>(out_bf16), top_k, hidden, inter_local, m_tiles_per_cta, n_sweeps
+            );
+        } else {
+            cudaMemsetAsync(g_moe_out_f32, 0, out_elems * sizeof(float), stream);
             fuego_moe_prefill_tc_mxf4_k64_kernel<1><<<dim3((hidden + 63) / 64, N_EXPERTS), 256, 0, stream>>>(
                 W2_all, S2_all, nullptr, nullptr, dMfp8, dMs, g_moe_offs, g_moe_tki,
                 nullptr, nullptr, g_moe_out_f32, top_k, hidden, inter_local, 0
             );
+            fuego_f32_to_bf16_kernel<<<(int)(((out_elems + 3) / 4 + 255) / 256), 256, 0, stream>>>(
+                g_moe_out_f32, reinterpret_cast<__nv_bfloat16*>(out_bf16), (int)out_elems
+            );
         }
-        fuego_f32_to_bf16_kernel<<<(int)((out_elems + 255) / 256), 256, 0, stream>>>(
-            g_moe_out_f32, reinterpret_cast<__nv_bfloat16*>(out_bf16), (int)out_elems
-        );
         return 1;
     }
 
@@ -1703,7 +1802,7 @@ extern "C" int fuego_launch_ds_mxfp4_moe_prefill(
     fuego_moe_prefill_tc_mxfp4_w2_kernel<<<g2, 256, 0, stream>>>(
         W2_all, S2_all, dMfp8, dMs, g_moe_offs, g_moe_tki, g_moe_out_f32, top_k, hidden, inter_local
     );
-    fuego_f32_to_bf16_kernel<<<(int)((out_elems + 255) / 256), 256, 0, stream>>>(
+    fuego_f32_to_bf16_kernel<<<(int)(((out_elems + 3) / 4 + 255) / 256), 256, 0, stream>>>(
         g_moe_out_f32, reinterpret_cast<__nv_bfloat16*>(out_bf16), (int)out_elems
     );
     return 1;
@@ -1945,7 +2044,7 @@ extern "C" int fuego_cublaslt_mxfp4_dense_gemm(
         const char* ev = getenv("FUEGO_CUBLASLT_MXFP4_DENSE");
         use_lt_fp4 = (ev && ev[0] == '0') ? 0 : 1;
     }
-    if (use_lt_fp4 && T >= 64 && (M & 15) == 0 && (K & 63) == 0) {
+    if (use_lt_fp4 && T >= 16 && (M & 15) == 0 && (K & 63) == 0) {
         if (fuego_cublaslt_mxfp4_gemm(W4, S4, X_bf16, Y_bf16, M, K, T, accum, stream)) return 1;
     }
     size_t need_x = (size_t)T * (K >> 1);
