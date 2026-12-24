@@ -435,5 +435,19 @@
         "quantization": "NVFP4"
       }
     }
+  },
+  "concurrency_sweep": {
+    "muse2": {
+      "artifact": "bench/results/runs/muse2/concurrency_sweep.json",
+      "sha256": "009a4bb243cbcefa24a72a6a4c775eff2b046e50d5dfd04eef8e8e935c0e1e14",
+      "revision": "ab576fa69cc48257f9cf3b1e0bce8cb37d309808",
+      "measured_at": "2026-12-24T21:35:10Z"
+    },
+    "muse4": {
+      "artifact": "bench/results/runs/muse4/concurrency_sweep.json",
+      "sha256": "ab522ecd91cd44900b31891d4b844d3bb6cba49f3002377216b86eb218c2efd3",
+      "revision": "ab576fa69cc48257f9cf3b1e0bce8cb37d309808",
+      "measured_at": "2026-12-24T21:12:06Z"
+    }
   }
 }
