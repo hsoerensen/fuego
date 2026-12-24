@@ -3,7 +3,7 @@
   "status": {
     "muse1": "ready",
     "muse2": "ready",
-    "muse4": "tuning",
+    "muse4": "ready",
     "deep4-switch": "tuning",
     "deep4-ring": "tuning"
   },
@@ -138,48 +138,48 @@
       "topology": "switch",
       "source": {
         "kind": "sse",
-        "sha256": "ac98fdd3e07433eb4a313c5a1cba0857a389456b570ea412d6f3bb5b8154df90",
+        "sha256": "e0e1bdedd53559d7488991e99a4f1c7a0bf77be1070e46e154e7732c0dbbffa4",
+        "revision": "ab576fa69cc48257f9cf3b1e0bce8cb37d309808",
         "artifact": "bench/results/runs/muse4/speed.json",
-        "measured_at": "2026-12-24T17:30:00Z",
-        "revision": "84e1536f7ac36b5fcf2739fa78116143b8d37e3e"
+        "measured_at": "2026-12-24T19:00:00Z"
       },
       "decode": {
-        "code_python": 124.82,
-        "code_rust": 58.55,
-        "chat_tech": 42.64,
-        "json_struct": 165.94,
-        "agentic_edit": 55.85
+        "code_python": 127.37,
+        "code_rust": 57.99,
+        "chat_tech": 43.33,
+        "json_struct": 160.5,
+        "agentic_edit": 55.27
       },
       "prefill": {
         "512": {
           "tokens": 606,
-          "tps": 2142.4
+          "tps": 2094.2
         },
         "1024": {
           "tokens": 1111,
-          "tps": 2424.8
+          "tps": 2408.9
         },
         "2048": {
           "tokens": 2119,
-          "tps": 2305.5
+          "tps": 2285.0
         },
         "4096": {
           "tokens": 4135,
-          "tps": 2369.2
+          "tps": 2336.1
         }
       },
       "concurrency": {
         "1": {
-          "aggregate": 190.3,
-          "ttft_ms": 58.3
+          "aggregate": 207.54,
+          "ttft_ms": 54.9
         },
         "4": {
-          "aggregate": 112.27,
-          "ttft_ms": 221.4
+          "aggregate": 104.34,
+          "ttft_ms": 227.3
         }
       },
-      "prefix_ms": 59.37,
-      "prefix_gain": 7.77
+      "prefix_ms": 60.3,
+      "prefix_gain": 7.72
     },
     "deep4-switch": {
       "model": "deep",
@@ -309,13 +309,29 @@
       "topology": "switch",
       "source": {
         "kind": "eval",
-        "sha256": "2c1792a5cbc68329f6c0f1149459e3924ea6face25bb4d893b07bf4afa8c4acb",
-        "revision": "84e1536f7ac36b5fcf2739fa78116143b8d37e3e",
+        "sha256": "adc034000cfad21332b3e5662220cec874c8c95809faee14fb573a75cba06a50",
+        "revision": "ab576fa69cc48257f9cf3b1e0bce8cb37d309808",
         "artifact": "bench/results/runs/muse4/eval.json",
-        "measured_at": "2026-12-24T16:56:00Z"
+        "measured_at": "2026-12-24T19:17:00Z"
       },
-      "exact_match_ar": false,
+      "exact_match_ar": true,
       "scores": {
+        "gpqa": [
+          35,
+          60
+        ],
+        "mmlu_pro": [
+          38,
+          60
+        ],
+        "ifeval": [
+          43,
+          60
+        ],
+        "livecodebench": [
+          34,
+          60
+        ],
         "gsm8k": [
           39,
           40
@@ -324,6 +340,11 @@
           20,
           20
         ]
+      },
+      "index_v1": {
+        "protocol_sha256": "4348240469357cc5c931d14f881af06a4b3e6640c7cce7c7f09063c836c34ff0",
+        "weights_revision": "10be8b0abc62ea899ac715f7d9ad29517b203604",
+        "quantization": "NVFP4"
       }
     },
     "muse1": {
