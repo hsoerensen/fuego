@@ -33,10 +33,10 @@
       "dataset_url": "https://huggingface.co/datasets/TIGER-Lab/MMLU-Pro",
       "dataset_revision": "b189ec765aa7ed75c8acfea42df31fdae71f97be",
       "split": "test",
-      "selection": "first_60_deterministic",
+      "selection": "stratified_14_categories_sha256_seed (5 each math/physics/chemistry/law, 4 each other 10 categories)",
       "total": 60,
       "metric": "accuracy",
-      "task_ids_sha256": "7b8af2e1d87a6d7aed594242ffb2e58b9cc76e54d069f20b919bd1cb89da7293"
+      "task_ids_sha256": "3319489cb323aa94893996637ff04e59da0d92fced7f28792a7d2ff32b038884"
     },
     "gpqa": {
       "category": "Reasoning",
@@ -44,10 +44,10 @@
       "dataset_url": "https://huggingface.co/datasets/fingertap/GPQA-Diamond",
       "dataset_revision": "68be7564497676e07a77a042fdb587deb88c51c3",
       "split": "test",
-      "selection": "first_60_deterministic",
+      "selection": "sha256_seed_60_of_198",
       "total": 60,
       "metric": "accuracy",
-      "task_ids_sha256": "38e3e106764f5f7d8a534450704b8d5b27b59ef7d9f0e9bb4e38ec10988d1cbb"
+      "task_ids_sha256": "d572f7b362f38d327facbfc450323d7d5c0dde9d7f35338bb6929e8330cac611"
     },
     "livecodebench": {
       "category": "Coding",
@@ -55,10 +55,10 @@
       "dataset_url": "https://huggingface.co/datasets/livecodebench/code_generation_lite",
       "dataset_revision": "0fe84c3912ea0c4d4a78037083943e8f0c4dd505",
       "split": "test6",
-      "selection": "first_60_deterministic",
+      "selection": "stratified_platform_difficulty_sha256_seed (30 atcoder stdin + 30 leetcode functional; 10 easy/10 medium/10 hard each; all public+private tests)",
       "total": 60,
       "metric": "pass@1",
-      "task_ids_sha256": "9fe67f7234452eaa43909933c96444e01f23590e7919c6e532533f87f230ced1"
+      "task_ids_sha256": "3dad33ce830fb3944414d6bb65c09feaf54632002760db05a06e0776153ac651"
     },
     "ifeval": {
       "category": "Instruction Following",
@@ -66,10 +66,10 @@
       "dataset_url": "https://huggingface.co/datasets/google/IFEval",
       "dataset_revision": "966cd89545d6b6acfd7638bc708b98261ca58e84",
       "split": "train",
-      "selection": "first_60_deterministic",
+      "selection": "sha256_seed_60_of_541_strict_prompt",
       "total": 60,
       "metric": "strict_prompt_accuracy",
-      "task_ids_sha256": "259959b14bc0af606ffea7f809d088aac6db7e715e99662d4cdddcaa5bf791cd"
+      "task_ids_sha256": "46c84837737bdd42ffb8de169f464dff8e5a1e9db10e1899430a1709eeabd613"
     }
   },
   "diagnostics": {
@@ -83,5 +83,7 @@
       "metric": "pass@1",
       "harness": "scripts/eval_fuego.py"
     }
-  }
+  },
+  "harness_sha256": "390c8f629d8680b7361e5cf240096ca33b10880b72504dd8611b489873600634",
+  "sampling_seed": "fuego-quality-v1"
 }
