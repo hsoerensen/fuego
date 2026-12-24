@@ -75,7 +75,9 @@ def sse_chat(url: str, model: str, messages, max_tokens: int = 256, reasoning_ef
             ch = obj.get("choices") or []
             if ch:
                 delta = ch[0].get("delta") or {}
-                content = delta.get("content") or delta.get("reasoning_content") or ""
+                if reasoning_effort == "none" and delta.get("reasoning_content"):
+                    raise RuntimeError("Unexpected reasoning_content emitted while reasoning_effort='none'")
+                content = delta.get("content") or ""
                 if content:
                     if t_first is None:
                         t_first = time.perf_counter()
@@ -83,7 +85,7 @@ def sse_chat(url: str, model: str, messages, max_tokens: int = 256, reasoning_ef
                     text_parts.append(content)
     t_end = time.perf_counter()
     if t_first is None:
-        t_first = t_end
+        raise RuntimeError("No visible content tokens received in SSE stream")
     ttft_ms = (t_first - t0) * 1e3
     total_ms = (t_end - t0) * 1e3
     gen_s = max(t_end - t_first, 1e-6)

@@ -38,22 +38,28 @@ def unrounded_median_total_tps(repeats) -> float:
 
 def is_server_capacity_http_error(exc: Exception) -> bool:
     if isinstance(exc, urllib.error.HTTPError):
-        if exc.code in (429, 503, 507):
+        if exc.code in (429, 507):
             return True
-        try:
-            body = exc.read().decode("utf-8", errors="ignore").lower()
-            if any(k in body for k in ("capacity", "out of memory", "oom", "queue full", "slots exhausted", "too many requests")):
-                return True
-        except Exception:
-            pass
+        if exc.code == 503:
+            try:
+                body = exc.read().decode("utf-8", errors="ignore").lower()
+                if any(k in body for k in ("capacity", "out of memory", "queue full", "slots exhausted", "too many requests", "kv cache full", "server overloaded")):
+                    return True
+            except Exception:
+                pass
     return False
 
 
 def run_level_repeat(url: str, model: str, setup: str, sz: int, cal_body: str, c: int, pass_idx: int, rep: int, max_tokens: int):
     _ = sse_chat(url, model, [{"role": "user", "content": f"Reset conc {sz} c{c} p{pass_idx} r{rep}."}], max_tokens=2)
 
-    # Barrier with c workers + 1 coordinator so wall_ms starts cleanly at simultaneous release
-    barrier = threading.Barrier(c + 1)
+    # Barrier action stamps t_wall0 BEFORE releasing any worker so total_ms <= wall_ms always holds!
+    wall_start = [0.0]
+
+    def mark_release():
+        wall_start[0] = time.perf_counter()
+
+    barrier = threading.Barrier(c + 1, action=mark_release)
     results = [None] * c
     capacity_hits = []
     fatal_errors = []
@@ -99,10 +105,9 @@ def run_level_repeat(url: str, model: str, setup: str, sz: int, cal_body: str, c
     for t in threads:
         t.start()
     barrier.wait(timeout=30)
-    t_wall0 = time.perf_counter()
     for t in threads:
         t.join()
-    wall_ms = round((time.perf_counter() - t_wall0) * 1e3, 2)
+    wall_ms = round((time.perf_counter() - wall_start[0]) * 1e3, 2)
 
     if fatal_errors:
         raise RuntimeError(f"Invalid sweep run at ctx={sz} c={c} p{pass_idx} r{rep}: {'; '.join(fatal_errors[:3])}")

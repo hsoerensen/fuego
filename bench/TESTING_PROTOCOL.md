@@ -25,7 +25,7 @@ Each profile is uniquely keyed by model family, Spark count, and interconnect to
 
 ## 2. Standard Test Suite (Every Local Model Release)
 
-Run all 4 stages on the **same `engine_revision`** with deterministic greedy decoding (`temperature = 0.0`, `reasoning_effort = "none"` unless a thinking profile is explicitly being defined as a separate protocol):
+Run Stages 1-3 for every solo `"ready"` release (plus Stage 4 for shared-use concurrency results) on the **same `engine_revision`** with deterministic greedy decoding (`temperature = 0.0`, `reasoning_effort = "none"` unless a thinking profile is explicitly being defined as a separate protocol):
 
 ### Stage 1: Exactness Parity & Diagnostic Sanity (`scripts/eval_fuego.py`)
 - **Exact AR Parity**: `5 / 5` prompts (`--parity-prompts 5 --parity-tokens 64`) comparing speculative decode (`use_spec = true`) against plain autoregressive decode (`use_spec = false`).
@@ -50,7 +50,7 @@ Run all 4 stages on the **same `engine_revision`** with deterministic greedy dec
 1. **5-Workload SSE Decode**: `code_python`, `code_rust`, `chat_tech`, `json_struct`, `agentic_edit` (`256` output tokens each), cold prefill (`512`, `1024`, `2048`, `4096`), prefix cache speedup, and baseline concurrency sanity.
 2. **1K / 8K / 32K Long-Context Sweep** (embedded as nested `context_sweep.sizes` inside `bench/results/runs/<profile>/speed.json`):
    - Target input lengths: `1024`, `8192`, `32768` (`prompt_tokens` calibrated within `+/- 32` tokens).
-   - `3` fresh cold trials (`cached_prefix_tokens <= 68`) + `3` prefix-cached follow-up trials per length (`18` trials total).
+   - `3` fresh cold trials (`cached_prefix_tokens` strictly `0` or `68`) + `3` prefix-cached follow-up trials per length (`18` trials total).
    - Exact `256` visible output tokens per trial (`completion_tokens == 256`), recording `prompt_id`, `prompt_tokens`, `cached_prefix_tokens`, `completion_tokens`, `ttft_ms`, `decode_tps`, `total_ms`.
    - Metadata fields: `model`, `setup`, `topology`, `engine_revision`, `output_budget: 256`, `reasoning_effort: "none"`.
 
