@@ -208,6 +208,8 @@ def validate():
                     req(sz_obj["peak_confirmed"] is False, f"concurrency_sweep.{key}.{sz_k}: safety_limit must have peak_confirmed=false")
                 lvls = sz_obj.get("levels")
                 req(isinstance(lvls, dict) and "1" in lvls, f"concurrency_sweep.{key}.{sz_k}: missing level 1")
+                if sz_obj["stop_reason"] == "decline":
+                    req({"1", "2", "4", "8"} <= set(lvls), f"concurrency_sweep.{key}.{sz_k}: decline sweep must cover at least 1, 2, 4, 8")
                 for c_str, lv in lvls.items():
                     st = lv.get("status")
                     req(st in {"ok", "capacity_exceeded"}, f"concurrency_sweep.{key}.{sz_k}.c{c_str}: invalid status")

@@ -58,16 +58,17 @@ Run Stages 1-3 for every solo `"ready"` release (plus Stage 4 for shared-use con
 - Output artifact: `bench/results/runs/<profile>/concurrency_sweep.json`, referenced from top-level `v1.json` `"concurrency_sweep"`.
 - Target sizes: `1024`, `8192`, `32768` (starting with `8192`).
 - **Level 1**: Anchored directly to validated Stage 3 `context_sweep` fresh trials (`{"status": "ok", "source": "context_sweep_anchor"}`), verifying matching `setup`, `model`, `topology`, and `engine_revision`.
-- **Adaptive search (`c = 2, 4, 8, 16, ...`)**:
+- **Adaptive search (`1, 2, 4, 8, ...`)**:
+  - Minimum doubling sweep is `1, 2, 4, 8` wherever safe (stopping earlier ONLY on confirmed `capacity_exceeded`).
   - Balanced unique fresh prompts per concurrent slot (unique `prompt_id` per pass/recheck, calibrated within `+/- 32` of target length, `cached_prefix_tokens` strictly `0` or `68`, `256` visible output tokens per user).
   - Exactly `3` full repeats (`repeat: 1..3`) per level, starting `wall_ms` cleanly at simultaneous barrier release and recording every slot's individual `ttft_ms`, `decode_tps`, `total_ms` (measured from submission including any queueing), `prompt_tokens`, `cached_prefix_tokens`, `completion_tokens`, and `ok`.
-  - Score per repeat = unrounded `1000.0 * sum(completion_tokens) / wall_ms`; level score = unrounded median across the 3 repeats. Ties break strictly toward smaller `c` via `(rate, -c)`.
-  - On first drop/tie below best observed rank, run a fresh 3-repeat confirmation recheck (store confirmed pass in `repeats`, preserve initial pass in `recheck_initial_repeats`, set `rechecked: true`).
-  - Only reproducible explicit server capacity rejections (confirmed across two independent attempts) record `{"status": "capacity_exceeded", "reason": "server_capacity", "confirmed": true}` (zero raw exception strings). Any malformed token count, cache violation, missing usage field, or network error aborts the sweep.
-  - Once decline or `capacity_exceeded` is confirmed, refine intermediate midpoints around `best_c` and recompute `peak_concurrency` across all `status == "ok"` levels by unrounded `(rate, -c)`.
-  - Retain all tested qualifying levels including the decline; omit higher unattempted levels after a hard `capacity_exceeded` or `safety_limit` stop.
+  - Score per repeat = unrounded `1000.0 * sum(completion_tokens) / wall_ms`; level score = unrounded median across the 3 repeats. Maintain a running best across all completed doublings, breaking exact ties strictly toward smaller `c` via `(rate, -c)`.
+  - On any dip or tie against the running best, run a fresh 3-repeat confirmation recheck (retain initial 3 repeats in `recheck_initial_repeats`, store final 3 repeats in `repeats`, set `rechecked: true`). At `c = 2` and `c = 4`, ALWAYS continue doubling even after a confirmed dip (no arbitrary noise cutoff). At `c >= 8`, a confirmed dip or tie stops doubling (`stop_reason = "decline"`).
+  - Only reproducible explicit server capacity rejections (confirmed across two independent attempts) record `{"status": "capacity_exceeded", "reason": "server_capacity", "confirmed": true}` (zero raw exception strings) and stop doubling early. Any malformed token count, cache violation, missing usage field, or network error aborts the sweep.
+  - Once doubling stops, refine midpoints between the best doubling and its nearest tested doubling neighbors on each side (including a rejected/declined upper boundary), then recompute `peak_concurrency` across all `status == "ok"` levels by unrounded `(rate, -c)`.
+  - Retain all tested qualifying levels including the decline; omit higher unattempted levels after a hard `capacity_exceeded` or `safety_limit` stop. Interrupted sweeps must resume to completion before publishing.
   - Include top-level `max_concurrent_slots` (for transparent queue disclosure) and per-size `stop_reason` (`"decline" | "capacity_exceeded" | "safety_limit"`), `peak_concurrency`, and `peak_confirmed` (`false` on `safety_limit`).
-  - Publish only completed sweeps, never partial levels.
+  - Publish only completed sweeps, never partial levels. Keep controlled serial-vs-batch diagnostics separate from scored sweeps.
 - **Productive Concurrency & Speed Score v1 Derived Rule** (computed by the website directly from raw sweep artifacts; no extra artifact fields required):
   - Per input size, let `solo_ttft_median` be the unrounded median of the 3 fresh solo `ttft_ms` trials from Stage 3 `context_sweep`.
   - For each completed level `c` (including solo `c = 1`), pool all requests across the 3 final repeats (`3 * c` requests, including queueing in `ttft_ms`).

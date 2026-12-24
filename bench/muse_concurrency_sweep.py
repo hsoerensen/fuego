@@ -1,29 +1,27 @@
 #!/usr/bin/env python3
 """Adaptive peak-finding multi-user concurrency sweep for released Fuego Muse setups.
 
-Starts at level 1 (anchored to validated context_sweep fresh trials), then doubles
-(2, 4, 8, 16, ...) measuring 3 full repeats per level (unique fresh prompts calibrated
-within +/-32 tokens of target input length, cached_prefix_tokens in {0, 68}, 256 visible
-output tokens per user, temperature=0.0, reasoning_effort="none").
-
-Adaptive peak-finding rule:
-- Score at each level c = unrounded median across 3 repeats of (1000.0 * sum(completion_tokens) / wall_ms).
-- Ties break strictly toward smaller c: rank key = (unrounded_median_tps, -c).
-- Double c while throughput strictly improves (or wins rank key) up to max_safe_concurrency.
-- On the first drop below best observed throughput, run a fresh 3-repeat confirmation recheck
-  (distinct prompt_ids; initial 3 repeats preserved in recheck_initial_repeats, confirmed 3 in repeats).
-- Only reproducible explicit server capacity rejections (HTTP 429/503/capacity error confirmed across
-  two independent attempts) record {"status": "capacity_exceeded", "reason": "server_capacity", "confirmed": true}.
-  All other errors (wrong token counts, bad cache state, network/missing fields) abort the run.
-- Once decline or capacity_exceeded is confirmed, refine intermediate midpoints around best_c and
-  recompute peak_concurrency across all status=="ok" levels by (unrounded_median_tps, -c).
+Canonical rule (aligned with bench/TESTING_PROTOCOL.md and enfuego.dev):
+- Starts at level 1 (anchored to validated context_sweep fresh trials).
+- Minimum doubling sweep: 1, 2, 4, 8 (stopping earlier ONLY on confirmed server_capacity).
+- At c=2 and c=4, recheck any dip/tie against running best (retaining both passes, using
+  final pass) and ALWAYS continue doubling.
+- At c >= 8, a confirmed dip or tie against running best stops doubling (stop_reason="decline").
+- Confirmed reproducible server capacity rejection (two independent attempts) stops immediately
+  with {"status": "capacity_exceeded", "reason": "server_capacity", "confirmed": true}.
+- Midpoint refinement: refine midpoints between best doubling and its nearest tested neighbors
+  on each side (including a rejected upper boundary), then rank all status=="ok" levels by
+  unrounded (median_total_tps, -c).
+- Supports --checkpoint JSON file so multi-window runs resume cleanly without losing completed levels.
 """
 import argparse
 import json
+import os
 import statistics
 import threading
 import time
 import urllib.error
+from pathlib import Path
 
 from muse_context_sweep import build_prompt_for_target, detect_model, sse_chat
 
@@ -34,6 +32,10 @@ def unrounded_median_total_tps(repeats) -> float:
         tot_toks = sum(r["completion_tokens"] for r in rep["requests"])
         vals.append(1000.0 * tot_toks / rep["wall_ms"])
     return float(statistics.median(vals))
+
+
+def rank_key(tps: float, c: int) -> tuple[float, int]:
+    return (tps, -c)
 
 
 def is_server_capacity_http_error(exc: Exception) -> bool:
@@ -53,7 +55,6 @@ def is_server_capacity_http_error(exc: Exception) -> bool:
 def run_level_repeat(url: str, model: str, setup: str, sz: int, cal_body: str, c: int, pass_idx: int, rep: int, max_tokens: int):
     _ = sse_chat(url, model, [{"role": "user", "content": f"Reset conc {sz} c{c} p{pass_idx} r{rep}."}], max_tokens=2)
 
-    # Barrier action stamps t_wall0 BEFORE releasing any worker so total_ms <= wall_ms always holds!
     wall_start = [0.0]
 
     def mark_release():
@@ -121,7 +122,6 @@ def measure_level(url: str, model: str, setup: str, sz: int, cal_body: str, c: i
     for rep in range(1, reps + 1):
         rep_rec, cap_hit = run_level_repeat(url, model, setup, sz, cal_body, c, pass_idx, rep, max_tokens)
         if cap_hit:
-            # Confirm reproducible explicit server capacity rejection on a second independent attempt
             print(f"[{setup} ctx={sz} c={c:2d}] Server capacity rejection observed; confirming with second independent attempt...", flush=True)
             _, cap_hit2 = run_level_repeat(url, model, setup, sz, cal_body, c, pass_idx + 100, 1, max_tokens)
             if not cap_hit2:
@@ -162,8 +162,18 @@ def load_level1_anchor_tps(speed_json_path: str, expected_setup: str, expected_m
     return float(statistics.median(vals))
 
 
-def rank_key(tps: float, c: int) -> tuple[float, int]:
-    return (tps, -c)
+def load_checkpoint(path: Path | None) -> dict:
+    if path and path.is_file():
+        return json.loads(path.read_text(encoding="utf-8"))
+    return {}
+
+
+def save_checkpoint(path: Path | None, ckpt: dict):
+    if not path:
+        return
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(ckpt, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
 
 
 def main():
@@ -179,11 +189,15 @@ def main():
     ap.add_argument("--max-seq", type=int, default=36864)
     ap.add_argument("--max-concurrent-slots", type=int, default=8)
     ap.add_argument("--max-safe-concurrency", type=int, default=32)
+    ap.add_argument("--checkpoint", default=None, help="Optional checkpoint JSON to resume completed levels across short windows")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
 
     model = detect_model(args.url)
     _ = sse_chat(args.url, model, [{"role": "user", "content": "Say ready in one word."}], max_tokens=8)
+
+    ckpt_path = Path(args.checkpoint) if args.checkpoint else None
+    ckpt = load_checkpoint(ckpt_path)
 
     out = {
         "version": 1,
@@ -206,68 +220,78 @@ def main():
         cal_txt = build_prompt_for_target(args.url, model, sz, f"CONC_CAL_{sz}_{int(time.time())}")
         cal_body = cal_txt.split("\n", 1)[1]
 
-        tested = {1: ({"status": "ok", "source": "context_sweep_anchor"}, l1_tps)}
-        best_c = 1
-        best_tps = l1_tps
-        stop_reason = "safety_limit"
-        stop_c = None
+        sz_ckpt = ckpt.setdefault(sz_str, {})
+        tested: dict[int, tuple[dict, float]] = {1: ({"status": "ok", "source": "context_sweep_anchor"}, l1_tps)}
+        for k_str, entry in sz_ckpt.items():
+            ck = int(k_str)
+            tps_val = unrounded_median_total_tps(entry["repeats"]) if entry.get("status") == "ok" and "repeats" in entry else 0.0
+            tested[ck] = (entry, tps_val)
 
-        # Phase 1: Exponential doubling (2, 4, 8, 16, ...)
+        best_dbl_c = 1
+        best_dbl_tps = l1_tps
+        stop_reason = "safety_limit"
+        doublings_tested = [1]
+
+        # Phase 1: Exponential doubling (minimum 1, 2, 4, 8 unless confirmed server_capacity)
         c = 2
         while c <= args.max_safe_concurrency:
-            entry, tps = measure_level(args.url, model, args.setup, sz, cal_body, c, 1, args.reps, args.max_tokens)
+            if c in tested:
+                entry, tps = tested[c]
+                print(f"[{args.setup} ctx={sz} c={c}] Resumed from checkpoint (status={entry['status']} tps={tps:.4f})", flush=True)
+            else:
+                entry, tps = measure_level(args.url, model, args.setup, sz, cal_body, c, 1, args.reps, args.max_tokens)
+                if entry["status"] == "ok" and rank_key(tps, c) <= rank_key(best_dbl_tps, best_dbl_c):
+                    print(f"[{args.setup} ctx={sz} c={c}] Dip/tie ({tps:.4f} vs best {best_dbl_tps:.4f} @ c={best_dbl_c}), confirming...", flush=True)
+                    entry2, tps2 = measure_level(args.url, model, args.setup, sz, cal_body, c, 2, args.reps, args.max_tokens)
+                    if entry2["status"] != "ok":
+                        entry, tps = entry2, 0.0
+                    else:
+                        entry2["rechecked"] = True
+                        entry2["recheck_initial_repeats"] = entry["repeats"]
+                        entry, tps = entry2, tps2
+                tested[c] = (entry, tps)
+                sz_ckpt[str(c)] = entry
+                save_checkpoint(ckpt_path, ckpt)
+
+            doublings_tested.append(c)
             if entry["status"] != "ok":
-                tested[c] = (entry, 0.0)
                 stop_reason = "capacity_exceeded"
-                stop_c = c
                 break
-            if rank_key(tps, c) <= rank_key(best_tps, best_c):
-                print(f"[{args.setup} ctx={sz} c={c}] Drop/tie ({tps:.4f} vs best {best_tps:.4f} @ c={best_c}), confirming...", flush=True)
-                entry2, tps2 = measure_level(args.url, model, args.setup, sz, cal_body, c, 2, args.reps, args.max_tokens)
-                if entry2["status"] != "ok":
-                    tested[c] = (entry2, 0.0)
-                    stop_reason = "capacity_exceeded"
-                    stop_c = c
-                    break
-                entry2["rechecked"] = True
-                entry2["recheck_initial_repeats"] = entry["repeats"]
-                tested[c] = (entry2, tps2)
-                if rank_key(tps2, c) > rank_key(best_tps, best_c):
-                    best_c, best_tps = c, tps2
-                    c *= 2
-                    continue
+            if rank_key(tps, c) > rank_key(best_dbl_tps, best_dbl_c):
+                best_dbl_c, best_dbl_tps = c, tps
+            elif c >= 8:
+                # Confirmed dip/tie at c >= 8 stops doubling; at c=2 and c=4 always continue through 8!
                 stop_reason = "decline"
-                stop_c = c
                 break
-            tested[c] = (entry, tps)
-            best_c, best_tps = c, tps
             c *= 2
 
-        # Phase 2: Midpoint bracket refinement around best_c
-        sorted_ok = sorted(k for k, (e, _) in tested.items() if e["status"] == "ok")
+        # Phase 2: Refine midpoints between best_dbl_c and its nearest tested doubling neighbors on each side
+        # (including a rejected/declined upper boundary)
+        doublings_sorted = sorted(doublings_tested)
+        idx = doublings_sorted.index(best_dbl_c)
         candidates = []
-        idx = sorted_ok.index(best_c)
         if idx > 0:
-            lo = sorted_ok[idx - 1]
-            if best_c - lo >= 2:
-                candidates.append((lo + best_c) // 2)
-        hi = stop_c if stop_c is not None else (sorted_ok[idx + 1] if idx + 1 < len(sorted_ok) else None)
-        if hi is not None and hi - best_c >= 2:
-            mid = (best_c + hi) // 2
-            candidates.append(mid)
-            if hi - best_c >= 4:
-                q1 = best_c + (hi - best_c) // 4
-                if q1 != mid and q1 not in candidates:
-                    candidates.append(q1)
+            lo = doublings_sorted[idx - 1]
+            if best_dbl_c - lo >= 2:
+                candidates.append((lo + best_dbl_c) // 2)
+        if idx + 1 < len(doublings_sorted):
+            hi = doublings_sorted[idx + 1]
+            if hi - best_dbl_c >= 2:
+                candidates.append((best_dbl_c + hi) // 2)
 
         for cand in sorted(set(candidates)):
-            if cand in tested or cand > args.max_safe_concurrency:
+            if cand > args.max_safe_concurrency:
                 continue
-            print(f"[{args.setup} ctx={sz}] Bracket refinement at c={cand}...", flush=True)
+            if cand in tested:
+                print(f"[{args.setup} ctx={sz} c={cand}] Refinement resumed from checkpoint", flush=True)
+                continue
+            print(f"[{args.setup} ctx={sz}] Midpoint refinement at c={cand}...", flush=True)
             entry, tps = measure_level(args.url, model, args.setup, sz, cal_body, cand, 1, args.reps, args.max_tokens)
             tested[cand] = (entry, tps)
+            sz_ckpt[str(cand)] = entry
+            save_checkpoint(ckpt_path, ckpt)
 
-        # Recompute peak_concurrency strictly across all status=="ok" levels by unrounded (rate, -c)
+        # Rank all status=="ok" tested levels by unrounded (rate, -c)
         ok_items = [(k, tps) for k, (e, tps) in tested.items() if e["status"] == "ok"]
         peak_c, _ = max(ok_items, key=lambda kv: rank_key(kv[1], kv[0]))
 
