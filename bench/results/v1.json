@@ -40,48 +40,48 @@
       "topology": "local",
       "source": {
         "kind": "sse",
-        "sha256": "1e8642ed676014f6bdcb553d3cd62987291b22d974bb9aaeefa5ee8f1ab350a1",
+        "sha256": "c1519bd357832dc4fa33387903867d16ab8dbdf3e183e16edf10fad9d14e2ecb",
+        "revision": "ab576fa69cc48257f9cf3b1e0bce8cb37d309808",
         "artifact": "bench/results/runs/muse1/speed.json",
-        "measured_at": "2026-12-24T17:30:00Z",
-        "revision": "84e1536f7ac36b5fcf2739fa78116143b8d37e3e"
+        "measured_at": "2026-12-24T19:22:00Z"
       },
       "decode": {
-        "code_python": 55.62,
-        "code_rust": 28.45,
-        "chat_tech": 19.28,
-        "json_struct": 76.43,
-        "agentic_edit": 27.71
+        "code_python": 57.24,
+        "code_rust": 32.44,
+        "chat_tech": 21.42,
+        "json_struct": 74.96,
+        "agentic_edit": 31.55
       },
       "prefill": {
         "512": {
           "tokens": 606,
-          "tps": 849.8
+          "tps": 1170.5
         },
         "1024": {
           "tokens": 1111,
-          "tps": 1857.7
+          "tps": 1934.3
         },
         "2048": {
           "tokens": 2119,
-          "tps": 1569.7
+          "tps": 1669.5
         },
         "4096": {
           "tokens": 4135,
-          "tps": 1732.0
+          "tps": 1686.4
         }
       },
       "concurrency": {
         "1": {
-          "aggregate": 90.39,
-          "ttft_ms": 153.9
+          "aggregate": 98.32,
+          "ttft_ms": 155.8
         },
         "4": {
-          "aggregate": 48.93,
-          "ttft_ms": 660.7
+          "aggregate": 44.46,
+          "ttft_ms": 678.5
         }
       },
-      "prefix_ms": 162.91,
-      "prefix_gain": 3.72
+      "prefix_ms": 163.04,
+      "prefix_gain": 3.85
     },
     "muse2": {
       "model": "muse",
@@ -353,10 +353,10 @@
       "topology": "local",
       "source": {
         "kind": "eval",
-        "sha256": "6706f1b6d5f4ee6b1535c2af102eb24e0d3d8f8a00a6449fc4449d64a2f50c83",
-        "revision": "84e1536f7ac36b5fcf2739fa78116143b8d37e3e",
+        "sha256": "52be421e52deecb1292787e6441ca4f2d863c5d4e4659e698b9c47559ef941dc",
+        "revision": "ab576fa69cc48257f9cf3b1e0bce8cb37d309808",
         "artifact": "bench/results/runs/muse1/eval.json",
-        "measured_at": "2026-12-24T18:23:00Z"
+        "measured_at": "2026-12-24T20:01:00Z"
       },
       "exact_match_ar": true,
       "scores": {
@@ -373,7 +373,7 @@
           60
         ],
         "livecodebench": [
-          32,
+          31,
           60
         ],
         "gsm8k": [
