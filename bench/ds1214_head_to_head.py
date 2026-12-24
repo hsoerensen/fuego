@@ -15,6 +15,7 @@ or dsv4-pico):
 """
 
 import argparse
+import concurrent.futures
 import json
 import sys
 import time
@@ -143,6 +144,8 @@ def main():
     ap.add_argument("--model", default=None)
     ap.add_argument("--out", required=True)
     ap.add_argument("--skip-ar", action="store_true")
+    ap.add_argument("--concurrency", default="1,4,8", help="Comma-separated multi-user concurrency levels (e.g. 1,4,8,16)")
+    ap.add_argument("--conc-tokens", type=int, default=128)
     ap.add_argument("--api-key", default=None)
     args = ap.parse_args()
     import os
@@ -161,7 +164,7 @@ def main():
     # Warmup (short 16-tok request so CUDA graphs & caches are warm)
     _ = sse_chat(args.url, model, [{"role": "user", "content": "Say hello in five words."}], 16, api_key=api_key)
 
-    results = {"label": args.label, "url": args.url, "model": model, "workloads": {}, "prefill": {}, "prefix_cache": {}}
+    results = {"label": args.label, "url": args.url, "model": model, "workloads": {}, "prefill": {}, "prefix_cache": {}, "concurrency": {}}
 
     # 1. 5 Decode workloads
     tps_list = []
@@ -229,6 +232,48 @@ def main():
         f"({results['prefix_cache']['speedup_x']:.2f}x faster, cached={results['prefix_cache']['turn2_cached_tokens']})",
         flush=True,
     )
+
+    # 4. Multi-User Concurrency (c = 1, 4, 8, ... simultaneous SSE streams, apples-to-apples!)
+    conc_prompts = [
+        "Write a concise Python binary search tree with insert and search methods.",
+        "Explain TCP congestion control (CUBIC vs BBR) clearly in bullet points.",
+        "Write a Rust function to parse a CSV line handling quoted commas, plus tests.",
+        "Design a clean PostgreSQL schema for a multi-tenant SaaS billing system.",
+        "Explain how CUDA warp shuffle reductions work and show a 32-thread sum example.",
+        "Write a TypeScript LRU cache with O(1) get and put operations.",
+        "Compare RoCEv2 and InfiniBand flow control (PFC + ECN vs credit-based).",
+        "Write a Go worker pool that processes jobs concurrently with context cancellation.",
+    ]
+    for c_str in [s.strip() for s in args.concurrency.split(",") if s.strip()]:
+        c = int(c_str)
+        def run_one(i):
+            prompt = f"[CONC_C{c}_U{i}_{int(time.time())}] " + conc_prompts[i % len(conc_prompts)]
+            return sse_chat(args.url, model, [{"role": "user", "content": prompt}], args.conc_tokens, api_key=api_key)
+        t_c0 = time.perf_counter()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=c) as ex:
+            outs = list(ex.map(run_one, range(c)))
+        wall_s = max(time.perf_counter() - t_c0, 1e-6)
+        tot_toks = sum(o["completion_tokens"] for o in outs)
+        agg_tps = round(tot_toks / wall_s, 2)
+        avg_user_tps = round(sum(o["decode_tps"] for o in outs) / len(outs), 2)
+        avg_ttft = round(sum(o["ttft_ms"] for o in outs) / len(outs), 1)
+        accs = [o.get("timings", {}).get("avg_tok_per_round", 0) for o in outs if o.get("timings", {}).get("avg_tok_per_round", 0) > 0]
+        avg_acc = round(sum(accs) / len(accs), 2) if accs else 0.0
+        results["concurrency"][str(c)] = {
+            "users": c,
+            "total_tokens": tot_toks,
+            "wall_s": round(wall_s, 3),
+            "agg_tps": agg_tps,
+            "per_user_tps": avg_user_tps,
+            "avg_ttft_ms": avg_ttft,
+            "avg_acc": avg_acc,
+        }
+        acc_str = f" | acc={avg_acc:.2f}" if avg_acc > 0 else ""
+        print(
+            f"  [concurrency c={c:2d}] {tot_toks:4d} tok in {wall_s:5.2f}s | agg={agg_tps:6.1f} tok/s | "
+            f"per_user={avg_user_tps:5.1f} tok/s | avg_TTFT={avg_ttft:6.1f}ms{acc_str}",
+            flush=True,
+        )
 
     with open(args.out, "w") as f:
         json.dump(results, f, indent=2)

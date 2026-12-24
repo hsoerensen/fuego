@@ -12,7 +12,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use fuego_model::deepseek_v41::{DSparkDrafter, DeepSeekV41Runner};
+use fuego_model::deepseek_v41::{DSparkDrafter, DeepSeekV41Runner, DsKvSlot};
 use fuego_rdma::{RdmaGroup, Topology};
 use serde::Serialize;
 use std::convert::Infallible;
@@ -305,17 +305,23 @@ fn run_ds1214_worker_loop(
     let conf_thresh: f32 = std::env::var("FUEGO_DSPARK_CONF_THRESH")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or(-0.45);
+        .unwrap_or(-0.85);
     let enable_copy_ext = std::env::var("FUEGO_DSPARK_COPY").map(|v| v != "0").unwrap_or(true);
     let enable_tree = std::env::var("FUEGO_TREE_DSPARK").map(|v| v != "0").unwrap_or(true);
     let tree_margin: f32 = std::env::var("FUEGO_TREE_MARGIN")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or(2.5);
+        .unwrap_or(2.0);
     let tree_max_nodes: usize = std::env::var("FUEGO_TREE_MAX_NODES")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or(8);
+        .unwrap_or(7);
+    const MAX_BATCH: usize = 16;
+    const BATCH_MAX_SEQ: usize = 2048;
+    let mut slot_pool: Vec<DsKvSlot> = (0..MAX_BATCH)
+        .map(|_| runner.alloc_kv_slot(BATCH_MAX_SEQ))
+        .collect();
+    let mut deferred_jobs: std::collections::VecDeque<DsJob> = std::collections::VecDeque::new();
     let max_t_chunk = runner.scratch.max_t;
     let mh_stride = runner.cfg.dspark_target_layer_ids.len() * runner.cfg.hidden_size * 2;
     let win_size = runner.cfg.sliding_window;
@@ -340,7 +346,12 @@ fn run_ds1214_worker_loop(
         let mut reply_tx = None;
 
         if rank == 0 {
-            match job_rx.as_ref().unwrap().recv() {
+            let next_job = if let Some(dj) = deferred_jobs.pop_front() {
+                Ok(dj)
+            } else {
+                job_rx.as_ref().unwrap().recv()
+            };
+            match next_job {
                 Ok(job) => {
                     let cap_p = runner.max_seq.saturating_sub(job.max_tokens.min(2048) + 16);
                     prompt_ids = if job.prompt_ids.len() > cap_p {
@@ -459,7 +470,490 @@ fn run_ds1214_worker_loop(
         }
         let prefill_ms = t_pf.elapsed().as_secs_f64() * 1e3;
 
-        // 2. Decode loop (DSpark speculative OR Plain AR)
+        // Check if additional concurrent requests arrived during User 0's prefill -> Continuous Multi-User Batching!
+        let mut pending_batch: Vec<DsJob> = Vec::new();
+        let mut enter_batch: u32 = 0;
+        if rank == 0 && first_tok != DS_EOS && max_tokens > 1 && prompt_ids.len() + max_tokens <= BATCH_MAX_SEQ - 32 {
+            while pending_batch.len() + 1 < MAX_BATCH {
+                match job_rx.as_ref().unwrap().try_recv() {
+                    Ok(j) => {
+                        if j.prompt_ids.len() + j.max_tokens <= BATCH_MAX_SEQ - 32 {
+                            pending_batch.push(j);
+                        } else {
+                            deferred_jobs.push_back(j);
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            if !pending_batch.is_empty() {
+                enter_batch = 1;
+            }
+        }
+        if let Some(ref mut grp) = runner.rdma {
+            let mut bflag = [0u8; 4];
+            if rank == 0 {
+                bflag = enter_batch.to_le_bytes();
+            }
+            rdma_bcast_bytes(grp, &mut bflag, 4);
+            let _ = grp.allreduce_argmax_f32(0, 0.0, 6);
+            enter_batch = u32::from_le_bytes(bflag);
+        }
+
+        if enter_batch != 0 {
+            struct BatchReq {
+                slot_id: usize,
+                prompt_tokens: usize,
+                max_tokens: usize,
+                kv_len: usize,
+                cur_tok: u32,
+                out_ids: Vec<u32>,
+                prefill_ms: f64,
+                t_dec: Instant,
+                rounds: usize,
+                stream_tx: Option<tokio::sync::mpsc::UnboundedSender<StreamItem>>,
+                reply_tx: Option<tokio::sync::oneshot::Sender<DsGenOut>>,
+            }
+            // Swap User 0's already-prefilled KV cache into slot_pool[0] in O(1) (zero GPU copy!)
+            std::mem::swap(&mut runner.kv_states, &mut slot_pool[0].kv_states);
+            std::mem::swap(&mut runner.engram_hash, &mut slot_pool[0].engram_hash);
+            if let Some(ref ds) = dspark {
+                unsafe {
+                    for (si, kw) in ds.kv_windows.iter().enumerate() {
+                        fuego_kernels::spark_cuda_memcpy_d2d_async(
+                            slot_pool[0].dspark_kv_windows[si].ptr,
+                            kw.ptr,
+                            win_layer_bytes,
+                            runner.stream,
+                        );
+                    }
+                    fuego_kernels::spark_cuda_memcpy_d2d_async(
+                        slot_pool[0].dspark_pending_mh.ptr,
+                        (runner.scratch.main_hiddens.ptr as *const u8).add((last_chunk_len - 1) * mh_stride)
+                            as *const std::ffi::c_void,
+                        mh_stride,
+                        runner.stream,
+                    );
+                }
+                slot_pool[0].dspark_pending_n = 0;
+            }
+
+            let enable_batch_dspark = std::env::var("FUEGO_BATCH_DSPARK").map(|v| v != "0").unwrap_or(true);
+            let batch_draft_len_env: Option<usize> = std::env::var("FUEGO_BATCH_DRAFT_LEN")
+                .ok()
+                .and_then(|s| s.parse().ok());
+
+            let mut active: Vec<BatchReq> = Vec::with_capacity(MAX_BATCH);
+            let mut free_slots: Vec<usize> = (1..MAX_BATCH).rev().collect();
+            if rank == 0 {
+                emit_tok(&stream_tx, first_tok);
+                active.push(BatchReq {
+                    slot_id: 0,
+                    prompt_tokens: prompt_ids.len(),
+                    max_tokens,
+                    kv_len: prompt_ids.len(),
+                    cur_tok: first_tok,
+                    out_ids: vec![first_tok],
+                    prefill_ms,
+                    t_dec: Instant::now(),
+                    rounds: 0,
+                    stream_tx,
+                    reply_tx,
+                });
+            }
+
+            loop {
+                // 1. Admit any pending or newly arrived concurrent requests into free slots!
+                if rank == 0 {
+                    while !free_slots.is_empty() && pending_batch.len() < free_slots.len() {
+                        match job_rx.as_ref().unwrap().try_recv() {
+                            Ok(j) => {
+                                if j.prompt_ids.len() + j.max_tokens <= BATCH_MAX_SEQ - 32 {
+                                    pending_batch.push(j);
+                                } else {
+                                    deferred_jobs.push_back(j);
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }
+
+                // Decide next lockstep command on rank 0: 1 = PACKED BATCH ADMIT, 2 = STEP, 0 = DONE
+                let mut cmd_buf = [0u8; 256];
+                let mut admit_jobs: Vec<(usize, DsJob, Vec<u32>)> = Vec::new();
+                if rank == 0 {
+                    if !pending_batch.is_empty() && !free_slots.is_empty() {
+                        let mut tot_p = 0usize;
+                        while !pending_batch.is_empty() && !free_slots.is_empty() {
+                            let next_len = pending_batch[0].prompt_ids.len().max(1);
+                            if !admit_jobs.is_empty() && tot_p + next_len > max_t_chunk {
+                                break;
+                            }
+                            let job = pending_batch.remove(0);
+                            let sid = free_slots.pop().unwrap();
+                            let pids = if job.prompt_ids.is_empty() { vec![DS_BOS] } else { job.prompt_ids.clone() };
+                            tot_p += pids.len();
+                            admit_jobs.push((sid, job, pids));
+                        }
+                        cmd_buf[0..4].copy_from_slice(&1u32.to_le_bytes());
+                        cmd_buf[4..8].copy_from_slice(&(admit_jobs.len() as u32).to_le_bytes());
+                        for (i, &(sid, _, ref pids)) in admit_jobs.iter().enumerate() {
+                            let off = 16 + i * 12;
+                            cmd_buf[off..off + 4].copy_from_slice(&(sid as u32).to_le_bytes());
+                            cmd_buf[off + 4..off + 8].copy_from_slice(&(pids.len() as u32).to_le_bytes());
+                        }
+                    } else if !active.is_empty() {
+                        let b = active.len();
+                        let bs = if enable_batch_dspark && dspark.is_some() {
+                            batch_draft_len_env.unwrap_or(4).clamp(1, 5)
+                        } else {
+                            0
+                        };
+                        cmd_buf[0..4].copy_from_slice(&2u32.to_le_bytes());
+                        cmd_buf[4..8].copy_from_slice(&(b as u32).to_le_bytes());
+                        cmd_buf[8..12].copy_from_slice(&(bs as u32).to_le_bytes());
+                        for (i, req) in active.iter().enumerate() {
+                            let off = 16 + i * 12;
+                            cmd_buf[off..off + 4].copy_from_slice(&(req.slot_id as u32).to_le_bytes());
+                            cmd_buf[off + 4..off + 8].copy_from_slice(&req.cur_tok.to_le_bytes());
+                            cmd_buf[off + 8..off + 12].copy_from_slice(&(req.kv_len as u32).to_le_bytes());
+                        }
+                    } else {
+                        cmd_buf[0..4].copy_from_slice(&0u32.to_le_bytes());
+                    }
+                }
+                if let Some(ref mut grp) = runner.rdma {
+                    rdma_bcast_bytes(grp, &mut cmd_buf, 4);
+                    let _ = grp.allreduce_argmax_f32(0, 0.0, 6);
+                }
+                let cmd = u32::from_le_bytes([cmd_buf[0], cmd_buf[1], cmd_buf[2], cmd_buf[3]]);
+                if cmd == 0 {
+                    break;
+                } else if cmd == 1 {
+                    let n_admit = u32::from_le_bytes([cmd_buf[4], cmd_buf[5], cmd_buf[6], cmd_buf[7]]) as usize;
+                    let mut a_sids = Vec::with_capacity(n_admit);
+                    let mut a_plens = Vec::with_capacity(n_admit);
+                    let mut tot_p = 0usize;
+                    for i in 0..n_admit {
+                        let off = 16 + i * 12;
+                        let sid = u32::from_le_bytes([cmd_buf[off], cmd_buf[off + 1], cmd_buf[off + 2], cmd_buf[off + 3]]) as usize;
+                        let plen = u32::from_le_bytes([cmd_buf[off + 4], cmd_buf[off + 5], cmd_buf[off + 6], cmd_buf[off + 7]]) as usize;
+                        a_sids.push(sid);
+                        a_plens.push(plen);
+                        tot_p += plen;
+                    }
+                    let mut pbytes = vec![0u8; tot_p * 4];
+                    if rank == 0 {
+                        let mut cur = 0usize;
+                        for &(_, _, ref pids) in &admit_jobs {
+                            for &tk in pids {
+                                pbytes[cur * 4..cur * 4 + 4].copy_from_slice(&tk.to_le_bytes());
+                                cur += 1;
+                            }
+                        }
+                    }
+                    if let Some(ref mut grp) = runner.rdma {
+                        rdma_bcast_bytes(grp, &mut pbytes, 5);
+                        let _ = grp.allreduce_argmax_f32(0, 0.0, 6);
+                    }
+                    let all_pids: Vec<u32> = (0..tot_p)
+                        .map(|i| u32::from_le_bytes([pbytes[i * 4], pbytes[i * 4 + 1], pbytes[i * 4 + 2], pbytes[i * 4 + 3]]))
+                        .collect();
+
+                    // Packed Batched Prefill: ALL newly arrived users run in ONE single 40-layer pass!
+                    let t_apf = Instant::now();
+                    let mut slot_of_tok = Vec::with_capacity(tot_p);
+                    let mut pos_of_tok = Vec::with_capacity(tot_p);
+                    let mut eval_indices = Vec::with_capacity(n_admit);
+                    let mut cur = 0usize;
+                    for (local_i, &plen) in a_plens.iter().enumerate() {
+                        for p in 0..plen {
+                            slot_of_tok.push(local_i);
+                            pos_of_tok.push(p);
+                        }
+                        cur += plen;
+                        eval_indices.push(cur - 1);
+                    }
+                    let mut pool_opts: Vec<Option<&mut DsKvSlot>> = slot_pool.iter_mut().map(Some).collect();
+                    let mut admit_refs: Vec<&mut DsKvSlot> = a_sids.iter().map(|&sid| pool_opts[sid].take().unwrap()).collect();
+                    for sr in &mut admit_refs {
+                        if let Some(ref mut eh) = sr.engram_hash {
+                            eh.reset();
+                        }
+                    }
+                    let first_preds = runner
+                        .forward_varlen_slots_gpu(&mut admit_refs, &all_pids, &slot_of_tok, &pos_of_tok, &eval_indices)
+                        .expect("packed batch prefill failed");
+                    if let Some(ref mut ds) = dspark {
+                        ds.seed_batch_prefill_kv(
+                            &mut admit_refs,
+                            runner.scratch.main_hiddens.ptr,
+                            &slot_of_tok,
+                            &pos_of_tok,
+                            &eval_indices,
+                            runner.cos_win.ptr as *const f32,
+                            runner.sin_win.ptr as *const f32,
+                            &mut runner.scratch,
+                            runner.stream,
+                        );
+                    }
+                    drop(admit_refs);
+                    let apf_ms = t_apf.elapsed().as_secs_f64() * 1e3;
+
+                    if rank == 0 {
+                        for (i, (slot_id, job, pids)) in admit_jobs.into_iter().enumerate() {
+                            let ft = first_preds[i].0;
+                            let mtok = job.max_tokens.max(1);
+                            if ft == DS_EOS || mtok == 1 {
+                                let out_vec = if ft == DS_EOS { Vec::new() } else { emit_tok(&job.stream_tx, ft); vec![ft] };
+                                let fr = if ft == DS_EOS { "stop" } else { "length" }.to_string();
+                                let timings = Timings {
+                                    prompt_tokens: pids.len(),
+                                    cached_prefix_tokens: 0,
+                                    completion_tokens: out_vec.len(),
+                                    prefill_ms: apf_ms,
+                                    decode_ms: 0.0,
+                                    tok_per_sec: 0.0,
+                                    rounds: 0,
+                                    avg_tok_per_round: 1.0,
+                                    draft_ms_avg: 0.0,
+                                    verify_ms_avg: 0.0,
+                                    saguaro_hits: 0,
+                                    saguaro_misses: 0,
+                                    mode: format!("ds1214-tp4-{}-batch", topo_label),
+                                };
+                                if let Some(tx) = job.stream_tx {
+                                    let _ = tx.send(StreamItem::Done(crate::server::GenerateOut {
+                                        token_ids: out_vec,
+                                        finish_reason: fr,
+                                        timings,
+                                    }));
+                                } else if let Some(tx) = job.reply_tx {
+                                    let _ = tx.send(DsGenOut { token_ids: out_vec, finish_reason: fr, timings });
+                                }
+                                free_slots.push(slot_id);
+                            } else {
+                                emit_tok(&job.stream_tx, ft);
+                                active.push(BatchReq {
+                                    slot_id,
+                                    prompt_tokens: pids.len(),
+                                    max_tokens: mtok,
+                                    kv_len: pids.len(),
+                                    cur_tok: ft,
+                                    out_ids: vec![ft],
+                                    prefill_ms: apf_ms,
+                                    t_dec: Instant::now(),
+                                    rounds: 0,
+                                    stream_tx: job.stream_tx,
+                                    reply_tx: job.reply_tx,
+                                });
+                            }
+                        }
+                    }
+                } else if cmd == 2 {
+                    let b = u32::from_le_bytes([cmd_buf[4], cmd_buf[5], cmd_buf[6], cmd_buf[7]]) as usize;
+                    let bs = u32::from_le_bytes([cmd_buf[8], cmd_buf[9], cmd_buf[10], cmd_buf[11]]) as usize;
+                    let mut sids = Vec::with_capacity(b);
+                    let mut ctoks = Vec::with_capacity(b);
+                    let mut poss = Vec::with_capacity(b);
+                    for i in 0..b {
+                        let off = 16 + i * 12;
+                        sids.push(u32::from_le_bytes([cmd_buf[off], cmd_buf[off + 1], cmd_buf[off + 2], cmd_buf[off + 3]]) as usize);
+                        ctoks.push(u32::from_le_bytes([cmd_buf[off + 4], cmd_buf[off + 5], cmd_buf[off + 6], cmd_buf[off + 7]]));
+                        poss.push(u32::from_le_bytes([cmd_buf[off + 8], cmd_buf[off + 9], cmd_buf[off + 10], cmd_buf[off + 11]]) as usize);
+                    }
+                    let mut pool_opts: Vec<Option<&mut DsKvSlot>> = slot_pool.iter_mut().map(Some).collect();
+                    let mut slot_refs: Vec<&mut DsKvSlot> = sids.iter().map(|&sid| pool_opts[sid].take().unwrap()).collect();
+
+                    if bs > 0 && dspark.is_some() {
+                        // Batched DSpark Speculative Step: B users x (bs + 1) tokens verified in ONE 120-TFLOPS pass!
+                        let ds = dspark.as_mut().unwrap();
+                        let start_poss: Vec<usize> = poss.iter().map(|&p| p - 1).collect();
+                        let drafts = ds.draft_batch_greedy(
+                            &mut slot_refs,
+                            &ctoks,
+                            &start_poss,
+                            bs,
+                            runner.embed_w.as_ref().unwrap(),
+                            runner.head_w.as_ref().unwrap(),
+                            runner.cos_win.ptr as *const f32,
+                            runner.sin_win.ptr as *const f32,
+                            &mut runner.scratch,
+                            runner.rdma.as_mut(),
+                            runner.stream,
+                        );
+                        let k_blk = bs + 1;
+                        let t_tot = b * k_blk;
+                        let mut ver_toks = Vec::with_capacity(t_tot);
+                        let mut slot_of_tok = Vec::with_capacity(t_tot);
+                        let mut pos_of_tok = Vec::with_capacity(t_tot);
+                        let eval_indices: Vec<usize> = (0..t_tot).collect();
+                        for i in 0..b {
+                            ver_toks.push(ctoks[i]);
+                            slot_of_tok.push(i);
+                            pos_of_tok.push(poss[i]);
+                            for j in 0..bs {
+                                ver_toks.push(drafts[i][j]);
+                                slot_of_tok.push(i);
+                                pos_of_tok.push(poss[i] + 1 + j);
+                            }
+                        }
+                        let preds = runner
+                            .forward_varlen_slots_gpu(&mut slot_refs, &ver_toks, &slot_of_tok, &pos_of_tok, &eval_indices)
+                            .expect("batch dspark verify failed");
+
+                        let mut accepted_all: Vec<(usize, Vec<u32>, bool)> = Vec::with_capacity(b);
+                        for i in 0..b {
+                            let base = i * k_blk;
+                            let mut n_match = 0usize;
+                            for j in 0..bs {
+                                if drafts[i][j] == preds[base + j].0 {
+                                    n_match += 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                            let mut emitted = Vec::with_capacity(n_match + 1);
+                            let mut hit_eos = false;
+                            for j in 0..n_match {
+                                let tk = drafts[i][j];
+                                if tk == DS_EOS {
+                                    hit_eos = true;
+                                    break;
+                                }
+                                emitted.push(tk);
+                            }
+                            let next_tok = preds[base + n_match].0;
+                            if !hit_eos {
+                                if next_tok == DS_EOS {
+                                    hit_eos = true;
+                                } else {
+                                    emitted.push(next_tok);
+                                }
+                            }
+                            let n_commit = if hit_eos { emitted.len() + 1 } else { n_match + 1 };
+                            runner.commit_batch_verify_slot(slot_refs[i], poss[i], n_commit, base);
+                            accepted_all.push((n_commit, emitted, hit_eos));
+                        }
+                        drop(slot_refs);
+
+                        if rank == 0 {
+                            let mut keep: Vec<BatchReq> = Vec::with_capacity(active.len());
+                            for (i, mut req) in active.into_iter().enumerate() {
+                                let (n_commit, emitted, hit_eos) = std::mem::take(&mut accepted_all[i]);
+                                req.kv_len += n_commit;
+                                req.rounds += 1;
+                                for tk in emitted {
+                                    if req.out_ids.len() < req.max_tokens {
+                                        req.out_ids.push(tk);
+                                        emit_tok(&req.stream_tx, tk);
+                                        req.cur_tok = tk;
+                                    }
+                                }
+                                let done_len = req.out_ids.len() >= req.max_tokens || req.kv_len + bs + 2 >= BATCH_MAX_SEQ;
+                                if hit_eos || done_len {
+                                    let dms = req.t_dec.elapsed().as_secs_f64() * 1e3;
+                                    let tps = if dms > 0.0 { req.out_ids.len() as f64 / (dms * 1e-3) } else { 0.0 };
+                                    let fr = if hit_eos { "stop" } else { "length" }.to_string();
+                                    let timings = Timings {
+                                        prompt_tokens: req.prompt_tokens,
+                                        cached_prefix_tokens: 0,
+                                        completion_tokens: req.out_ids.len(),
+                                        prefill_ms: req.prefill_ms,
+                                        decode_ms: dms,
+                                        tok_per_sec: tps,
+                                        rounds: req.rounds,
+                                        avg_tok_per_round: if req.rounds > 0 { req.out_ids.len() as f64 / req.rounds as f64 } else { 1.0 },
+                                        draft_ms_avg: 0.0,
+                                        verify_ms_avg: if req.rounds > 0 { dms / req.rounds as f64 } else { 0.0 },
+                                        saguaro_hits: 0,
+                                        saguaro_misses: 0,
+                                        mode: format!("ds1214-tp4-{}-bdspark{}", topo_label, b),
+                                    };
+                                    if let Some(tx) = req.stream_tx {
+                                        let _ = tx.send(StreamItem::Done(crate::server::GenerateOut {
+                                            token_ids: req.out_ids,
+                                            finish_reason: fr,
+                                            timings,
+                                        }));
+                                    } else if let Some(tx) = req.reply_tx {
+                                        let _ = tx.send(DsGenOut { token_ids: req.out_ids, finish_reason: fr, timings });
+                                    }
+                                    free_slots.push(req.slot_id);
+                                } else {
+                                    keep.push(req);
+                                }
+                            }
+                            active = keep;
+                        }
+                    } else {
+                        let preds = runner
+                            .forward_batch_decode_gpu(&mut slot_refs, &ctoks, &poss)
+                            .expect("batch decode failed");
+                        drop(slot_refs);
+
+                        if rank == 0 {
+                            let mut keep: Vec<BatchReq> = Vec::with_capacity(active.len());
+                            for (i, mut req) in active.into_iter().enumerate() {
+                                let nt = preds[i].0;
+                                req.kv_len += 1;
+                                req.rounds += 1;
+                                let done_eos = nt == DS_EOS;
+                                if !done_eos {
+                                    req.out_ids.push(nt);
+                                    emit_tok(&req.stream_tx, nt);
+                                    req.cur_tok = nt;
+                                }
+                                let done_len = req.out_ids.len() >= req.max_tokens || req.kv_len + 2 >= BATCH_MAX_SEQ;
+                                if done_eos || done_len {
+                                    let dms = req.t_dec.elapsed().as_secs_f64() * 1e3;
+                                    let tps = if dms > 0.0 { req.out_ids.len() as f64 / (dms * 1e-3) } else { 0.0 };
+                                    let fr = if done_eos { "stop" } else { "length" }.to_string();
+                                    let timings = Timings {
+                                        prompt_tokens: req.prompt_tokens,
+                                        cached_prefix_tokens: 0,
+                                        completion_tokens: req.out_ids.len(),
+                                        prefill_ms: req.prefill_ms,
+                                        decode_ms: dms,
+                                        tok_per_sec: tps,
+                                        rounds: req.rounds,
+                                        avg_tok_per_round: 1.0,
+                                        draft_ms_avg: 0.0,
+                                        verify_ms_avg: if req.rounds > 0 { dms / req.rounds as f64 } else { 0.0 },
+                                        saguaro_hits: 0,
+                                        saguaro_misses: 0,
+                                        mode: format!("ds1214-tp4-{}-batch{}", topo_label, b),
+                                    };
+                                    if let Some(tx) = req.stream_tx {
+                                        let _ = tx.send(StreamItem::Done(crate::server::GenerateOut {
+                                            token_ids: req.out_ids,
+                                            finish_reason: fr,
+                                            timings,
+                                        }));
+                                    } else if let Some(tx) = req.reply_tx {
+                                        let _ = tx.send(DsGenOut { token_ids: req.out_ids, finish_reason: fr, timings });
+                                    }
+                                    free_slots.push(req.slot_id);
+                                } else {
+                                    keep.push(req);
+                                }
+                            }
+                            active = keep;
+                        }
+                    }
+                }
+            }
+
+            // Restore runner's full max_seq=16384 kv_states from slot_pool[0]
+            std::mem::swap(&mut runner.kv_states, &mut slot_pool[0].kv_states);
+            std::mem::swap(&mut runner.engram_hash, &mut slot_pool[0].engram_hash);
+            cached_tokens.clear();
+            snap_prompt_tokens.clear();
+            continue;
+        }
+
+        // 2. Single-user (c=1) Decode loop (DSpark speculative OR Plain AR)
         let t_dec = Instant::now();
         let mut out_ids: Vec<u32> = Vec::with_capacity(max_tokens);
         let mut finish_reason = "length".to_string();
@@ -823,8 +1317,17 @@ async fn handle_chat(State(st): State<DsAppState>, Json(req): Json<ChatCompletio
                 StreamItem::Token(id) => {
                     acc_ids.push(id);
                     let decoded = tok.decode(&acc_ids, true).unwrap_or_default();
-                    let delta = if decoded.len() >= prev_len {
-                        let d = decoded[prev_len..].to_string();
+                    let delta = if !decoded.ends_with('\u{FFFD}') && decoded.len() > prev_len {
+                        let start = if decoded.is_char_boundary(prev_len) {
+                            prev_len
+                        } else {
+                            let mut s = prev_len.min(decoded.len());
+                            while s > 0 && !decoded.is_char_boundary(s) {
+                                s -= 1;
+                            }
+                            s
+                        };
+                        let d = decoded[start..].to_string();
                         prev_len = decoded.len();
                         d
                     } else {
@@ -935,8 +1438,17 @@ async fn handle_completions(State(st): State<DsAppState>, Json(req): Json<Comple
                 StreamItem::Token(id) => {
                     acc_ids.push(id);
                     let decoded = tok.decode(&acc_ids, true).unwrap_or_default();
-                    let delta = if decoded.len() >= prev_len {
-                        let d = decoded[prev_len..].to_string();
+                    let delta = if !decoded.ends_with('\u{FFFD}') && decoded.len() > prev_len {
+                        let start = if decoded.is_char_boundary(prev_len) {
+                            prev_len
+                        } else {
+                            let mut s = prev_len.min(decoded.len());
+                            while s > 0 && !decoded.is_char_boundary(s) {
+                                s -= 1;
+                            }
+                            s
+                        };
+                        let d = decoded[start..].to_string();
                         prev_len = decoded.len();
                         d
                     } else {
@@ -1051,7 +1563,7 @@ pub fn run_serve_ds1214(
     let max_t_alloc: usize = std::env::var("FUEGO_DS1214_MAX_T")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or(4352);
+        .unwrap_or(5632);
     let runner = DeepSeekV41Runner::load_layers(
         model_dir,
         &all_layers,

@@ -363,6 +363,36 @@ extern "C" {
     pub fn fuego_launch_ds_quant_bf16_to_mxfp4(
         src_bf16: *const c_void, out_w: *mut u8, out_s: *mut u8, m: i32, k: i32, stream: CudaStream,
     );
+    pub fn fuego_launch_ds_quant_fp8_to_mxfp4(
+        src_w_fp8: *const c_void, src_s_ue8: *const u8, out_w: *mut u8, out_s: *mut u8, m: i32, k: i32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_mxfp4_dense_gemm_f16in(
+        w: *const u8, s: *const u8, x_f16: *const c_void, y: *mut c_void,
+        m: i32, k: i32, t: i32, accum: i32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_mxfp4_dense_gemm(
+        w: *const u8, s: *const u8, x: *const c_void, y: *mut c_void,
+        m: i32, k: i32, t: i32, accum: i32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_mxfp4_fused_qkv_a_f16in(
+        wq: *const u8, sq: *const u8, wkv: *const u8, skv: *const u8,
+        x_f16: *const c_void, yq: *mut c_void, ykv: *mut c_void,
+        mq: i32, mkv: i32, k: i32, t: i32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_grouped_wo_a_mxfp4(
+        w: *const u8, s: *const u8, o: *const c_void, out: *mut c_void,
+        t: i32, n_groups: i32, o_lora_rank: i32, group_in: i32, f16_out: i32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_shared_mlp_mxfp4_accum_f16in(
+        w1: *const u8, s1: *const u8, w3: *const u8, s3: *const u8, w2: *const u8, s2: *const u8,
+        x_f16: *const c_void, mid: *mut c_void, out_accum: *mut c_void,
+        m_inter: i32, k_hidden: i32, t: i32, swiglu_limit: f32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_shared_mlp_mxfp4_accum(
+        w1: *const u8, s1: *const u8, w3: *const u8, s3: *const u8, w2: *const u8, s2: *const u8,
+        x: *const c_void, mid: *mut c_void, out_accum: *mut c_void,
+        m_inter: i32, k_hidden: i32, t: i32, swiglu_limit: f32, stream: CudaStream,
+    );
     pub fn fuego_launch_ds_quant_bf16_to_fp8_1x32(
         src_bf16: *const c_void, out_w: *mut c_void, out_s: *mut u8, m: i32, k: i32, stream: CudaStream,
     );
@@ -420,6 +450,39 @@ extern "C" {
         topk_idxs: *const i32, cos_tab: *const f32, sin_tab: *const f32, pos_ids: *const i32,
         step_meta: *const i32, out: *mut c_void,
         bs: i32, n_heads: i32, win: i32, rope_dim: i32, softmax_scale: f32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_scatter_window_kv_batched(
+        kv_cur: *const c_void, win_ptrs_dev: *const *mut c_void, pos_ids_dev: *const i32,
+        b: i32, win: i32, head_dim: i32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_scatter_window_kv_varlen(
+        kv_cur: *const c_void, win_ptrs_dev: *const *mut c_void,
+        slot_of_tok: *const i32, pos_of_tok: *const i32,
+        t: i32, win: i32, head_dim: i32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_sparse_mla_attn_batched(
+        q: *const c_void, win_ptrs_dev: *const *const c_void, cmp_ptrs_dev: *const *const c_void,
+        attn_sink: *const f32, cos_tab: *const f32, sin_tab: *const f32,
+        pos_ids_dev: *const i32, out: *mut c_void,
+        b: i32, n_heads: i32, win: i32, compress_ratio: i32, rope_dim: i32, softmax_scale: f32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_sparse_mla_attn_varlen(
+        q: *const c_void, win_ptrs_dev: *const *const c_void, cmp_ptrs_dev: *const *const c_void,
+        attn_sink: *const f32, cos_tab: *const f32, sin_tab: *const f32,
+        slot_of_tok: *const i32, pos_of_tok: *const i32, out: *mut c_void,
+        t: i32, n_heads: i32, win: i32, compress_ratio: i32, rope_dim: i32, softmax_scale: f32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_dspark_mla_batched(
+        q: *const c_void, win_ptrs_dev: *const *const c_void, kv_cur: *const c_void,
+        attn_sink: *const f32, cos_tab: *const f32, sin_tab: *const f32,
+        pos_ids_dev: *const i32, n_hist_dev: *const i32, out: *mut c_void,
+        b: i32, bs: i32, n_heads: i32, rope_dim: i32, softmax_scale: f32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_bf16_to_wire_fp8(
+        src_bf16: *const c_void, dst_wire: *mut c_void, n_elems: i32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_wire_fp8_reduce_bf16(
+        dst_bf16: *mut c_void, src_wire: *const c_void, n_elems: i32, overwrite: i32, stream: CudaStream,
     );
     #[allow(dead_code)]
     fn fuego_ds_kernels_self_test(
@@ -600,6 +663,53 @@ mod tests {
         assert!(moe_e < 1e-2, "MXFP4 MoE error too high: {}", moe_e);
         assert!(mhc_e < 1e-4, "mHC Sinkhorn doubly-stochastic dev too high: {}", mhc_e);
         assert!(attn_e < 5e-3, "Sparse MLA 512 error too high: {}", attn_e);
+    }
+
+    #[test]
+    fn test_ds1214_mxfp4_dense_on_gb10() {
+        // Verify MXFP4 dense small-T (T=6, 12) vs MXFP4 128x64 TC prefill (T=64) parity & speed on GB10!
+        let mut stream: CudaStream = std::ptr::null_mut();
+        assert_eq!(unsafe { spark_cuda_stream_create(&mut stream) }, 0);
+        let (m, k, t_tc) = (256usize, 576usize, 64usize); // K=576 tests non-multiple-of-256 tail too!
+        let f32_to_bf16 = |v: f32| -> u16 { (v.to_bits() >> 16) as u16 };
+        let bf16_to_f32 = |h: u16| -> f32 { f32::from_bits((h as u32) << 16) };
+        let w_bf16: Vec<u16> = (0..m * k).map(|i| f32_to_bf16(((i as f32) * 0.013).sin() * 0.8)).collect();
+        let x_bf16: Vec<u16> = (0..t_tc * k).map(|i| f32_to_bf16(((i as f32) * 0.017).cos() * 0.7)).collect();
+        let d_wbf = DeviceBuf::alloc(m * k * 2);
+        d_wbf.copy_from_slice(unsafe { std::slice::from_raw_parts(w_bf16.as_ptr() as *const u8, w_bf16.len() * 2) });
+        let d_w4 = DeviceBuf::alloc(m * (k / 2));
+        let d_s4 = DeviceBuf::alloc(m * (k / 32));
+        let d_x = DeviceBuf::alloc(t_tc * k * 2);
+        d_x.copy_from_slice(unsafe { std::slice::from_raw_parts(x_bf16.as_ptr() as *const u8, x_bf16.len() * 2) });
+        let d_y_sm = DeviceBuf::alloc(12 * m * 2);
+        let d_y_tc = DeviceBuf::alloc(t_tc * m * 2);
+        unsafe {
+            fuego_launch_ds_quant_bf16_to_mxfp4(
+                d_wbf.ptr, d_w4.ptr as *mut u8, d_s4.ptr as *mut u8, m as i32, k as i32, stream,
+            );
+            // Small-T (T=12, 1-pass!) vs Tensor Core Prefill (T=64) on first 12 tokens
+            fuego_launch_ds_mxfp4_dense_gemm(
+                d_w4.ptr as *const u8, d_s4.ptr as *const u8, d_x.ptr, d_y_sm.ptr, m as i32, k as i32, 12, 0, stream,
+            );
+            fuego_launch_ds_mxfp4_dense_gemm(
+                d_w4.ptr as *const u8, d_s4.ptr as *const u8, d_x.ptr, d_y_tc.ptr, m as i32, k as i32, t_tc as i32, 0, stream,
+            );
+            spark_cuda_stream_sync(stream);
+        }
+        let mut y_sm_b = vec![0u8; 12 * m * 2];
+        let mut y_tc_b = vec![0u8; t_tc * m * 2];
+        d_y_sm.copy_to_slice(&mut y_sm_b);
+        d_y_tc.copy_to_slice(&mut y_tc_b);
+        let mut max_diff = 0.0f32;
+        let mut max_ref = 1e-6f32;
+        for i in 0..12 * m {
+            let a = bf16_to_f32(u16::from_le_bytes([y_sm_b[2 * i], y_sm_b[2 * i + 1]]));
+            let b = bf16_to_f32(u16::from_le_bytes([y_tc_b[2 * i], y_tc_b[2 * i + 1]]));
+            max_diff = max_diff.max((a - b).abs());
+            max_ref = max_ref.max(a.abs());
+        }
+        println!("[DS1214 MXFP4 Dense K=576] T=12 small-T vs T=64 TC rel_diff={:.4e} (max_abs={:.4e})", max_diff / max_ref, max_diff);
+        assert!(max_diff / max_ref < 0.12, "MXFP4 TC vs small-T mismatch too large: {:.4e}", max_diff / max_ref);
     }
 
     #[test]

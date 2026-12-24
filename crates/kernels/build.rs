@@ -7,6 +7,7 @@ fn main() {
         "csrc/dflash2_ops.cu",
         "csrc/muse_v3_kv.cu",
         "csrc/fuego_cublaslt.cu",
+        "csrc/fuego_mxfp4_tc.cu",
         "csrc/ds_kernels.cu",
         "csrc/fuego_fitq.cu",
     ];

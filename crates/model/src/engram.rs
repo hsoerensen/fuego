@@ -501,6 +501,15 @@ impl EngramHashState {
         self.compressed_history.clear();
     }
 
+    pub fn clone_empty(&self) -> Self {
+        Self {
+            metas: self.metas.clone(),
+            token_map: self.token_map.clone(),
+            pad_id: self.pad_id,
+            compressed_history: Vec::with_capacity(2048),
+        }
+    }
+
     pub fn truncate(&mut self, len: usize) {
         if self.compressed_history.len() > len {
             self.compressed_history.truncate(len);
