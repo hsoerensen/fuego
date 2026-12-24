@@ -12,9 +12,12 @@ Canonical rule (aligned with bench/TESTING_PROTOCOL.md and enfuego.dev):
 - Midpoint refinement: refine midpoints between best doubling and its nearest tested neighbors
   on each side (including a rejected upper boundary), then rank all status=="ok" levels by
   unrounded (median_total_tps, -c).
-- Supports --checkpoint JSON file so multi-window runs resume cleanly without losing completed levels.
+- Per-repeat atomic checkpointing (--checkpoint) bound to setup/model/topology/engine_revision/
+  anchor_sha256/generation+server settings/harness_sha256 so multi-window sweeps resume cleanly
+  at exact repeat granularity without cross-setup contamination.
 """
 import argparse
+import hashlib
 import json
 import os
 import statistics
@@ -117,32 +120,76 @@ def run_level_repeat(url: str, model: str, setup: str, sz: int, cal_body: str, c
     return {"repeat": rep, "wall_ms": wall_ms, "requests": results}, False
 
 
-def measure_level(url: str, model: str, setup: str, sz: int, cal_body: str, c: int, pass_idx: int, reps: int, max_tokens: int):
-    repeats = []
-    for rep in range(1, reps + 1):
+def save_checkpoint(path: Path | None, ckpt: dict):
+    if not path:
+        return
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(ckpt, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def load_or_init_checkpoint(path: Path | None, expected_meta: dict) -> dict:
+    if path and path.is_file():
+        ckpt = json.loads(path.read_text(encoding="utf-8"))
+        meta = ckpt.get("_meta")
+        if meta != expected_meta:
+            raise RuntimeError(f"Checkpoint metadata mismatch (refusing cross-setup/setting reuse): {meta} != {expected_meta}")
+        return ckpt
+    ckpt = {"_meta": expected_meta, "sizes": {}}
+    save_checkpoint(path, ckpt)
+    return ckpt
+
+
+def measure_pass_resumable(
+    url: str, model: str, setup: str, sz: int, cal_body: str, c: int, pass_idx: int, reps: int, max_tokens: int,
+    ckpt: dict, ckpt_path: Path | None,
+):
+    sz_state = ckpt["sizes"].setdefault(str(sz), {})
+    c_state = sz_state.setdefault(str(c), {"passes": {}, "final": None})
+    p_key = str(pass_idx)
+    p_state = c_state["passes"].setdefault(p_key, {"status": None, "repeats": []})
+
+    if p_state["status"] == "capacity_exceeded":
+        print(f"[{setup} ctx={sz} c={c:2d} p{pass_idx}] Resumed confirmed server_capacity from checkpoint", flush=True)
+        return {"status": "capacity_exceeded", "reason": "server_capacity", "confirmed": True}, 0.0
+    if p_state["status"] == "ok" and len(p_state["repeats"]) == reps:
+        med = unrounded_median_total_tps(p_state["repeats"])
+        print(f"[{setup} ctx={sz} c={c:2d} p{pass_idx}] Resumed completed pass from checkpoint (tps={med:.4f})", flush=True)
+        return {"status": "ok", "repeats": p_state["repeats"]}, med
+
+    repeats = list(p_state["repeats"])
+    for rep in range(len(repeats) + 1, reps + 1):
         rep_rec, cap_hit = run_level_repeat(url, model, setup, sz, cal_body, c, pass_idx, rep, max_tokens)
         if cap_hit:
             print(f"[{setup} ctx={sz} c={c:2d}] Server capacity rejection observed; confirming with second independent attempt...", flush=True)
             _, cap_hit2 = run_level_repeat(url, model, setup, sz, cal_body, c, pass_idx + 100, 1, max_tokens)
             if not cap_hit2:
                 raise RuntimeError(f"Non-reproducible capacity error at ctx={sz} c={c}; aborting run")
+            p_state["status"] = "capacity_exceeded"
+            p_state["repeats"] = []
+            save_checkpoint(ckpt_path, ckpt)
             return {"status": "capacity_exceeded", "reason": "server_capacity", "confirmed": True}, 0.0
         repeats.append(rep_rec)
+        p_state["repeats"] = repeats
+        if len(repeats) == reps:
+            p_state["status"] = "ok"
+        save_checkpoint(ckpt_path, ckpt)
         tot_toks = sum(r["completion_tokens"] for r in rep_rec["requests"])
         tot_tps = 1000.0 * tot_toks / rep_rec["wall_ms"]
         mean_tot = sum(r["total_ms"] for r in rep_rec["requests"]) / c
         print(
             f"[{setup} ctx={sz} c={c:2d} p{pass_idx} r{rep}] ok={c}/{c} wall={rep_rec['wall_ms']:.1f}ms "
-            f"total_tps={tot_tps:.2f} mean_total={mean_tot:.1f}ms",
+            f"total_tps={tot_tps:.2f} mean_total={mean_tot:.1f}ms (checkpointed)",
             flush=True,
         )
     med = unrounded_median_total_tps(repeats)
     return {"status": "ok", "repeats": repeats}, med
 
 
-def load_level1_anchor_tps(speed_json_path: str, expected_setup: str, expected_model: str, expected_topo: str, expected_rev: str, sz_str: str) -> float:
-    with open(speed_json_path, encoding="utf-8") as f:
-        sp = json.load(f)
+def load_level1_anchor_tps(speed_json_path: str, expected_setup: str, expected_model: str, expected_topo: str, expected_rev: str, sz_str: str) -> tuple[float, str]:
+    raw = Path(speed_json_path).read_bytes()
+    anchor_sha = hashlib.sha256(raw).hexdigest()
+    sp = json.loads(raw.decode("utf-8"))
     if sp.get("model") != expected_model:
         raise RuntimeError(f"Anchor speed.json model mismatch: {sp.get('model')} != {expected_model}")
     if sp.get("topology") != expected_topo:
@@ -159,21 +206,7 @@ def load_level1_anchor_tps(speed_json_path: str, expected_setup: str, expected_m
     if len(fresh) != 3:
         raise RuntimeError(f"Anchor context_sweep.{sz_str}.fresh expected 3 trials, got {len(fresh)}")
     vals = [1000.0 * tr["completion_tokens"] / tr["total_ms"] for tr in fresh]
-    return float(statistics.median(vals))
-
-
-def load_checkpoint(path: Path | None) -> dict:
-    if path and path.is_file():
-        return json.loads(path.read_text(encoding="utf-8"))
-    return {}
-
-
-def save_checkpoint(path: Path | None, ckpt: dict):
-    if not path:
-        return
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(ckpt, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    return float(statistics.median(vals)), anchor_sha
 
 
 def main():
@@ -189,15 +222,36 @@ def main():
     ap.add_argument("--max-seq", type=int, default=36864)
     ap.add_argument("--max-concurrent-slots", type=int, default=8)
     ap.add_argument("--max-safe-concurrency", type=int, default=32)
-    ap.add_argument("--checkpoint", default=None, help="Optional checkpoint JSON to resume completed levels across short windows")
+    ap.add_argument("--checkpoint", default=None, help="Per-repeat atomic checkpoint JSON bound to full run metadata")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
 
     model = detect_model(args.url)
     _ = sse_chat(args.url, model, [{"role": "user", "content": "Say ready in one word."}], max_tokens=8)
 
+    harness_sha = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    sizes_list = [s.strip() for s in args.sizes.split(",") if s.strip()]
+    l1_map = {}
+    anchor_sha = None
+    for sz_str in sizes_list:
+        l1_tps, anchor_sha = load_level1_anchor_tps(args.anchor_speed_json, args.setup, model, args.topology, args.engine_revision, sz_str)
+        l1_map[sz_str] = l1_tps
+
+    ckpt_meta = {
+        "setup": args.setup,
+        "model": model,
+        "topology": args.topology,
+        "engine_revision": args.engine_revision,
+        "anchor_sha256": anchor_sha,
+        "output_budget": args.max_tokens,
+        "reasoning_effort": "none",
+        "reps": args.reps,
+        "max_seq": args.max_seq,
+        "max_concurrent_slots": args.max_concurrent_slots,
+        "harness_sha256": harness_sha,
+    }
     ckpt_path = Path(args.checkpoint) if args.checkpoint else None
-    ckpt = load_checkpoint(ckpt_path)
+    ckpt = load_or_init_checkpoint(ckpt_path, ckpt_meta)
 
     out = {
         "version": 1,
@@ -212,21 +266,15 @@ def main():
         "sizes": {},
     }
 
-    for sz_str in [s.strip() for s in args.sizes.split(",") if s.strip()]:
+    for sz_str in sizes_list:
         sz = int(sz_str)
-        l1_tps = load_level1_anchor_tps(args.anchor_speed_json, args.setup, model, args.topology, args.engine_revision, sz_str)
+        l1_tps = l1_map[sz_str]
         print(f"[{args.setup} ctx={sz}] Verified Level 1 anchor unrounded median total_tps={l1_tps:.4f}", flush=True)
 
         cal_txt = build_prompt_for_target(args.url, model, sz, f"CONC_CAL_{sz}_{int(time.time())}")
         cal_body = cal_txt.split("\n", 1)[1]
 
-        sz_ckpt = ckpt.setdefault(sz_str, {})
         tested: dict[int, tuple[dict, float]] = {1: ({"status": "ok", "source": "context_sweep_anchor"}, l1_tps)}
-        for k_str, entry in sz_ckpt.items():
-            ck = int(k_str)
-            tps_val = unrounded_median_total_tps(entry["repeats"]) if entry.get("status") == "ok" and "repeats" in entry else 0.0
-            tested[ck] = (entry, tps_val)
-
         best_dbl_c = 1
         best_dbl_tps = l1_tps
         stop_reason = "safety_limit"
@@ -235,24 +283,27 @@ def main():
         # Phase 1: Exponential doubling (minimum 1, 2, 4, 8 unless confirmed server_capacity)
         c = 2
         while c <= args.max_safe_concurrency:
-            if c in tested:
-                entry, tps = tested[c]
-                print(f"[{args.setup} ctx={sz} c={c}] Resumed from checkpoint (status={entry['status']} tps={tps:.4f})", flush=True)
+            sz_state = ckpt["sizes"].setdefault(sz_str, {})
+            c_state = sz_state.setdefault(str(c), {"passes": {}, "final": None})
+            if c_state.get("final") is not None:
+                entry = c_state["final"]
+                tps = unrounded_median_total_tps(entry["repeats"]) if entry.get("status") == "ok" else 0.0
+                print(f"[{args.setup} ctx={sz} c={c}] Resumed finalized level from checkpoint (status={entry['status']} tps={tps:.4f})", flush=True)
             else:
-                entry, tps = measure_level(args.url, model, args.setup, sz, cal_body, c, 1, args.reps, args.max_tokens)
+                entry, tps = measure_pass_resumable(args.url, model, args.setup, sz, cal_body, c, 1, args.reps, args.max_tokens, ckpt, ckpt_path)
                 if entry["status"] == "ok" and rank_key(tps, c) <= rank_key(best_dbl_tps, best_dbl_c):
                     print(f"[{args.setup} ctx={sz} c={c}] Dip/tie ({tps:.4f} vs best {best_dbl_tps:.4f} @ c={best_dbl_c}), confirming...", flush=True)
-                    entry2, tps2 = measure_level(args.url, model, args.setup, sz, cal_body, c, 2, args.reps, args.max_tokens)
+                    entry2, tps2 = measure_pass_resumable(args.url, model, args.setup, sz, cal_body, c, 2, args.reps, args.max_tokens, ckpt, ckpt_path)
                     if entry2["status"] != "ok":
                         entry, tps = entry2, 0.0
                     else:
                         entry2["rechecked"] = True
                         entry2["recheck_initial_repeats"] = entry["repeats"]
                         entry, tps = entry2, tps2
-                tested[c] = (entry, tps)
-                sz_ckpt[str(c)] = entry
+                c_state["final"] = entry
                 save_checkpoint(ckpt_path, ckpt)
 
+            tested[c] = (entry, tps)
             doublings_tested.append(c)
             if entry["status"] != "ok":
                 stop_reason = "capacity_exceeded"
@@ -260,13 +311,11 @@ def main():
             if rank_key(tps, c) > rank_key(best_dbl_tps, best_dbl_c):
                 best_dbl_c, best_dbl_tps = c, tps
             elif c >= 8:
-                # Confirmed dip/tie at c >= 8 stops doubling; at c=2 and c=4 always continue through 8!
                 stop_reason = "decline"
                 break
             c *= 2
 
         # Phase 2: Refine midpoints between best_dbl_c and its nearest tested doubling neighbors on each side
-        # (including a rejected/declined upper boundary)
         doublings_sorted = sorted(doublings_tested)
         idx = doublings_sorted.index(best_dbl_c)
         candidates = []
@@ -280,18 +329,21 @@ def main():
                 candidates.append((best_dbl_c + hi) // 2)
 
         for cand in sorted(set(candidates)):
-            if cand > args.max_safe_concurrency:
+            if cand > args.max_safe_concurrency or cand in tested:
                 continue
-            if cand in tested:
-                print(f"[{args.setup} ctx={sz} c={cand}] Refinement resumed from checkpoint", flush=True)
-                continue
-            print(f"[{args.setup} ctx={sz}] Midpoint refinement at c={cand}...", flush=True)
-            entry, tps = measure_level(args.url, model, args.setup, sz, cal_body, cand, 1, args.reps, args.max_tokens)
+            sz_state = ckpt["sizes"].setdefault(sz_str, {})
+            c_state = sz_state.setdefault(str(cand), {"passes": {}, "final": None})
+            if c_state.get("final") is not None:
+                entry = c_state["final"]
+                tps = unrounded_median_total_tps(entry["repeats"]) if entry.get("status") == "ok" else 0.0
+                print(f"[{args.setup} ctx={sz} c={cand}] Resumed refinement from checkpoint (tps={tps:.4f})", flush=True)
+            else:
+                print(f"[{args.setup} ctx={sz}] Midpoint refinement at c={cand}...", flush=True)
+                entry, tps = measure_pass_resumable(args.url, model, args.setup, sz, cal_body, cand, 1, args.reps, args.max_tokens, ckpt, ckpt_path)
+                c_state["final"] = entry
+                save_checkpoint(ckpt_path, ckpt)
             tested[cand] = (entry, tps)
-            sz_ckpt[str(cand)] = entry
-            save_checkpoint(ckpt_path, ckpt)
 
-        # Rank all status=="ok" tested levels by unrounded (rate, -c)
         ok_items = [(k, tps) for k, (e, tps) in tested.items() if e["status"] == "ok"]
         peak_c, _ = max(ok_items, key=lambda kv: rank_key(kv[1], kv[0]))
 
