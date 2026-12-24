@@ -138,7 +138,7 @@
       "topology": "switch",
       "source": {
         "kind": "sse",
-        "sha256": "e0e1bdedd53559d7488991e99a4f1c7a0bf77be1070e46e154e7732c0dbbffa4",
+        "sha256": "c4f455390385785bcd78317ecd0ffac961715fd4f76fcdfc68b54cc91eaa5192",
         "revision": "ab576fa69cc48257f9cf3b1e0bce8cb37d309808",
         "artifact": "bench/results/runs/muse4/speed.json",
         "measured_at": "2026-12-24T19:00:00Z"

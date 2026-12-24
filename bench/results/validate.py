@@ -130,6 +130,27 @@ def validate():
             req(pl in {"512", "1024", "2048", "4096"} and set(pf) == {"tokens", "tps"}, f"speed.{key}.prefill.{pl}")
             pos_int(pf["tokens"], f"speed.{key}.prefill.{pl}.tokens")
             pos(pf["tps"], f"speed.{key}.prefill.{pl}.tps")
+        art_rel = run.get("source", {}).get("artifact")
+        if art_rel:
+            art_data = json.loads((ROOT / art_rel).read_text(encoding="utf-8"))
+            if "context_sweep" in art_data:
+                cs = art_data["context_sweep"]
+                req(isinstance(cs, dict), f"speed.{key}: context_sweep must be object")
+                sz_map = cs.get("sizes") if isinstance(cs.get("sizes"), dict) else {
+                    k: cs[k] for k in ("1024", "8192", "32768") if k in cs
+                }
+                req(set(sz_map) == {"1024", "8192", "32768"}, f"speed.{key}: context_sweep must contain 1024, 8192, 32768 (got {sorted(sz_map)})")
+                for sz_k in ("1024", "8192", "32768"):
+                    entry = sz_map[sz_k]
+                    req(isinstance(entry, dict), f"speed.{key}.context_sweep.{sz_k}: must be object")
+                    for kind in ("fresh", "followup"):
+                        trials = entry.get(kind)
+                        req(isinstance(trials, list) and len(trials) == 3, f"speed.{key}.context_sweep.{sz_k}.{kind}: expected 3 trials")
+                        for ti, tr in enumerate(trials):
+                            req(tr.get("completion_tokens") == 256, f"speed.{key}.context_sweep.{sz_k}.{kind}[{ti}]: completion_tokens must be 256")
+                            pos(tr.get("ttft_ms"), f"speed.{key}.context_sweep.{sz_k}.{kind}[{ti}].ttft_ms")
+                            pos(tr.get("decode_tps"), f"speed.{key}.context_sweep.{sz_k}.{kind}[{ti}].decode_tps")
+                            pos(tr.get("total_ms"), f"speed.{key}.context_sweep.{sz_k}.{kind}[{ti}].total_ms")
 
     # Quality
     quality = data["quality"]
