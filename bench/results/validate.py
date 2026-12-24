@@ -140,13 +140,21 @@ def validate():
             f"quality.{key}: hardware/model mismatch")
         check_source(run["source"], {"engine-report", "eval"}, f"quality.{key}")
         fields = set(run) - {"model", "sparks", "topology", "source"}
-        req(fields <= {"scores", "exact_match_ar", "reference_scores"}, f"quality.{key}: unexpected keys")
+        req(fields <= {"scores", "exact_match_ar", "reference_scores", "index_v1"}, f"quality.{key}: unexpected keys")
         req("scores" in run, f"quality.{key}: missing scores")
         check_score_map(run["scores"], f"quality.{key}.scores", allow_pct=False)
         if "exact_match_ar" in run:
             req(type(run["exact_match_ar"]) is bool, f"quality.{key}.exact_match_ar must be bool")
         if "reference_scores" in run:
             check_score_map(run["reference_scores"], f"quality.{key}.reference_scores", allow_pct=True)
+        if "index_v1" in run:
+            iv = run["index_v1"]
+            req(isinstance(iv, dict) and set(iv) == {"protocol_sha256", "weights_revision", "quantization"},
+                f"quality.{key}.index_v1: invalid keys")
+            req(bool(HEX64.match(str(iv["protocol_sha256"]))), f"quality.{key}.index_v1.protocol_sha256 invalid")
+            req(bool(HEX40.match(str(iv["weights_revision"]))), f"quality.{key}.index_v1.weights_revision invalid")
+            req(isinstance(iv["quantization"], str) and len(iv["quantization"]) > 0, f"quality.{key}.index_v1.quantization invalid")
+            req("revision" in run["source"], f"quality.{key}: index_v1 requires source.revision")
 
     # Readiness Gate
     for key, st in status.items():

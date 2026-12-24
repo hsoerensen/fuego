@@ -1,0 +1,22 @@
+{
+  "label": "muse4-switch",
+  "model": "muse-glimmer-1.5-30b-nvfp4",
+  "mode": "tp4-dflash2",
+  "gsm8k_correct": 39,
+  "gsm8k_total": 40,
+  "humaneval_pass": 20,
+  "humaneval_total": 20,
+  "total_completion_tokens": 6174,
+  "total_decode_s": 37.118,
+  "sustained_tok_per_sec": 166.33,
+  "avg_tok_per_round": 8.67,
+  "avg_draft_ms": 14.94,
+  "avg_verify_ms": 37.14,
+  "saguaro_hits": 0,
+  "saguaro_misses": 0,
+  "saguaro_hit_rate_pct": 0.0,
+  "exact_match_ar": false,
+  "parity_matched": 4,
+  "parity_total": 5,
+  "topology": "switch"
+}

@@ -3,7 +3,7 @@
   "status": {
     "muse1": "ready",
     "muse2": "tuning",
-    "muse4": "ready",
+    "muse4": "tuning",
     "deep4-switch": "tuning",
     "deep4-ring": "tuning"
   },
@@ -42,7 +42,8 @@
         "kind": "sse",
         "sha256": "1e8642ed676014f6bdcb553d3cd62987291b22d974bb9aaeefa5ee8f1ab350a1",
         "artifact": "bench/results/runs/muse1/speed.json",
-        "measured_at": "2026-12-24T17:30:00Z"
+        "measured_at": "2026-12-24T17:30:00Z",
+        "revision": "84e1536f7ac36b5fcf2739fa78116143b8d37e3e"
       },
       "decode": {
         "code_python": 55.62,
@@ -90,7 +91,8 @@
         "kind": "sse",
         "sha256": "867e7511b72ac82ad5bacac07ab986044e2bca8bae78e708af9a909e20f635b5",
         "artifact": "bench/results/runs/muse2/speed.json",
-        "measured_at": "2026-12-24T16:55:00Z"
+        "measured_at": "2026-12-24T16:55:00Z",
+        "revision": "84e1536f7ac36b5fcf2739fa78116143b8d37e3e"
       },
       "decode": {
         "code_python": 83.57,
@@ -138,7 +140,8 @@
         "kind": "sse",
         "sha256": "ac98fdd3e07433eb4a313c5a1cba0857a389456b570ea412d6f3bb5b8154df90",
         "artifact": "bench/results/runs/muse4/speed.json",
-        "measured_at": "2026-12-24T17:30:00Z"
+        "measured_at": "2026-12-24T17:30:00Z",
+        "revision": "84e1536f7ac36b5fcf2739fa78116143b8d37e3e"
       },
       "decode": {
         "code_python": 124.82,
@@ -305,12 +308,13 @@
       "sparks": 4,
       "topology": "switch",
       "source": {
-        "kind": "engine-report",
-        "sha256": "79168692a849ba10404a31a7e7304f73478550e245023a12b8584f7c0ce8d4df",
-        "revision": "02bd2f4ddab14a36d6504a23f3044b7bc23a98ec",
-        "measured_at": "2026-12-23T16:03:00Z"
+        "kind": "eval",
+        "sha256": "2c1792a5cbc68329f6c0f1149459e3924ea6face25bb4d893b07bf4afa8c4acb",
+        "revision": "84e1536f7ac36b5fcf2739fa78116143b8d37e3e",
+        "artifact": "bench/results/runs/muse4/eval.json",
+        "measured_at": "2026-12-24T16:56:00Z"
       },
-      "exact_match_ar": true,
+      "exact_match_ar": false,
       "scores": {
         "gsm8k": [
           39,
@@ -330,7 +334,8 @@
         "kind": "eval",
         "sha256": "855be33e3322ab2231a44590c1a280df862603edb4ad9e9eb116475c9166e860",
         "artifact": "bench/results/runs/muse1/eval.json",
-        "measured_at": "2026-12-24T16:45:00Z"
+        "measured_at": "2026-12-24T16:45:00Z",
+        "revision": "84e1536f7ac36b5fcf2739fa78116143b8d37e3e"
       },
       "exact_match_ar": true,
       "scores": {
@@ -352,7 +357,8 @@
         "kind": "eval",
         "sha256": "16ba755265052546e7a9b37a994cc409ecbda19e4e2408827feb3fe7991bf65f",
         "artifact": "bench/results/runs/muse2/eval.json",
-        "measured_at": "2026-12-24T16:48:00Z"
+        "measured_at": "2026-12-24T16:48:00Z",
+        "revision": "84e1536f7ac36b5fcf2739fa78116143b8d37e3e"
       },
       "exact_match_ar": false,
       "scores": {
