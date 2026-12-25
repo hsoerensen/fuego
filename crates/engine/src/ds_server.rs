@@ -2004,6 +2004,7 @@ async fn handle_completions(State(st): State<DsAppState>, Json(req): Json<Comple
         prompt_tokens: out.timings.prompt_tokens,
         completion_tokens: out.timings.completion_tokens,
         total_tokens: out.timings.prompt_tokens + out.timings.completion_tokens,
+        completion_tokens_details: CompletionTokensDetails { reasoning_tokens: 0 },
     };
     Json(CompletionResp {
         id: req_id,
