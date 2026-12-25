@@ -14,7 +14,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use fuego_model::dflash2::DFlash2Runner;
-use fuego_model::muse::{MuseGlimmerRunner, Nvfp4Linear};
+use fuego_model::muse::{MuseGlimmerRunner, Nvfp4Linear, SWA_RING_CAP};
 use fuego_spec::scheduler::{plan_spec_step, ActiveSeqMeta, AgentPriority};
 use std::collections::VecDeque;
 use std::convert::Infallible;
@@ -303,6 +303,19 @@ pub fn context_overflow_response(
     (StatusCode::BAD_REQUEST, Json(body)).into_response()
 }
 
+/// The generation loops always emit the prefill token, so a zero budget cannot be served.
+fn zero_max_tokens_response() -> Response {
+    let body = serde_json::json!({
+        "error": {
+            "message": "max_tokens must be at least 1.",
+            "type": "invalid_request_error",
+            "param": "max_tokens",
+            "code": "invalid_value"
+        }
+    });
+    (StatusCode::BAD_REQUEST, Json(body)).into_response()
+}
+
 #[derive(Serialize, Debug, Clone, PartialEq, Eq)]
 pub struct ToolCallFn {
     pub name: String,
@@ -419,6 +432,20 @@ impl MuseSampleRng {
     }
 }
 
+/// Number of leading `prompt` tokens whose KV in slot 0 can be reused. `cached` are the tokens that KV holds
+/// and `high_water` is the longest sequence written there since the last prefill from position 0.
+fn prefix_reuse_len(cached: &[u32], high_water: usize, prompt: &[u32]) -> usize {
+    const SWA_WINDOW: usize = 2048;
+    const DRAFT_BLOCK: usize = 16;
+    // Always prefill at least the last prompt token.
+    let lim = prompt.len().saturating_sub(1).min(cached.len());
+    let n = cached[..lim].iter().zip(prompt).take_while(|(a, b)| a == b).count();
+    // Sliding-window layers keep only the last SWA_RING_CAP positions. The window before `n` is intact only
+    // if nothing was written a full ring later, including rejected draft tokens after a sequence.
+    let window_intact = high_water + DRAFT_BLOCK <= n.saturating_sub(SWA_WINDOW) + SWA_RING_CAP;
+    if n >= 32 && window_intact { n } else { 0 }
+}
+
 fn muse_sample_from_probs(probs: &[(u32, f64)], rng: &mut MuseSampleRng) -> u32 {
     if probs.is_empty() {
         return EOS_EOT;
@@ -479,6 +506,8 @@ pub struct EngineWorker {
     pub rng_state: u64,
     /// Prefix KV cache tracking: exact token IDs currently materialized in target & drafter KV caches!
     pub cached_tokens: Vec<u32>,
+    /// Longest sequence written to slot 0 since its last prefill from position 0.
+    pub kv_high_water: usize,
 }
 
 unsafe impl Send for EngineWorker {}
@@ -489,16 +518,14 @@ impl EngineWorker {
     }
 
     fn compute_prefix_reuse(&self, prompt: &[u32]) -> usize {
-        if prompt.len() <= 32 || self.cached_tokens.is_empty() {
-            return 0;
-        }
-        let max_reuse = prompt.len() - 1; // Always prefill at least the last prompt token!
-        let mut n = 0usize;
-        let lim = max_reuse.min(self.cached_tokens.len());
-        while n < lim && self.cached_tokens[n] == prompt[n] {
-            n += 1;
-        }
-        if n >= 32 { n } else { 0 }
+        prefix_reuse_len(&self.cached_tokens, self.kv_high_water, prompt)
+    }
+
+    /// Records the sequence now in slot 0. A request that reused a prefix may be shorter than an earlier
+    /// one whose later tokens still occupy the ring, so the high-water mark only drops on a full prefill.
+    fn set_cached_sequence(&mut self, seq: Vec<u32>, reused: usize) {
+        self.kv_high_water = if reused == 0 { seq.len() } else { self.kv_high_water.max(seq.len()) };
+        self.cached_tokens = seq;
     }
 
     fn emit_tok(stream_tx: &Option<tokio::sync::mpsc::UnboundedSender<StreamItem>>, tok: u32) {
@@ -771,7 +798,7 @@ impl EngineWorker {
                     }
                 }
             }
-            self.cached_tokens = committed_seq;
+            self.set_cached_sequence(committed_seq, reuse_len);
             let decode_ms = td0.elapsed().as_secs_f64() * 1000.0;
             let tps = if decode_ms > 0.0 { out.len() as f64 / (decode_ms / 1000.0) } else { 0.0 };
             return GenerateOut {
@@ -949,7 +976,7 @@ impl EngineWorker {
                     }
                 }
             }
-            self.cached_tokens = committed_seq;
+            self.set_cached_sequence(committed_seq, reuse_len);
             let decode_ms = td0.elapsed().as_secs_f64() * 1000.0;
             let sag = self.saguaro.as_ref().unwrap();
             let tps = if decode_ms > 0.0 { out.len() as f64 / (decode_ms / 1000.0) } else { 0.0 };
@@ -1075,7 +1102,7 @@ impl EngineWorker {
                 }
             }
         }
-        self.cached_tokens = committed_seq;
+        self.set_cached_sequence(committed_seq, reuse_len);
         let decode_ms = td0.elapsed().as_secs_f64() * 1000.0;
         let tps = if decode_ms > 0.0 { out.len() as f64 / (decode_ms / 1000.0) } else { 0.0 };
         GenerateOut {
@@ -1769,6 +1796,9 @@ async fn handle_models(State(st): State<AppState>) -> Json<serde_json::Value> {
 }
 
 async fn handle_chat(State(st): State<AppState>, Json(req): Json<ChatCompletionReq<OrderedJson>>) -> Response {
+    if req.max_tokens == 0 {
+        return zero_max_tokens_response();
+    }
     let model_name = req.model.unwrap_or_else(|| "muse-glimmer-1.5-30b-nvfp4".into());
     let has_tools = req.tools.as_ref().map(|t| !t.is_empty()).unwrap_or(false);
     let effort = normalize_muse_effort(req.reasoning_effort.as_deref());
@@ -1927,6 +1957,10 @@ async fn handle_completions(State(st): State<AppState>, Json(req): Json<Completi
     }
 
     let want_prompt_lp = !req.stream && ((req.echo && req.logprobs.is_some()) || req.prompt_logprobs.is_some());
+    // Scoring a prompt generates nothing, so it may ask for zero tokens.
+    if req.max_tokens == 0 && !want_prompt_lp {
+        return zero_max_tokens_response();
+    }
     if want_prompt_lp {
         let (lptx, lprx) = tokio::sync::oneshot::channel();
         let p_ids_clone = prompt_ids.clone();
@@ -2299,6 +2333,12 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
                     } else {
                         0
                     };
+                    // `cached_tokens` describes slot 0's KV, which this prefill overwrites. A request that
+                    // finishes during prefill never writes a new value, so a stale one would let a later
+                    // prompt reuse another request's KV.
+                    if slot_id == 0 {
+                        worker.cached_tokens.clear();
+                    }
                     let drafter = worker.drafter.as_mut().unwrap();
                     if reuse_len == 0 {
                         drafter.reset_slot(slot_id);
@@ -2542,7 +2582,13 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
             seq.total_acc += n_commit;
             if stopped || seq.out_ids.len() >= seq.max_tokens || seq.kv_len + 16 >= worker.target.max_seq {
                 let done_seq = active.remove(0);
-                worker.cached_tokens = done_seq.committed_seq.clone();
+                // Batched rounds advance kv_len without recording their tokens. After one, committed_seq no
+                // longer describes the KV and must not be offered for reuse.
+                if done_seq.committed_seq.len() == done_seq.kv_len {
+                    worker.set_cached_sequence(done_seq.committed_seq.clone(), done_seq.cached_prefix);
+                } else {
+                    worker.cached_tokens.clear();
+                }
                 slot_busy[0] = false;
                 done_seq.finish(&format!("tp{}-dflash2", worker.target.tp_size));
             }
@@ -3087,6 +3133,32 @@ mod tests {
             deciles[(MuseSampleRng::new(seed).next_f64() * 10.0) as usize] += 1;
         }
         assert!(deciles.iter().all(|&n| (60..=140).contains(&n)), "first draws by decile: {deciles:?}");
+    }
+
+    #[test]
+    fn prefix_reuse_requires_an_intact_sliding_window() {
+        let cached: Vec<u32> = (0..5000).collect();
+        let diverging_at = |n: usize| -> Vec<u32> { cached[..n].iter().copied().chain([u32::MAX; 8]).collect() };
+        // Reuse for a prompt that shares `n` tokens with a cached sequence of `len` tokens.
+        let reuse = |len: usize, n: usize| prefix_reuse_len(&cached[..len], len, &diverging_at(n));
+
+        assert_eq!(reuse(5000, 5000), 5000);
+        // Position 0 is overwritten by position 4096, so a short shared prefix is gone.
+        assert_eq!(reuse(5000, 68), 0);
+        assert_eq!(reuse(4080, 68), 68);
+        assert_eq!(reuse(4081, 68), 0);
+        // 5000 + 16 positions written: the 2048 before n are intact from n = 2968 on.
+        assert_eq!(reuse(5000, 2968), 2968);
+        assert_eq!(reuse(5000, 2967), 0);
+
+        // The cached sequence shrank to 3250 tokens, but the ring still holds the end of a 5000-token one.
+        assert_eq!(prefix_reuse_len(&cached[..3250], 5000, &diverging_at(68)), 0);
+        assert_eq!(prefix_reuse_len(&cached[..3250], 5000, &diverging_at(3200)), 3200);
+
+        assert_eq!(prefix_reuse_len(&cached[..100], 100, &cached[..100]), 99);
+        assert_eq!(reuse(100, 31), 0);
+        assert_eq!(prefix_reuse_len(&[], 0, &cached), 0);
+        assert_eq!(prefix_reuse_len(&cached, 5000, &[]), 0);
     }
 
     #[test]

@@ -1317,6 +1317,7 @@ fn run_serve(
         saguaro,
         rng_state: 0x1234_5678_9ABC_DEF0,
         cached_tokens: Vec::new(),
+        kv_high_water: 0,
     };
     let tok_path = format!("{}/tokenizer.json", model_dir);
     run_http_server(worker, &tok_path, http_bind);
