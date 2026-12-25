@@ -718,9 +718,8 @@ fn run_ds1214_worker_loop(
                     } else if !active.is_empty() {
                         let b = active.len();
                         let bs = if enable_batch_dspark && dspark.is_some() {
-                            // Adaptive draft length by batch size: c<=4 uses bs=3 (stays in fast T=16 MoE regime),
-                            // c=5..8 uses bs=4, c>=9 uses full bs=5 for max tokens/round!
-                            let default_bs = if b <= 4 { 3usize } else if b <= 8 { 4usize } else { 5usize };
+                            // Empirically optimal bs=3 across c=4..16 (cuts T=96->64 MoE unique experts & straggler spread: +20 tok/s at c=16!)
+                            let default_bs = 3usize;
                             batch_draft_len_env.unwrap_or(default_bs).clamp(0, 7)
                         } else {
                             0
@@ -1276,6 +1275,7 @@ fn run_ds1214_worker_loop(
                             tree_max_nodes,
                             enable_copy_ext,
                             &full_seq,
+                            ema_acc,
                         );
                         draft_ms += td0.elapsed().as_secs_f64() * 1e3;
 
@@ -1335,6 +1335,7 @@ fn run_ds1214_worker_loop(
                         kv_len += n_commit;
                         rounds += 1;
                         total_acc += n_commit;
+                        ema_acc = 0.65 * ema_acc + 0.35 * (n_commit as f32);
                         if hit_eos {
                             break;
                         }

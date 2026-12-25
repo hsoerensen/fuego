@@ -5013,12 +5013,12 @@ static inline void dispatch_wnat_dense_k64_tc(
     void* Y, int M, int K, int T, cudaStream_t stream
 ) {
     if (T <= 8) {
-        if (M <= 8192)       tc_wnat_dense_k64_smallt_kernel<4, 16, 1, ACCUM, OUT_F32><<<(M + 15) / 16, 128, 0, stream>>>(W_nat, S_nat, X4, XS, Y, M, K, T);
-        else if (M <= 16384) tc_wnat_dense_k64_smallt_kernel<2, 32, 1, ACCUM, OUT_F32><<<(M + 31) / 32, 128, 0, stream>>>(W_nat, S_nat, X4, XS, Y, M, K, T);
+        if (M < 4096)        tc_wnat_dense_k64_smallt_kernel<4, 16, 1, ACCUM, OUT_F32><<<(M + 15) / 16, 128, 0, stream>>>(W_nat, S_nat, X4, XS, Y, M, K, T);
+        else if (M < 5120)   tc_wnat_dense_k64_smallt_kernel<2, 32, 1, ACCUM, OUT_F32><<<(M + 31) / 32, 128, 0, stream>>>(W_nat, S_nat, X4, XS, Y, M, K, T);
         else                 tc_wnat_dense_k64_smallt_kernel<1, 64, 1, ACCUM, OUT_F32><<<(M + 63) / 64, 128, 0, stream>>>(W_nat, S_nat, X4, XS, Y, M, K, T);
     } else {
-        if (M <= 8192)       tc_wnat_dense_k64_smallt_kernel<4, 16, 2, ACCUM, OUT_F32><<<(M + 15) / 16, 128, 0, stream>>>(W_nat, S_nat, X4, XS, Y, M, K, T);
-        else if (M <= 16384) tc_wnat_dense_k64_smallt_kernel<2, 32, 2, ACCUM, OUT_F32><<<(M + 31) / 32, 128, 0, stream>>>(W_nat, S_nat, X4, XS, Y, M, K, T);
+        if (M < 4096)        tc_wnat_dense_k64_smallt_kernel<4, 16, 2, ACCUM, OUT_F32><<<(M + 15) / 16, 128, 0, stream>>>(W_nat, S_nat, X4, XS, Y, M, K, T);
+        else if (M < 5120)   tc_wnat_dense_k64_smallt_kernel<2, 32, 2, ACCUM, OUT_F32><<<(M + 31) / 32, 128, 0, stream>>>(W_nat, S_nat, X4, XS, Y, M, K, T);
         else                 tc_wnat_dense_k64_smallt_kernel<1, 64, 2, ACCUM, OUT_F32><<<(M + 63) / 64, 128, 0, stream>>>(W_nat, S_nat, X4, XS, Y, M, K, T);
     }
 }

@@ -8082,6 +8082,7 @@ impl DSparkDrafter {
         max_nodes: usize,
         enable_copy_ext: bool,
         full_seq: &[u32],
+        ema_acc: f32,
     ) -> DSparkTreeDraft {
         let bs = self.run_dspark_backbone_and_logits(
             last_token_id, main_hidden_ptr, pending_prev_n, start_pos, embed_w, head_w,
@@ -8102,9 +8103,9 @@ impl DSparkDrafter {
         let mut margins = Vec::with_capacity(bs);
         let mut confs = Vec::with_capacity(bs);
         let mut prev_tok = last_token_id;
-        let mut ids2_buf = [0u8; 8];
-        let mut vals2_buf = [0u8; 8];
-        let mut conf_buf = [0u8; 4];
+        let m_id = scratch.mapped_ids_ptr();
+        let m_val = scratch.mapped_vals_ptr();
+        let m_conf = scratch.mapped_confs_ptr();
 
         let conf_pre_norm = std::env::var("FUEGO_DSPARK_CONF_PRE_NORM").map(|v| v == "1").unwrap_or(false);
         for step in 0..bs {
@@ -8120,20 +8121,22 @@ impl DSparkDrafter {
                     base_ptr,
                     vl as i32,
                     mr as i32,
-                    scratch.argmax_id.ptr as *mut i32,
-                    scratch.argmax_val.ptr as *mut f32,
+                    m_id,
+                    m_val,
                     stream,
                 );
-                fuego_launch_ds_dspark_conf_dot(x_ptr, emb_ptr, self.conf_proj.ptr, h_dim as i32, mr as i32, scratch.gate_scores.ptr as *mut f32, stream);
+                fuego_launch_ds_dspark_conf_dot(x_ptr, emb_ptr, self.conf_proj.ptr, h_dim as i32, mr as i32, m_conf, stream);
                 spark_cuda_stream_sync(stream);
-                spark_cuda_memcpy_d2h(ids2_buf.as_mut_ptr() as *mut c_void, scratch.argmax_id.ptr, 8);
-                spark_cuda_memcpy_d2h(vals2_buf.as_mut_ptr() as *mut c_void, scratch.argmax_val.ptr, 8);
-                spark_cuda_memcpy_d2h(conf_buf.as_mut_ptr() as *mut c_void, scratch.gate_scores.ptr, 4);
             }
-            let l1_id = (self.layout.vocab_start + i32::from_le_bytes([ids2_buf[0], ids2_buf[1], ids2_buf[2], ids2_buf[3]]) as usize) as u32;
-            let l2_id = (self.layout.vocab_start + i32::from_le_bytes([ids2_buf[4], ids2_buf[5], ids2_buf[6], ids2_buf[7]]) as usize) as u32;
-            let l1_v = f32::from_le_bytes([vals2_buf[0], vals2_buf[1], vals2_buf[2], vals2_buf[3]]);
-            let l2_v = f32::from_le_bytes([vals2_buf[4], vals2_buf[5], vals2_buf[6], vals2_buf[7]]);
+            let (l1_id, l2_id, l1_v, l2_v, conf_v) = unsafe {
+                (
+                    (self.layout.vocab_start + std::ptr::read_volatile(m_id) as usize) as u32,
+                    (self.layout.vocab_start + std::ptr::read_volatile(m_id.add(1)) as usize) as u32,
+                    std::ptr::read_volatile(m_val),
+                    std::ptr::read_volatile(m_val.add(1)),
+                    std::ptr::read_volatile(m_conf),
+                )
+            };
             let ((t1, v1), (t2, v2)) = if let Some(grp) = rdma.as_deref_mut() {
                 grp.allreduce_top2_f32((l1_id, l1_v), (l2_id, l2_v), 0)
             } else {
@@ -8142,7 +8145,7 @@ impl DSparkDrafter {
             trunk.push(t1);
             alts.push(t2);
             margins.push(v1 - v2);
-            confs.push(f32::from_le_bytes(conf_buf));
+            confs.push(conf_v);
             prev_tok = t1;
         }
         // Sync confs from rank 0 so ERO/Tree/SAM branching is 100% bit-identical across all TP ranks!
@@ -8170,10 +8173,11 @@ impl DSparkDrafter {
         ];
         const DRAFT_MS: f32 = 3.4;
         let use_ero = std::env::var("FUEGO_DSPARK_ERO").map(|v| v != "0").unwrap_or(true);
-        let conf_bias: f32 = std::env::var("FUEGO_DSPARK_CONF_BIAS")
+        let conf_bias_base: f32 = std::env::var("FUEGO_DSPARK_CONF_BIAS")
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(2.2);
+        let conf_bias = if ema_acc >= 3.5 { conf_bias_base + 1.4 } else { conf_bias_base };
         let use_margin_p = std::env::var("FUEGO_TREE_MARGIN_P").map(|v| v != "0").unwrap_or(true);
 
         let mut probs = Vec::with_capacity(trunk.len());
