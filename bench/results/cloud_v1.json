@@ -385,7 +385,7 @@
       "speed_sha256": "f0cd0b65e082a5574189d6b3fbfad78d39b0c995f5d69607b59d44a93abfeabb"
     },
     "gpt-6.2-sol-xhigh": {
-      "status": "tuning",
+      "status": "ready",
       "provider": "OpenAI",
       "model_id": "gpt-6.2-sol",
       "model_version": "gpt-6.2-sol",
@@ -394,12 +394,13 @@
       "access_path": "subscription-cli",
       "tools_enabled": false,
       "web_search_enabled": false,
-      "measured_at": "2026-12-25T08:57:35Z",
+      "measured_at": "2026-12-25T14:47:15Z",
       "protocol_sha256": "f674ea3da9d7f331b8d88a72699de0dbafc81e0f7903a7c837130b15ef791062",
-      "eval_sha256": "6932bef3cb5ad2f92bf3dce40b2f5a5fdb8b9e78c9acdc07d8edb5929de35124"
+      "eval_sha256": "6932bef3cb5ad2f92bf3dce40b2f5a5fdb8b9e78c9acdc07d8edb5929de35124",
+      "speed_sha256": "e8eae1f97ff72259900fedd3bbdabe1fa5579e76388099980a25e51cbe293100"
     },
     "gpt-6.3-astra-high": {
-      "status": "tuning",
+      "status": "ready",
       "provider": "OpenAI",
       "model_id": "gpt-6.3-astra",
       "model_version": "gpt-6.3-astra",
@@ -408,9 +409,10 @@
       "access_path": "subscription-cli",
       "tools_enabled": false,
       "web_search_enabled": false,
-      "measured_at": "2026-12-25T08:30:55Z",
+      "measured_at": "2026-12-25T14:45:46Z",
       "protocol_sha256": "6165754852a7e36f5569692630abaf32f2a6bbb91f86612b768c9d44efb1c411",
-      "eval_sha256": "ed74f8582a4fa64f6bce21ff0e6c431ba18d1b9c21146621cf1fa29ca25451fd"
+      "eval_sha256": "ed74f8582a4fa64f6bce21ff0e6c431ba18d1b9c21146621cf1fa29ca25451fd",
+      "speed_sha256": "0d4945fc5cb0465ab0aa8d6105cb383afdf1e7977558aebfe9e18b05ff142831"
     },
     "gpt-6.3-astra-low": {
       "status": "ready",
@@ -428,7 +430,7 @@
       "speed_sha256": "660217a9cf7d327e5a071cba82245424c7c4777c946e765cd892787906322e82"
     },
     "gpt-6.3-astra-medium": {
-      "status": "tuning",
+      "status": "ready",
       "provider": "OpenAI",
       "model_id": "gpt-6.3-astra",
       "model_version": "gpt-6.3-astra",
@@ -437,10 +439,11 @@
       "access_path": "subscription-cli",
       "tools_enabled": false,
       "web_search_enabled": false,
-      "measured_at": "2026-12-25T07:17:35Z",
+      "measured_at": "2026-12-25T14:48:26Z",
       "protocol_sha256": "26b32742a16aa0431868d315b05b802cbc42e9a72a96f3860b59afb2ae13d40c",
       "eval_sha256": "f4553ec7055da475dd98f31df9f9ed919f4d0b8639f985846fbd06b151fa6935",
-      "is_default": true
+      "is_default": true,
+      "speed_sha256": "06de2818f2e1142bf0590942a7ca803be9cfd1a0aca72e259824a73e53e1284d"
     }
   }
 }

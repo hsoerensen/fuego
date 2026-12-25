@@ -1,0 +1,80 @@
+{
+  "model_id": "gpt-6.2-sol",
+  "model_version": "gpt-6.2-sol",
+  "reasoning_effort": "xhigh",
+  "access_path": "subscription-cli",
+  "tools_enabled": false,
+  "web_search_enabled": false,
+  "measured_at": "2026-12-25T14:47:15Z",
+  "output_budget": 256,
+  "sizes": {
+    "8192": {
+      "fresh": [
+        {
+          "prompt_id": "cloud_gpt-6.2-sol_xhigh_ctx8192_r1",
+          "prompt_tokens": 8187,
+          "completion_tokens": 347,
+          "reasoning_tokens": 360,
+          "delivery": "buffered",
+          "token_source": "provider",
+          "total_ms": 17052.79,
+          "finish_reason": "stop"
+        },
+        {
+          "prompt_id": "cloud_gpt-6.2-sol_xhigh_ctx8192_r2",
+          "prompt_tokens": 8187,
+          "completion_tokens": 344,
+          "reasoning_tokens": 299,
+          "delivery": "buffered",
+          "token_source": "provider",
+          "total_ms": 14863.54,
+          "finish_reason": "stop"
+        },
+        {
+          "prompt_id": "cloud_gpt-6.2-sol_xhigh_ctx8192_r3",
+          "prompt_tokens": 8187,
+          "completion_tokens": 337,
+          "reasoning_tokens": 312,
+          "delivery": "buffered",
+          "token_source": "provider",
+          "total_ms": 15049.14,
+          "finish_reason": "stop"
+        }
+      ]
+    },
+    "32768": {
+      "fresh": [
+        {
+          "prompt_id": "cloud_gpt-6.2-sol_xhigh_ctx32768_r1",
+          "prompt_tokens": 32757,
+          "completion_tokens": 355,
+          "reasoning_tokens": 487,
+          "delivery": "buffered",
+          "token_source": "provider",
+          "total_ms": 19259.5,
+          "finish_reason": "stop"
+        },
+        {
+          "prompt_id": "cloud_gpt-6.2-sol_xhigh_ctx32768_r2",
+          "prompt_tokens": 32757,
+          "completion_tokens": 356,
+          "reasoning_tokens": 300,
+          "delivery": "buffered",
+          "token_source": "provider",
+          "total_ms": 15229.6,
+          "finish_reason": "stop"
+        },
+        {
+          "prompt_id": "cloud_gpt-6.2-sol_xhigh_ctx32768_r3",
+          "prompt_tokens": 32757,
+          "completion_tokens": 343,
+          "reasoning_tokens": 202,
+          "delivery": "buffered",
+          "token_source": "provider",
+          "total_ms": 13231.49,
+          "finish_reason": "stop"
+        }
+      ]
+    }
+  }
+}
