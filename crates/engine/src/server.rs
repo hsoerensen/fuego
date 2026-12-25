@@ -87,6 +87,12 @@ pub struct ChatCompletionReq {
     pub priority: Option<String>,
     #[serde(default)]
     pub scheduler: Option<String>,
+    #[serde(default)]
+    pub echo: bool,
+    #[serde(default)]
+    pub logprobs: Option<usize>,
+    #[serde(default)]
+    pub prompt_logprobs: Option<usize>,
 }
 
 #[derive(Deserialize, Debug)]
@@ -110,6 +116,12 @@ pub struct CompletionReq {
     pub priority: Option<String>,
     #[serde(default)]
     pub scheduler: Option<String>,
+    #[serde(default)]
+    pub echo: bool,
+    #[serde(default)]
+    pub logprobs: Option<usize>,
+    #[serde(default)]
+    pub prompt_logprobs: Option<usize>,
 }
 
 fn default_max_tokens() -> usize {
@@ -222,10 +234,18 @@ struct ChatCompletionResp {
 }
 
 #[derive(Serialize, Debug)]
+pub struct CompletionLogprobs {
+    pub tokens: Vec<String>,
+    pub token_logprobs: Vec<Option<f64>>,
+}
+
+#[derive(Serialize, Debug)]
 struct CompletionChoice {
     index: usize,
     text: String,
     finish_reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    logprobs: Option<CompletionLogprobs>,
 }
 
 #[derive(Serialize, Debug)]
@@ -254,6 +274,7 @@ pub struct GenerateJob {
     pub fifo_only: bool,
     pub stream_tx: Option<tokio::sync::mpsc::UnboundedSender<StreamItem>>,
     pub reply_tx: Option<tokio::sync::oneshot::Sender<GenerateOut>>,
+    pub prompt_logprobs_tx: Option<tokio::sync::oneshot::Sender<(Vec<Option<f64>>, u32, f64)>>,
 }
 
 struct MuseSampleRng {
@@ -377,6 +398,44 @@ impl EngineWorker {
             send_ctrl_target(&mut self.target, &c);
         }
         self.target.sample_nucleus_from_last_logits(t, temperature, top_p)
+    }
+
+    pub fn compute_prompt_logprobs(&mut self, prompt_ids: &[u32]) -> (Vec<Option<f64>>, u32, f64) {
+        let n = prompt_ids.len();
+        let tp0 = Instant::now();
+        let mut lps: Vec<Option<f64>> = Vec::with_capacity(n);
+        if n == 0 {
+            return (lps, EOS_EOT, 0.0);
+        }
+        lps.push(None);
+        let chunk_sz = self.target.max_t.min(2048);
+        let is_tp = self.target.tp_size >= 2;
+        let mut off = 0usize;
+        let mut first_tok = EOS_EOT;
+        while off < n {
+            let end = (off + chunk_sz).min(n);
+            let slice = &prompt_ids[off..end];
+            first_tok = tp_prefill_slot_with_dflash::<fn(*const std::ffi::c_void, usize, usize, fuego_kernels::CudaStream)>(
+                &mut self.target, 0, slice, off, 0, None,
+            );
+            let m = if end < n { slice.len() } else { slice.len().saturating_sub(1) };
+            if m > 0 {
+                let targets = &prompt_ids[off + 1..off + 1 + m];
+                if is_tp {
+                    let mut c = TpCtrl::new(7, m as u32, 0, 0);
+                    c.tokens[..m].copy_from_slice(targets);
+                    send_ctrl_target(&mut self.target, &c);
+                }
+                let chunk_lps = self.target.prompt_logprobs_for_chunk(targets);
+                for v in chunk_lps {
+                    lps.push(Some(v));
+                }
+            }
+            off = end;
+        }
+        self.cached_tokens.clear();
+        let prefill_ms = tp0.elapsed().as_secs_f64() * 1000.0;
+        (lps, first_tok, prefill_ms)
     }
 
     pub fn generate(
@@ -1371,6 +1430,7 @@ async fn handle_chat(State(st): State<AppState>, Json(req): Json<ChatCompletionR
                 fifo_only,
                 stream_tx: Some(stx),
                 reply_tx: None,
+                prompt_logprobs_tx: None,
             })
             .expect("worker alive");
 
@@ -1448,6 +1508,7 @@ async fn handle_chat(State(st): State<AppState>, Json(req): Json<ChatCompletionR
             fifo_only,
             stream_tx: None,
             reply_tx: Some(rtx),
+            prompt_logprobs_tx: None,
         })
         .expect("worker thread alive");
 
@@ -1498,11 +1559,81 @@ async fn handle_chat(State(st): State<AppState>, Json(req): Json<ChatCompletionR
 
 async fn handle_completions(State(st): State<AppState>, Json(req): Json<CompletionReq>) -> Response {
     let model_name = req.model.unwrap_or_else(|| "muse-glimmer-1.5-30b-nvfp4".into());
+    let prompt_str = req.prompt.clone();
     let enc = st.tokenizer.encode(req.prompt, true).expect("tokenize prompt");
     let prompt_ids: Vec<u32> = enc.get_ids().to_vec();
 
     if prompt_ids.len().saturating_add(req.max_tokens) > st.max_seq.saturating_sub(32) {
         return context_overflow_response(st.max_seq, prompt_ids.len(), req.max_tokens);
+    }
+
+    let want_prompt_lp = !req.stream && ((req.echo && req.logprobs.is_some()) || req.prompt_logprobs.is_some());
+    if want_prompt_lp {
+        let (lptx, lprx) = tokio::sync::oneshot::channel();
+        let p_ids_clone = prompt_ids.clone();
+        st.job_tx
+            .send(GenerateJob {
+                prompt_ids,
+                max_tokens: req.max_tokens.min(1),
+                temperature: 0.0,
+                top_p: 1.0,
+                seed: None,
+                use_spec: false,
+                priority: AgentPriority::Normal,
+                fifo_only: true,
+                stream_tx: None,
+                reply_tx: None,
+                prompt_logprobs_tx: Some(lptx),
+            })
+            .expect("worker thread alive");
+        let (token_logprobs, first_tok, prefill_ms) = lprx.await.expect("worker prompt_logprobs reply");
+        let gen_ids = if req.max_tokens > 0 && !EngineWorker::is_eos(first_tok) {
+            vec![first_tok]
+        } else {
+            Vec::new()
+        };
+        let gen_text = st.tokenizer.decode(&gen_ids, true).unwrap_or_default();
+        let text = if req.echo { format!("{}{}", prompt_str, gen_text) } else { gen_text };
+        let tokens: Vec<String> = p_ids_clone
+            .iter()
+            .map(|&id| st.tokenizer.decode(&[id], false).unwrap_or_default())
+            .collect();
+        let p_n = p_ids_clone.len();
+        let c_n = gen_ids.len();
+        return Json(CompletionResp {
+            id: format!("spark-cmpl-lp-{}", p_n),
+            object: "text_completion".into(),
+            model: model_name,
+            choices: vec![CompletionChoice {
+                index: 0,
+                text,
+                finish_reason: if c_n == 0 { "stop".into() } else { "length".into() },
+                logprobs: Some(CompletionLogprobs { tokens, token_logprobs }),
+            }],
+            usage: Usage {
+                prompt_tokens: p_n,
+                completion_tokens: c_n,
+                total_tokens: p_n + c_n,
+                prompt_tokens_details: PromptTokensDetails { cached_tokens: 0 },
+                completion_tokens_details: CompletionTokensDetails { reasoning_tokens: 0 },
+            },
+            timings: Timings {
+                prompt_tokens: p_n,
+                cached_prefix_tokens: 0,
+                completion_tokens: c_n,
+                prefill_ms,
+                decode_ms: 0.0,
+                tok_per_sec: 0.0,
+                rounds: 1,
+                avg_tok_per_round: 1.0,
+                draft_ms_avg: 0.0,
+                verify_ms_avg: prefill_ms,
+                saguaro_hits: 0,
+                saguaro_misses: 0,
+                mode: format!("tp{}-prompt-logprobs", st.tp_size),
+            },
+        })
+        .into_response();
     }
 
     let priority = req.priority.as_deref().map(AgentPriority::parse_str).unwrap_or(AgentPriority::Normal);
@@ -1522,6 +1653,7 @@ async fn handle_completions(State(st): State<AppState>, Json(req): Json<Completi
                 fifo_only,
                 stream_tx: Some(stx),
                 reply_tx: None,
+                prompt_logprobs_tx: None,
             })
             .expect("worker alive");
 
@@ -1592,6 +1724,7 @@ async fn handle_completions(State(st): State<AppState>, Json(req): Json<Completi
             fifo_only,
             stream_tx: None,
             reply_tx: Some(rtx),
+            prompt_logprobs_tx: None,
         })
         .expect("worker thread alive");
 
@@ -1614,6 +1747,7 @@ async fn handle_completions(State(st): State<AppState>, Json(req): Json<Completi
             index: 0,
             text,
             finish_reason: out.finish_reason,
+            logprobs: None,
         }],
         usage,
         timings: out.timings,
@@ -1730,12 +1864,18 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
         if active.is_empty() && prefilling.is_empty() && pending.len() == 1 {
             let front = pending.front().unwrap();
             let wants_single = front.fifo_only
+                || front.prompt_logprobs_tx.is_some()
                 || worker.saguaro.is_some()
                 || front.temperature > 1e-4
                 || !front.use_spec
                 || front.max_tokens <= 1;
             if wants_single {
                 let job = pending.pop_front().unwrap();
+                if let Some(lptx) = job.prompt_logprobs_tx {
+                    let res = worker.compute_prompt_logprobs(&job.prompt_ids);
+                    let _ = lptx.send(res);
+                    continue;
+                }
                 let out = worker.generate(
                     &job.prompt_ids,
                     job.max_tokens,
@@ -1755,9 +1895,17 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
         }
         if active.is_empty()
             && prefilling.is_empty()
-            && pending.front().map(|j| j.fifo_only || j.temperature > 1e-4).unwrap_or(false)
+            && pending
+                .front()
+                .map(|j| j.fifo_only || j.temperature > 1e-4 || j.prompt_logprobs_tx.is_some())
+                .unwrap_or(false)
         {
             let job = pending.pop_front().unwrap();
+            if let Some(lptx) = job.prompt_logprobs_tx {
+                let res = worker.compute_prompt_logprobs(&job.prompt_ids);
+                let _ = lptx.send(res);
+                continue;
+            }
             let out = worker.generate(
                 &job.prompt_ids,
                 job.max_tokens,

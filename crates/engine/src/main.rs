@@ -469,6 +469,10 @@ fn run_tp2(
                     let top_p = f32::from_bits(ctrl.tokens[1]);
                     let _ = target.sample_nucleus_from_last_logits(ctrl.count as usize, temp, top_p);
                 }
+                7 => {
+                    let slice = &ctrl.tokens[..ctrl.count as usize];
+                    let _ = target.prompt_logprobs_for_chunk(slice);
+                }
                 99 => break,
                 _ => panic!("unknown TP2 cmd {}", ctrl.cmd),
             }
@@ -927,6 +931,10 @@ fn run_tp3(model_dir: &str, draft_dir: &str, rank: usize, prompt: &[u32], n_gen:
                     let top_p = f32::from_bits(ctrl.tokens[1]);
                     let _ = target.sample_nucleus_from_last_logits(ctrl.count as usize, temp, top_p);
                 }
+                7 => {
+                    let slice = &ctrl.tokens[..ctrl.count as usize];
+                    let _ = target.prompt_logprobs_for_chunk(slice);
+                }
                 99 => break,
                 _ => panic!("unknown TP3 cmd {}", ctrl.cmd),
             }
@@ -1123,6 +1131,10 @@ fn run_tp4(model_dir: &str, draft_dir: &str, rank: usize, prompt: &[u32], n_gen:
                     let temp = f32::from_bits(ctrl.tokens[0]);
                     let top_p = f32::from_bits(ctrl.tokens[1]);
                     let _ = target.sample_nucleus_from_last_logits(ctrl.count as usize, temp, top_p);
+                }
+                7 => {
+                    let slice = &ctrl.tokens[..ctrl.count as usize];
+                    let _ = target.prompt_logprobs_for_chunk(slice);
                 }
                 99 => break,
                 _ => panic!("unknown TP4 cmd {}", ctrl.cmd),

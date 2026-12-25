@@ -40,6 +40,7 @@ struct DsJob {
     use_spec: bool,
     stream_tx: Option<tokio::sync::mpsc::UnboundedSender<StreamItem>>,
     reply_tx: Option<tokio::sync::oneshot::Sender<DsGenOut>>,
+    prompt_logprobs_tx: Option<tokio::sync::oneshot::Sender<(Vec<Option<f64>>, u32, f64)>>,
 }
 
 /// Deterministic xorshift64* PRNG synchronized identically across all TP ranks.
@@ -329,6 +330,8 @@ struct CompletionChoice {
     index: usize,
     text: String,
     finish_reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    logprobs: Option<crate::server::CompletionLogprobs>,
 }
 
 #[derive(Serialize)]
@@ -622,8 +625,10 @@ fn run_ds1214_worker_loop(
         let mut top_p: f32 = 1.0;
         let mut seed: u64 = 0;
         let mut restore_snap: bool = false;
+        let mut want_prompt_lp: bool = false;
         let mut stream_tx = None;
         let mut reply_tx = None;
+        let mut prompt_logprobs_tx = None;
 
         let mut pending_batch: Vec<DsJob> = Vec::new();
 
@@ -642,9 +647,9 @@ fn run_ds1214_worker_loop(
                         .and_then(|s| s.parse().ok())
                         .unwrap_or(1500);
                     let mut burst: Vec<DsJob> = Vec::new();
-                    if job.temperature <= 1e-4 && job.prompt_ids.len() + job.max_tokens <= BATCH_MAX_SEQ - 32 && job.max_tokens > 1 {
+                    if job.prompt_logprobs_tx.is_none() && job.temperature <= 1e-4 && job.prompt_ids.len() + job.max_tokens <= BATCH_MAX_SEQ - 32 && job.max_tokens > 1 {
                         while let Some(dj) = deferred_jobs.front() {
-                            if burst.len() + 1 < MAX_BATCH && dj.temperature <= 1e-4 && dj.prompt_ids.len() + dj.max_tokens <= BATCH_MAX_SEQ - 32 {
+                            if burst.len() + 1 < MAX_BATCH && dj.prompt_logprobs_tx.is_none() && dj.temperature <= 1e-4 && dj.prompt_ids.len() + dj.max_tokens <= BATCH_MAX_SEQ - 32 {
                                 burst.push(deferred_jobs.pop_front().unwrap());
                             } else {
                                 break;
@@ -652,7 +657,7 @@ fn run_ds1214_worker_loop(
                         }
                         if burst.is_empty() && coal_us > 0 {
                             if let Ok(j2) = job_rx.as_ref().unwrap().recv_timeout(std::time::Duration::from_micros(coal_us)) {
-                                if j2.temperature <= 1e-4 && j2.prompt_ids.len() + j2.max_tokens <= BATCH_MAX_SEQ - 32 {
+                                if j2.prompt_logprobs_tx.is_none() && j2.temperature <= 1e-4 && j2.prompt_ids.len() + j2.max_tokens <= BATCH_MAX_SEQ - 32 {
                                     burst.push(j2);
                                 } else {
                                     deferred_jobs.push_back(j2);
@@ -668,7 +673,7 @@ fn run_ds1214_worker_loop(
                                 }
                                 match job_rx.as_ref().unwrap().recv_timeout(rem) {
                                     Ok(jn) => {
-                                        if jn.temperature <= 1e-4 && jn.prompt_ids.len() + jn.max_tokens <= BATCH_MAX_SEQ - 32 {
+                                        if jn.prompt_logprobs_tx.is_none() && jn.temperature <= 1e-4 && jn.prompt_ids.len() + jn.max_tokens <= BATCH_MAX_SEQ - 32 {
                                             burst.push(jn);
                                         } else {
                                             deferred_jobs.push_back(jn);
@@ -701,7 +706,8 @@ fn run_ds1214_worker_loop(
                         temperature = job.temperature;
                         top_p = job.top_p;
                         seed = job.seed;
-                        use_spec = job.use_spec && dspark.is_some();
+                        want_prompt_lp = job.prompt_logprobs_tx.is_some();
+                        use_spec = !want_prompt_lp && job.use_spec && dspark.is_some();
                         let (rl, rsnap) = if use_spec {
                             compute_even_prefix_reuse(
                                 &cached_tokens,
@@ -717,6 +723,7 @@ fn run_ds1214_worker_loop(
                         restore_snap = rsnap;
                         stream_tx = job.stream_tx;
                         reply_tx = job.reply_tx;
+                        prompt_logprobs_tx = job.prompt_logprobs_tx;
                     }
                 }
                 Err(_) => {
@@ -729,9 +736,12 @@ fn run_ds1214_worker_loop(
             }
         }
 
-        // Encode restore_snap in bit 30, direct_batch in bit 29 of reuse_len!
+        // Encode restore_snap in bit 30, direct_batch in bit 29, want_prompt_lp in bit 28 of reuse_len!
         if rank == 0 && restore_snap {
             reuse_len |= 1usize << 30;
+        }
+        if rank == 0 && want_prompt_lp {
+            reuse_len |= 1usize << 28;
         }
         if let Some(ref mut grp) = runner.rdma {
             if !sync_job_header(grp, rank, &mut prompt_ids, &mut max_tokens, &mut use_spec, &mut reuse_len, &mut temperature, &mut top_p, &mut seed) {
@@ -741,8 +751,9 @@ fn run_ds1214_worker_loop(
         let mut rng = SampleRng::new(seed);
         let is_sampled = temperature > 1e-4;
         let direct_batch = (reuse_len & (1usize << 29)) != 0;
+        want_prompt_lp = (reuse_len & (1usize << 28)) != 0;
         restore_snap = (reuse_len & (1usize << 30)) != 0;
-        reuse_len &= !((1usize << 30) | (1usize << 29));
+        reuse_len &= !((1usize << 30) | (1usize << 29) | (1usize << 28));
 
         let mut first_tok: u32 = DS_EOS;
         let mut last_chunk_len = 0usize;
@@ -775,18 +786,39 @@ fn run_ds1214_worker_loop(
         let suffix = &prompt_ids[reuse_len..];
         let mut off = 0usize;
         let mut dspark_seeded = false;
+        let mut prompt_lps_out: Vec<Option<f64>> = if want_prompt_lp {
+            let mut v = Vec::with_capacity(suffix.len());
+            if !suffix.is_empty() {
+                v.push(None);
+            }
+            v
+        } else {
+            Vec::new()
+        };
         while off < suffix.len() {
             let end = (off + max_t_chunk).min(suffix.len());
             let chunk = &suffix[off..end];
             let pos = reuse_len + off;
             let rem_after = suffix.len() - end;
-            let need_dspark = rem_after < win_size;
-            let need_out = rem_after == 0 || need_dspark;
+            let need_dspark = !want_prompt_lp && rem_after < win_size;
+            let need_out = want_prompt_lp || rem_after == 0 || need_dspark;
             last_chunk_len = if need_out {
                 runner.forward_tokens_gpu(chunk, pos).expect("ds1214 server prefill failed")
             } else {
                 runner.forward_tokens_gpu_kv_only(chunk, pos).expect("ds1214 server prefill kv_only failed")
             };
+            if want_prompt_lp {
+                let m = if end < suffix.len() { chunk.len() } else { chunk.len().saturating_sub(1) };
+                if m > 0 {
+                    let targets = &suffix[off + 1..off + 1 + m];
+                    let chunk_lps = runner
+                        .prompt_logprobs_for_slice(targets)
+                        .expect("ds1214 prompt_logprobs failed");
+                    for lp in chunk_lps {
+                        prompt_lps_out.push(Some(lp));
+                    }
+                }
+            }
             if let Some(ref mut ds) = dspark {
                 if need_dspark {
                     if !dspark_seeded && pos == 0 {
@@ -841,6 +873,16 @@ fn run_ds1214_worker_loop(
             snap_prompt_tokens.clear();
         }
         prefill_ms = t_pf.elapsed().as_secs_f64() * 1e3;
+        if want_prompt_lp {
+            cached_tokens.clear();
+            snap_prompt_tokens.clear();
+            if rank == 0 {
+                if let Some(lptx) = prompt_logprobs_tx {
+                    let _ = lptx.send((prompt_lps_out, first_tok, prefill_ms));
+                }
+            }
+            continue;
+        }
         if runner.profile_enabled && rank == 0 {
             runner.print_profile(&format!("prefill T={} reuse={}", suffix.len(), reuse_len));
             runner.reset_profile();
@@ -2052,6 +2094,7 @@ async fn handle_chat(State(st): State<DsAppState>, Json(req): Json<ChatCompletio
             use_spec: req.use_spec,
             stream_tx: Some(stx),
             reply_tx: None,
+            prompt_logprobs_tx: None,
         };
         let _ = st.job_tx.send(job);
         let tok = st.tokenizer.clone();
@@ -2132,6 +2175,7 @@ async fn handle_chat(State(st): State<DsAppState>, Json(req): Json<ChatCompletio
         use_spec: req.use_spec,
         stream_tx: None,
         reply_tx: Some(rtx),
+        prompt_logprobs_tx: None,
     };
     let _ = st.job_tx.send(job);
     let out = rrx.await.expect("ds worker dropped");
@@ -2179,6 +2223,7 @@ async fn handle_chat(State(st): State<DsAppState>, Json(req): Json<ChatCompletio
 }
 
 async fn handle_completions(State(st): State<DsAppState>, Json(req): Json<CompletionReq>) -> Response {
+    let prompt_str = req.prompt.clone();
     let mut prompt_ids = vec![DS_BOS];
     if let Ok(enc) = st.tokenizer.encode(req.prompt, false) {
         prompt_ids.extend_from_slice(enc.get_ids());
@@ -2194,6 +2239,72 @@ async fn handle_completions(State(st): State<DsAppState>, Json(req): Json<Comple
             .unwrap_or_default()
             .as_millis()
     );
+
+    let want_prompt_lp = !req.stream && ((req.echo && req.logprobs.is_some()) || req.prompt_logprobs.is_some());
+    if want_prompt_lp {
+        let (lptx, lprx) = tokio::sync::oneshot::channel();
+        let p_ids_clone = prompt_ids.clone();
+        let job = DsJob {
+            prompt_ids,
+            max_tokens: req.max_tokens.min(1),
+            temperature: 0.0,
+            top_p: 1.0,
+            seed: 0,
+            use_spec: false,
+            stream_tx: None,
+            reply_tx: None,
+            prompt_logprobs_tx: Some(lptx),
+        };
+        let _ = st.job_tx.send(job);
+        let (token_logprobs, first_tok, prefill_ms) = lprx.await.expect("ds worker prompt_logprobs dropped");
+        let gen_ids = if req.max_tokens > 0 && first_tok != DS_EOS {
+            vec![first_tok]
+        } else {
+            Vec::new()
+        };
+        let gen_text = st.tokenizer.decode(&gen_ids, true).unwrap_or_default();
+        let text = if req.echo { format!("{}{}", prompt_str, gen_text) } else { gen_text };
+        let tokens: Vec<String> = p_ids_clone
+            .iter()
+            .map(|&id| st.tokenizer.decode(&[id], false).unwrap_or_default())
+            .collect();
+        let p_n = p_ids_clone.len();
+        let c_n = gen_ids.len();
+        return Json(CompletionResp {
+            id: req_id,
+            object: "text_completion".to_string(),
+            model: model_name,
+            choices: vec![CompletionChoice {
+                index: 0,
+                text,
+                finish_reason: if c_n == 0 { "stop".to_string() } else { "length".to_string() },
+                logprobs: Some(crate::server::CompletionLogprobs { tokens, token_logprobs }),
+            }],
+            usage: Usage {
+                prompt_tokens: p_n,
+                completion_tokens: c_n,
+                total_tokens: p_n + c_n,
+                prompt_tokens_details: PromptTokensDetails { cached_tokens: 0 },
+                completion_tokens_details: CompletionTokensDetails { reasoning_tokens: 0 },
+            },
+            timings: Timings {
+                prompt_tokens: p_n,
+                cached_prefix_tokens: 0,
+                completion_tokens: c_n,
+                prefill_ms,
+                decode_ms: 0.0,
+                tok_per_sec: 0.0,
+                rounds: 1,
+                avg_tok_per_round: 1.0,
+                draft_ms_avg: 0.0,
+                verify_ms_avg: prefill_ms,
+                saguaro_hits: 0,
+                saguaro_misses: 0,
+                mode: format!("ds1214-tp4-{}-prompt-logprobs", st.topo_label),
+            },
+        })
+        .into_response();
+    }
 
     let cmpl_seed = req.seed.unwrap_or_else(|| {
         std::time::SystemTime::now()
@@ -2213,6 +2324,7 @@ async fn handle_completions(State(st): State<DsAppState>, Json(req): Json<Comple
             use_spec: req.use_spec,
             stream_tx: Some(stx),
             reply_tx: None,
+            prompt_logprobs_tx: None,
         };
         let _ = st.job_tx.send(job);
         let tok = st.tokenizer.clone();
@@ -2294,6 +2406,7 @@ async fn handle_completions(State(st): State<DsAppState>, Json(req): Json<Comple
         use_spec: req.use_spec,
         stream_tx: None,
         reply_tx: Some(rtx),
+        prompt_logprobs_tx: None,
     };
     let _ = st.job_tx.send(job);
     let out = rrx.await.expect("ds worker dropped");
@@ -2315,6 +2428,7 @@ async fn handle_completions(State(st): State<DsAppState>, Json(req): Json<Comple
             index: 0,
             text,
             finish_reason: out.finish_reason,
+            logprobs: None,
         }],
         usage,
         timings: out.timings,

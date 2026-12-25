@@ -1985,6 +1985,57 @@ impl MuseGlimmerRunner {
         results
     }
 
+    /// Compute exact full-vocabulary teacher-forced prompt logprobs for `next_target_ids`
+    /// predicted by positions `0..next_target_ids.len()` in `self.d_h` (after a prefill chunk).
+    pub fn prompt_logprobs_for_chunk(&mut self, next_target_ids: &[u32]) -> Vec<f64> {
+        let total = next_target_ids.len();
+        if total == 0 {
+            return Vec::new();
+        }
+        let vl = self.vocab_local;
+        let vstart = self.vocab_offset;
+        let world = self.tp_size.max(1);
+        let h = self.cfg.hidden_size as i32;
+        let v = vl as i32;
+
+        let mut local_stats: Vec<(u32, f32)> = Vec::with_capacity(total * 3);
+        let mut host_logits = vec![0.0f32; 64 * vl];
+        let mut off = 0usize;
+        while off < total {
+            let sub = (total - off).min(64);
+            unsafe {
+                let h_ptr = (self.d_h.ptr as *const u8).add(off * self.cfg.hidden_size * 2) as *const c_void;
+                spark_launch_rms_norm(h_ptr, self.final_norm.ptr, self.d_norm.ptr, sub as i32, h, 1e-5, 1, self.stream);
+                self.lm_head.matmul(self.d_norm.ptr, self.d_logits_bf16.ptr, sub as i32, self.stream);
+                spark_launch_softcap_logits(
+                    self.d_logits_bf16.ptr,
+                    self.d_logits_f32.ptr as *mut f32,
+                    (sub as i32) * v,
+                    self.cfg.output_multiplier,
+                    self.cfg.final_logit_softcap,
+                    self.stream,
+                );
+                spark_cuda_memcpy_d2h_async(
+                    host_logits.as_mut_ptr() as *mut c_void,
+                    self.d_logits_f32.ptr,
+                    sub * vl * 4,
+                    self.stream,
+                );
+                assert_eq!(spark_cuda_stream_sync(self.stream), 0);
+            }
+            let st = crate::deepseek_v41::DeepSeekV41Runner::local_prompt_logprob_stats(
+                &host_logits[..sub * vl],
+                vl,
+                vstart,
+                &next_target_ids[off..off + sub],
+            );
+            local_stats.extend_from_slice(&st);
+            off += sub;
+        }
+        let gathered = self.allgather_pairs_tp(&local_stats);
+        crate::deepseek_v41::DeepSeekV41Runner::combine_prompt_logprob_stats(&gathered, world, total)
+    }
+
     pub fn prefill_from(&mut self, prompt_ids: &[u32], start_pos: usize, capture_dflash: bool) -> (u32, Vec<f32>) {
         let win = if capture_dflash { self.max_t } else { 0 };
         self.prefill_slot_with_dflash::<fn(*const c_void, usize, usize, CudaStream)>(0, prompt_ids, start_pos, win, true, None)

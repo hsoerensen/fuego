@@ -5827,6 +5827,166 @@ impl DeepSeekV41Runner {
         kept
     }
 
+    /// Compute per-shard `(max, sum_exp, target_logit)` triples for exact full-vocabulary
+    /// teacher-forced prompt log-probabilities across TP shards.
+    pub fn local_prompt_logprob_stats(
+        host_logits: &[f32],
+        vl: usize,
+        vstart: usize,
+        target_ids: &[u32],
+    ) -> Vec<(u32, f32)> {
+        let mut out = Vec::with_capacity(target_ids.len() * 3);
+        for (pos, &tid) in target_ids.iter().enumerate() {
+            let row = &host_logits[pos * vl..(pos + 1) * vl];
+            let mut smax = f32::NEG_INFINITY;
+            for &v in row {
+                if v.is_finite() && v > smax {
+                    smax = v;
+                }
+            }
+            let mut ssum = 0.0f64;
+            if smax.is_finite() {
+                let smax64 = smax as f64;
+                let cutoff = (smax64 - 30.0) as f32;
+                for &v in row {
+                    if v > cutoff && v.is_finite() {
+                        ssum += (v as f64 - smax64).exp();
+                    }
+                }
+            }
+            let tid_u = tid as usize;
+            let local_target = if tid_u >= vstart && tid_u < vstart + vl {
+                row[tid_u - vstart]
+            } else {
+                f32::NEG_INFINITY
+            };
+            out.push((0u32, smax));
+            out.push((1u32, ssum as f32));
+            out.push((2u32, local_target));
+        }
+        out
+    }
+
+    /// Combine allgathered per-shard `(max, sum_exp, target_logit)` triples into exact
+    /// full-vocabulary 64-bit `log_softmax(target_id)` values.
+    pub fn combine_prompt_logprob_stats(
+        gathered: &[(u32, f32)],
+        world: usize,
+        count: usize,
+    ) -> Vec<f64> {
+        let mut out = Vec::with_capacity(count);
+        for pos in 0..count {
+            let mut g_max = f64::NEG_INFINITY;
+            let mut t_logit = f64::NEG_INFINITY;
+            let mut stats = Vec::with_capacity(world);
+            for r in 0..world {
+                let base = r * count * 3 + pos * 3;
+                let smax = gathered[base].1 as f64;
+                let ssum = gathered[base + 1].1 as f64;
+                let tl = gathered[base + 2].1 as f64;
+                if smax.is_finite() && smax > g_max {
+                    g_max = smax;
+                }
+                if tl.is_finite() && tl > t_logit {
+                    t_logit = tl;
+                }
+                stats.push((smax, ssum));
+            }
+            let mut z_full = 0.0f64;
+            for (smax, ssum) in stats {
+                if smax.is_finite() && ssum > 0.0 {
+                    z_full += ssum * (smax - g_max).exp();
+                }
+            }
+            if z_full > 0.0 && g_max.is_finite() && t_logit.is_finite() {
+                out.push((t_logit - g_max) - z_full.ln());
+            } else {
+                out.push(f64::NAN);
+            }
+        }
+        out
+    }
+
+    /// Compute exact full-vocabulary teacher-forced prompt logprobs for `next_target_ids`
+    /// predicted by positions `0..next_target_ids.len()` in `self.scratch.x_norm` (after `forward_tokens_gpu`).
+    pub fn prompt_logprobs_for_slice(&mut self, next_target_ids: &[u32]) -> Result<Vec<f64>, String> {
+        let total = next_target_ids.len();
+        if total == 0 {
+            return Ok(Vec::new());
+        }
+        let fnorm = self.final_norm.as_ref().ok_or("final_norm not loaded")?;
+        let head = self.head_w.as_ref().ok_or("head_w not loaded")?;
+        let h_dim = self.cfg.hidden_size;
+        let vl = self.layout.vocab_local;
+        let vstart = self.layout.vocab_start;
+        let world = self.layout.tp_size.max(1);
+        let stream = self.stream;
+
+        let mut local_stats: Vec<(u32, f32)> = Vec::with_capacity(total * 3);
+        let mut host_logits = vec![0.0f32; 16 * vl];
+        let mut off = 0usize;
+        while off < total {
+            let sub = (total - off).min(16);
+            unsafe {
+                let x_ptr = (self.scratch.x_norm.ptr as *const u8).add(off * h_dim * 2) as *const c_void;
+                fuego_launch_ds_rmsnorm(
+                    x_ptr,
+                    fnorm.ptr,
+                    self.scratch.sub_out.ptr,
+                    sub as i32,
+                    h_dim as i32,
+                    self.cfg.rms_norm_eps,
+                    stream,
+                );
+                if let Some((ref w4, ref s4)) = self.head_fp4 {
+                    run_mxfp4_wnat_linear_f32(
+                        w4.ptr, s4.ptr, self.scratch.sub_out.ptr, self.scratch.logits_local.ptr as *mut f32,
+                        vl, h_dim, sub, stream,
+                    );
+                } else if let Some((ref w8, ref s8)) = self.head_fp8_wnat {
+                    fuego_launch_ds_fp8_wnat_gemm_smallt(
+                        w8.ptr, s8.ptr as *const u8, self.scratch.sub_out.ptr, self.scratch.logits_local.ptr,
+                        vl as i32, h_dim as i32, sub as i32, 0, 0, 1, 0, stream,
+                    );
+                } else {
+                    fuego_launch_ds_bf16_linear(
+                        head.ptr,
+                        self.scratch.sub_out.ptr,
+                        self.scratch.logits_local.ptr as *mut f32,
+                        std::ptr::null_mut(),
+                        vl as i32,
+                        h_dim as i32,
+                        sub as i32,
+                        1.0,
+                        stream,
+                    );
+                }
+                spark_cuda_stream_sync(stream);
+                spark_cuda_memcpy_d2h(
+                    host_logits.as_mut_ptr() as *mut c_void,
+                    self.scratch.logits_local.ptr,
+                    sub * vl * 4,
+                );
+            }
+            let st = Self::local_prompt_logprob_stats(
+                &host_logits[..sub * vl],
+                vl,
+                vstart,
+                &next_target_ids[off..off + sub],
+            );
+            local_stats.extend_from_slice(&st);
+            off += sub;
+        }
+
+        let gathered = if world > 1 {
+            let rdma = self.rdma.as_mut().expect("TP > 1 requires RdmaGroup");
+            rdma.allgather_topk_batch_f32(&local_stats, 3)
+        } else {
+            local_stats
+        };
+        Ok(Self::combine_prompt_logprob_stats(&gathered, world, total))
+    }
+
     fn gather_exact_nucleus_rows(
         &mut self,
         host_logits: &[f32],
@@ -9587,5 +9747,38 @@ mod nucleus_tests {
         assert_eq!(exact.len(), 973); // ceil(0.95 * 1024) = 973
         let sum: f64 = exact.iter().map(|&(_, p)| p).sum();
         assert!((sum - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn exact_prompt_logprobs_match_full_vocab_log_softmax() {
+        let vl = 64usize;
+        let world = 4usize;
+        let targets = [3u32, 70u32, 130u32, 250u32];
+        let mut full_rows = Vec::new();
+        for pos in 0..targets.len() {
+            let mut row = Vec::with_capacity(vl * world);
+            for v in 0..(vl * world) {
+                row.push((((v * 37 + pos * 13) % 97) as f32 - 48.0) * 0.15);
+            }
+            full_rows.push(row);
+        }
+        let mut gathered = Vec::new();
+        for r in 0..world {
+            let mut shard_flat = Vec::with_capacity(targets.len() * vl);
+            for row in &full_rows {
+                shard_flat.extend_from_slice(&row[r * vl..(r + 1) * vl]);
+            }
+            gathered.extend_from_slice(&DeepSeekV41Runner::local_prompt_logprob_stats(
+                &shard_flat, vl, r * vl, &targets,
+            ));
+        }
+        let got = DeepSeekV41Runner::combine_prompt_logprob_stats(&gathered, world, targets.len());
+        for (pos, &tid) in targets.iter().enumerate() {
+            let row = &full_rows[pos];
+            let mx = row.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+            let z: f64 = row.iter().map(|&v| (v as f64 - mx).exp()).sum();
+            let expected = (row[tid as usize] as f64 - mx) - z.ln();
+            assert!((got[pos] - expected).abs() < 1e-5, "pos {pos}: got {} != expected {}", got[pos], expected);
+        }
     }
 }
