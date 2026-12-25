@@ -11,6 +11,7 @@ Catches engine and telemetry bugs before trusting any benchmark run:
 7. Multi-turn prefix cache reuse and A/B/A isolation correctness.
 8. No reuse of a cached prefix whose KV has been overwritten, by other requests or by a longer chat.
 9. max_tokens=0 does not stop the server from answering later requests.
+10. SparkModelBench prefill and c4 request fields (Muse only): /tokenize, token-ID prompts, ignore_eos, thinking switches, cache_salt.
 """
 import argparse
 import json
@@ -627,7 +628,84 @@ def run_suite(url: str, skip_batch: bool = False):
         f"status={st_lp} pt={lp_pt} n_lp={len(lp_vals)} mean_nll={mean_nll:.3f}",
     )
 
-    # 11. max_tokens=0 must not take the engine down. Last, because a server that fails it answers nothing afterwards.
+    # 11. SparkModelBench prefill and c4 compatibility (Muse only)
+    if model_id.startswith("muse"):
+        cmpl = {"model": model_id, "temperature": 0.0, "max_tokens": 16}
+        text = "Remote direct memory access moves data between nodes without copying it through the kernel. " * 8
+        st_t, tok = http_json(url, "/tokenize", {"model": model_id, "prompt": text, "add_special_tokens": False})
+        _, tok_bos = http_json(url, "/tokenize", {"model": model_id, "prompt": text})
+        ids = tok.get("tokens") or []
+        check(
+            "tokenize_shape",
+            st_t == 200 and len(ids) > 64 and all(type(t) is int for t in ids)
+            and tok.get("count") == len(ids) and tok.get("max_model_len") == max_seq
+            and (tok_bos.get("tokens") or [])[1:] == ids,
+            f"status={st_t} count={tok.get('count')} n={len(ids)}",
+        )
+        _, by_text = http_json(url, "/v1/completions", dict(cmpl, prompt=text, use_spec=False))
+        st_i, by_ids = http_json(url, "/v1/completions", dict(cmpl, prompt=tok_bos.get("tokens"), use_spec=False))
+        check(
+            "token_id_prompt_equals_text_prompt",
+            st_i == 200 and by_ids["choices"][0]["text"] == by_text["choices"][0]["text"]
+            and by_ids["usage"]["prompt_tokens"] == tok_bos["count"],
+            f"status={st_i} ids={by_ids} text={by_text}",
+        )
+        bad = {str(p): http_json(url, "/v1/completions", dict(cmpl, prompt=p))[0]
+               for p in ([], "", [-1], [1.5], [10**7], [2**32], [2**64])}
+        check("invalid_prompts_http_400", set(bad.values()) == {400}, f"{bad}")
+
+        want = 48
+        short = {
+            "model": model_id,
+            "messages": [{"role": "user", "content": "Compute 17 * 23. Reply with only the integer."}],
+            "max_tokens": want,
+            "temperature": 0.0,
+            "chat_template_kwargs": {"enable_thinking": False},
+        }
+        plain = http_sse(url, "/v1/chat/completions", short)
+        effort_wins = http_sse(url, "/v1/chat/completions", dict(short, reasoning_effort="low"))
+        check(
+            "thinking_switch_maps_to_effort",
+            plain["finish_reason"] == "stop" and "391" in plain["content"] and plain["reasoning_content"] is None
+            and effort_wins["usage"]["prompt_tokens"] != plain["usage"]["prompt_tokens"],
+            f"off={plain} low={effort_wins}",
+        )
+        forced = dict(short, ignore_eos=True)
+        runs = {
+            "speculative": http_sse(url, "/v1/chat/completions", forced),
+            "plain": http_sse(url, "/v1/chat/completions", dict(forced, use_spec=False)),
+            "sampled": http_sse(url, "/v1/chat/completions", dict(forced, temperature=0.8, seed=7)),
+        }
+        slots = [None] * 4
+
+        def forced_worker(i: int):
+            slots[i] = http_sse(url, "/v1/chat/completions", dict(forced, max_tokens=want + i))
+
+        threads = [threading.Thread(target=forced_worker, args=(i,)) for i in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        counts = {k: r["usage"].get("completion_tokens") for k, r in runs.items()}
+        counts["batched"] = [r and r["usage"].get("completion_tokens") for r in slots]
+        greedy = [runs["speculative"], runs["plain"], *slots]
+        check(
+            "ignore_eos_runs_to_max_tokens",
+            counts == {"speculative": want, "plain": want, "sampled": want, "batched": [want + i for i in range(4)]}
+            and all(r["finish_reason"] == "length" and r["content"].startswith(plain["content"]) for r in greedy),
+            f"counts={counts} greedy={[r and r['content'][:20] for r in greedy]}",
+        )
+
+        def cached(salt):
+            body = dict(cmpl, prompt=ids, ignore_eos=True, **({} if salt is None else {"cache_salt": salt}))
+            _, r = http_json(url, "/v1/completions", body)
+            return r["usage"]["prompt_tokens_details"]["cached_tokens"]
+
+        hits = [cached(s) for s in ("a", "a", "b", "b", None, None, "a")]
+        reused = len(ids) - 1
+        check("cache_salt_isolates_prefix", hits == [0, reused, 0, reused, 0, reused, 0], f"cached={hits} want_reuse={reused}")
+
+    # 12. max_tokens=0 must not take the engine down. Last, because a server that fails it answers nothing afterwards.
     zero_results = []
     for zero_path, zero_body in (
         ("/v1/completions", {"model": model_id, "prompt": "hello", "max_tokens": 0}),
