@@ -15,11 +15,12 @@ Each profile is uniquely keyed by model family, Spark count, and interconnect to
 - `4 Sparks`: `switch` (200GbE dual-rail ConnectX-7 per Spark via 400GbE switch fabric, 1-hop full mesh) and `ring` (physical 4-node direct QSFP ring)
 - `8 Sparks`: reserved (`planned`)
 
-### B. Pre-Flight Environment Checks (Mandatory Before Every Run)
-1. **Clean release binary**: Built from a clean git checkout of the exact committed 40-char `engine_revision` (`cargo build --release --bin fuego`, zero WIP diffs mixed in).
-2. **Zero GPU contention**: Verify `0%` GPU utilization and no competing training/inference processes on every participating Spark before starting. If contention occurs mid-run, abort immediately and discard all speed timings from that run.
-3. **Production service protection**: Any run that temporarily stops a shared cluster service must wrap execution in bounded `< 10 min` windows with `timeout` + `trap cleanup EXIT` and verify HTTP 200 `/health` restoration after every window.
-4. **Exact launch provenance**: Record exact `--max-seq` (standard `36864` for 32K sweeps), `model` ID, `mode` (e.g. `tp1-dflash2`, `tp2-dflash2`, `tp4-dflash2`), explicit top-level `topology`, weights Hugging Face commit SHA (`weights_revision`), and `quantization`.
+### B. Pre-Flight Environment & Contract Checks (Mandatory Before Every Run)
+1. **Clean release binary & unit tests**: Built from a clean git checkout of the exact committed 40-char `engine_revision` (`cargo build --release -p fuego && cargo test -p fuego`, zero WIP diffs mixed in).
+2. **Live HTTP/SSE contract gate**: Run `python3 bench/test_engine_contract.py --url <server_url>` against the running engine to verify `/health` and `/v1/models` capabilities, thinking-off zero leakage, byte-for-byte SSE vs non-streaming parity, thinking-on channel isolation (including mid-thought truncation), HTTP 400 `context_length_exceeded` rejection on oversized prompts, concurrent `c=4` batched correctness, and multi-turn prefix cache reuse.
+3. **Zero GPU contention**: Verify `0%` GPU utilization and no competing training/inference processes on every participating Spark before starting. If contention occurs mid-run, abort immediately and discard all speed timings from that run.
+4. **Production service protection**: Any run that temporarily stops a shared cluster service must wrap execution in bounded windows with `timeout` + `trap cleanup EXIT` and verify HTTP 200 `/health` restoration after completion.
+5. **Exact launch provenance**: Record exact `--max-seq` (standard `36864` for 32K sweeps), `model` ID, `mode` (e.g. `tp1-dflash2`, `tp2-dflash2`, `tp4-dflash2`, `ds1214-tp4-switch-dspark`), explicit top-level `topology`, weights Hugging Face commit SHA (`weights_revision`), and `quantization`.
 
 ---
 
@@ -51,8 +52,8 @@ Run Stages 1-3 for every solo `"ready"` release (plus Stage 4 for shared-use con
 2. **1K / 8K / 32K Long-Context Sweep** (embedded as nested `context_sweep.sizes` inside `bench/results/runs/<profile>/speed.json`):
    - Target input lengths: `1024`, `8192`, `32768` (`prompt_tokens` calibrated within `+/- 32` tokens).
    - `3` fresh cold trials (`cached_prefix_tokens` strictly `0` or `68`) + `3` prefix-cached follow-up trials per length (`18` trials total).
-   - Exact `256` visible output tokens per trial (`completion_tokens == 256`), recording `prompt_id`, `prompt_tokens`, `cached_prefix_tokens`, `completion_tokens`, `ttft_ms`, `decode_tps`, `total_ms`.
-   - Metadata fields: `model`, `setup`, `topology`, `engine_revision`, `output_budget: 256`, `reasoning_effort: "none"`.
+   - Exact `256` visible output tokens per trial (`completion_tokens == 256`), recording `prompt_id`, `prompt_tokens`, `cached_prefix_tokens`, `completion_tokens`, `reasoning_tokens` (mandatory on all non-legacy runs; `0` for `reasoning_effort == "none"`), `ttft_ms`, `decode_tps`, `total_ms`, and `finish_reason`.
+   - Metadata fields: `model`, `setup`, `topology`, `engine_revision`, `output_budget: 256`, `reasoning_effort`.
 
 ### Stage 4: Adaptive Multi-User Concurrency Sweep (`bench/muse_concurrency_sweep.py`, separately required for shared-use results; optional for solo-only `"ready"` releases)
 - Output artifact: `bench/results/runs/<profile>/concurrency_sweep.json`, referenced from top-level `v1.json` `"concurrency_sweep"`.
@@ -69,28 +70,18 @@ Run Stages 1-3 for every solo `"ready"` release (plus Stage 4 for shared-use con
   - Retain all tested qualifying levels including the decline; omit higher unattempted levels after a hard `capacity_exceeded` or `safety_limit` stop. Interrupted sweeps must resume to completion before publishing.
   - Include top-level `max_concurrent_slots` (for transparent queue disclosure) and per-size `stop_reason` (`"decline" | "capacity_exceeded" | "safety_limit"`), `peak_concurrency`, and `peak_confirmed` (`false` on `safety_limit`).
   - Publish only completed sweeps, never partial levels. Keep controlled serial-vs-batch diagnostics separate from scored sweeps.
-- **Productive Concurrency & Speed Score v1 Derived Rule** (computed by the website directly from raw sweep artifacts; no extra artifact fields required):
-  - Fixed real-world TTFT wait budgets per input size (never relative to solo TTFT, so faster single-user prefill never penalizes multi-user scores):
-    - `1024` input tokens: `budget_ms = 2000.0` (`2.0s`)
-    - `8192` input tokens: `budget_ms = 5000.0` (`5.0s`)
-    - `32768` input tokens: `budget_ms = 15000.0` (`15.0s`)
-  - Streaming speed target: `10.0 tok/s` per user.
-  - For each completed level `c` (including solo `c = 1`), pool all requests across the 3 final repeats (`3 * c` requests, including queueing in `ttft_ms`). For each request, compute a smooth responsiveness weight `w` in `[0.0, 1.0]` (unrounded):
-    - `w_dec = min(1.0, max(0.0, decode_tps / 10.0))`
-    - `w_ttft = min(1.0, budget_ms / max(ttft_ms, 1e-6))`
-    - `w = w_dec * w_ttft`
-  - Let `mean_w` be the arithmetic mean of `w` over the `3 * c` pooled requests:
-    - `effective_agents(c) = c * mean_w`
-    - `usable_throughput(c) = median_total_tps(c) * mean_w`
-  - **Peak usable throughput (`35%` weight)**: highest `usable_throughput(c)` across all completed levels (ties broken to fewer agents); that same level's pooled arithmetic mean `ttft_ms` supplies the **loaded wait (`10%` weight)** input.
-  - **Productive agent capacity (`10%` weight)**: independently, let `n = max_c effective_agents(c)` across all completed levels (no hard cap at 16). Score `0.0` for `n <= 1.0`, `20.0 * log2(n)` for `1.0 < n <= 16.0`, and `100.0 - 320.0 / n` for `n > 16.0` (continuous at `n = 16`, where both equal `80.0`).
-  - **Frozen Speed Score v1 reference curves (0 to 100, higher is better)**:
-    - Single-agent TTFT (`15%`): `100 / (1 + ttft_s)` (half-credit at `1.0s`)
-    - Loaded TTFT at peak usable level (`10%`): `100 / (1 + loaded_ttft_s)` (half-credit at `1.0s`)
-    - Single-agent decode throughput (`30%`): `100 * solo_tps / (solo_tps + 50)` (half-credit at `50 tok/s`)
-    - Peak usable total throughput (`35%`): `100 * usable_tps / (usable_tps + 100)` (half-credit at `100 tok/s`)
-    - Productive agent capacity (`10%`): curve above.
-  - Preserve all measured raw levels in the artifact (never omit them). Do not compute a score when sweeps are unmeasured; mark safety-limited sweeps as best observed rather than confirmed peak (no confirmed composite or capacity score).
+- **Headline Speed Scores (derived on `enfuego.dev` directly from raw artifacts, 0 to 100, higher is better)**:
+  - **Solo Speed Score (1 person; local and cloud side-by-side, defaulting to 8K)**:
+    - For each fresh trial, compute end-to-end effective visible rate `r = 1000.0 * completion_tokens / total_ms` (measured from request submission to completion, including thinking and wait).
+    - Let `R` be the median `r` across the 3 fresh trials.
+    - `Solo Speed Score = 100 * R / (R + 50)` (half-credit at `50` effective visible tok/s).
+    - Uses the exact same end-to-end formula for both streamed and buffered clients (zero fabricated TTFT or decode rate; streamed-only TTFT, writing rate, and standardized 256-token time appear in the proof drawer).
+  - **Team Speed Score v2 (shared DGX Spark box)**:
+    - Fixed real-world interactive wait targets per input size: `2.0s` at `1024`, `5.0s` at `8192`, `15.0s` at `32768`; writing speed target: `>= 10.0 tok/s` per user.
+    - Group sweep evidence must cover at least `c = 1, 2, 4, 8` or confirmed `capacity_exceeded`. Safety-limited sweeps with full `1, 2, 4, 8` coverage are eligible (labeled by their tested range, never claiming a theoretical peak).
+    - Let `C` be the largest tested simultaneous group within live slots where every request across all 3 repeats starts within the wait target and writes at `>= 10.0 tok/s`, and let `G` be the median actual aggregate throughput (tok/s) at `C`.
+    - `Team Speed Score v2 = 60 * G / (G + 100) + 40 * C / (C + 4)` (half-credit at `100 tok/s` aggregate goodput and `4` simultaneous responsive users).
+    - For new sweeps, `stop_rule = "useful_v1.1"` (`stop_reason = "useful_decline"` or `"capacity_exceeded"`) and natural stops (`64..256` visible tokens with `finish_reason == "stop"` below 256) are supported without raw-throughput plateau locks.
 
 ---
 
@@ -99,11 +90,13 @@ Run Stages 1-3 for every solo `"ready"` release (plus Stage 4 for shared-use con
 Cloud frontier reference models are kept strictly separate from local Spark profiles:
 - **Zero paid APIs**: Subscription-CLI access only (`access_path: "subscription-cli"`).
 - **Pure weights only**: `tools_enabled: false`, `web_search_enabled: false`.
-- **Snapshot & date tracking**: Record UTC `measured_at` (`Z`) inside `eval.json`, `speed.json` / `observations.json`, and `cloud_v1.json` (set to the latest measurement timestamp), plus optional `model_version` if returned by the client. Reject any model whose `model_version` snapshot changes between eval and speed/observation runs.
-- **Quality**: Exact same 240-question FIRE Score v1 protocol (`protocol_sha256: 43482404...`), graded via `scripts/eval_broad.py`.
-- **Strict comparability (`status: "ready"` vs `status: "tuning"`)**:
-  - **`status: "ready"` (plotted on chart)**: Requires pinned `eval.json` plus `bench/results/runs/cloud/<slug>/speed.json` with `output_budget: 256` and `3` predetermined fresh trials per supported size (`1024`, `8192`, `32768`, optionally `short` using the same Rust prompt; never relabel an oversized prompt as `short`). Every trial must record real measured `prompt_id`, `prompt_tokens` (within `+/- 32` of target inclusive of CLI overhead), `completion_tokens == 256` visible output tokens, `reasoning_tokens == 0` explicitly measured, `delivery: "streamed"`, `token_source: "provider"`, `ttft_ms`, `decode_tps = (completion_tokens - 1) * 1000 / (total_ms - ttft_ms)`, and `total_ms` (end-to-end including CLI and network). No scaling natural completions to 256, no cherry-picking reruns, and no guessed TTFT from buffered output.
-  - **`status: "tuning"` (off chart, preserved honestly as diagnostics)**: Used for FIRE-only, natural-length, or buffered subscription-CLI models. Requires the usual identity fields, flags, UTC `measured_at`, `eval_sha256`, and pinned `eval.json`. Optionally includes `observations_sha256` pointing to `bench/results/runs/cloud/<slug>/observations.json` with the same identity, flags, UTC date, and `sizes.<size>.fresh[]` containing `prompt_id`, `prompt_tokens`, actual visible `completion_tokens`, `reasoning_tokens` (actual or `null` if unreported), `delivery` (`"streamed"` or `"buffered"`), `token_source` (`"provider"` when measured by CLI usage), and `total_ms`. For `"streamed"` replies only, include `ttft_ms` and `decode_tps = (completion_tokens - 1) * 1000 / (total_ms - ttft_ms)`; omit both for `"buffered"` replies. Retain all attempts. No `speed_sha256` is required for `"tuning"`.
+- **Snapshot, effort, and default tracking**: Record UTC `measured_at` (`Z`), `reasoning_effort`, matching per-effort `protocol_sha256`, optional `model_version`, optional unique per-model `is_default: true` (verified as-shipped CLI default only), and optional `context_limit` + `context_source_url`.
+- **Quality**: Exact same 240-question FIRE Score v1 protocol for the corresponding effort (`bench/results/quality_v1_protocol*.json`), graded via `scripts/eval_broad.py`, with complete `reasoning_usage` (`requests: 240`, `reported: 240`, `nonzero == 0` required for `none`).
+- **Speed (`status: "ready"` vs `status: "tuning"`)**:
+  - **`status: "ready"` (plotted on chart)**: Requires pinned `eval.json` plus `bench/results/runs/cloud/<slug>/speed.json` with `output_budget: 256` and `3` distinct fresh trials (unique `prompt_id`) per supported size (`1024`, `8192`, `32768`; Codex CLI uses `8192` and `32768` only due to built-in prompt overhead). Every trial must record `prompt_tokens` within `+/- 32` of target (inclusive of CLI overhead), visible `completion_tokens >= 80`, non-negative integer `reasoning_tokens` (`0` for `none`), `token_source: "provider"`, `total_ms`, and uniform `delivery` per size:
+    - `"streamed"` (Anthropic Claude CLI): includes real `ttft_ms` (to first visible text, including thinking) and `decode_tps = 1000 * (completion_tokens - 1) / (total_ms - ttft_ms)`.
+    - `"buffered"` (OpenAI Codex CLI): strictly omits `ttft_ms` and `decode_tps` (never fabricated from buffered replay).
+  - **`status: "tuning"` (off chart)**: Used for FIRE-only or incomplete runs. Optional `observations.json` remains unscored diagnostic evidence.
 
 ---
 
