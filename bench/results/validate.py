@@ -18,12 +18,24 @@ PROFILES = {
     "deep4-ring": ("deep", 4, "ring"),
 }
 STATUSES = {"ready", "tuning", "planned"}
+EFFORTS = {"none", "low", "medium", "high", "xhigh", "max", "adaptive", "enabled"}
+CLOUD_PROVIDERS = {"OpenAI", "Anthropic", "Google"}
+SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9.-]*$")
 WORKLOADS = {"code_rust", "code_python", "chat_tech", "json_struct", "agentic_edit"}
 SUITES = {"gsm8k", "humaneval", "mmlu_pro", "ifeval", "gpqa", "livecodebench"}
+FIRE_SUITES = ("mmlu_pro", "gpqa", "livecodebench", "ifeval")
 ISO_UTC = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 HEX40 = re.compile(r"^[0-9a-f]{40}$")
 URL_RE = re.compile(r"^https://\S+$")
+
+
+def pinned_protocol_sha_for_effort(effort: str) -> str:
+    req(effort in EFFORTS, f"unknown reasoning_effort: {effort}")
+    fname = "quality_v1_protocol.json" if effort == "none" else f"quality_v1_protocol_{effort}.json"
+    p = ROOT / "bench/results" / fname
+    req(p.is_file(), f"missing pinned protocol manifest {fname}")
+    return hashlib.sha256(p.read_bytes()).hexdigest()
 
 
 def req(cond, msg):
@@ -72,7 +84,7 @@ def check_score_map(scores, ctx, allow_pct=False):
 
 def validate():
     data = json.loads(REPORT.read_text(encoding="utf-8"))
-    req({"version", "status", "references", "speed", "quality"} <= set(data) <= {"version", "status", "references", "speed", "quality", "concurrency_sweep"}, "Unexpected top-level keys")
+    req({"version", "status", "references", "speed", "quality"} <= set(data) <= {"version", "status", "references", "speed", "quality", "concurrency_sweep", "variants"}, "Unexpected top-level keys")
     req(data["version"] == 1, "version must be 1")
 
     # References
@@ -253,7 +265,119 @@ def validate():
             sp_art = json.loads((ROOT / sp_art_rel).read_text(encoding="utf-8"))
             req("context_sweep" in sp_art, f"ready profile {key}: speed artifact must include 18-trial context_sweep")
 
+    # Optional multi-effort local variants
+    if "variants" in data:
+        variants = data["variants"]
+        req(isinstance(variants, dict), "variants must be object")
+        seen_pe = set()
+        for slug, var in variants.items():
+            req(bool(SLUG_RE.match(slug)), f"variants.{slug}: invalid slug")
+            req(isinstance(var, dict), f"variants.{slug}: must be object")
+            req({"profile", "reasoning_effort", "status"} <= set(var) <= {"profile", "reasoning_effort", "status", "speed", "quality", "concurrency_sweep"},
+                f"variants.{slug}: invalid keys")
+            prof = var["profile"]
+            eff = var["reasoning_effort"]
+            vst = var["status"]
+            req(prof in PROFILES, f"variants.{slug}: unknown profile {prof}")
+            req(eff in EFFORTS, f"variants.{slug}: invalid reasoning_effort {eff}")
+            req(vst in STATUSES, f"variants.{slug}: invalid status {vst}")
+            req((prof, eff) not in seen_pe, f"variants.{slug}: duplicate (profile, reasoning_effort) {(prof, eff)}")
+            seen_pe.add((prof, eff))
+            if vst == "ready":
+                req("speed" in var and "quality" in var, f"variants.{slug}: ready variant requires speed and quality")
+                expected_proto = pinned_protocol_sha_for_effort(eff)
+                q = var["quality"]
+                sp = var["speed"]
+                check_source(sp["source"], {"sse"}, f"variants.{slug}.speed")
+                check_source(q["source"], {"eval"}, f"variants.{slug}.quality")
+                req(sp["source"].get("revision") == q["source"].get("revision"), f"variants.{slug}: speed/quality revision mismatch")
+                req(q.get("exact_match_ar") is True, f"variants.{slug}: requires exact_match_ar=true")
+                req(q.get("index_v1", {}).get("protocol_sha256") == expected_proto, f"variants.{slug}: protocol_sha256 mismatch for effort {eff}")
+
     print(f"OK: {REPORT.relative_to(ROOT)} validated ({len(speed)} speed, {len(quality)} quality, ready={[k for k,v in status.items() if v=='ready']})")
+
+    cloud_path = ROOT / "bench/results/cloud_v1.json"
+    if cloud_path.is_file():
+        validate_cloud(cloud_path)
+
+
+def validate_cloud(cloud_path: Path):
+    data = json.loads(cloud_path.read_text(encoding="utf-8"))
+    req(set(data) == {"version", "protocol_sha256", "models"}, "cloud_v1.json: unexpected top-level keys")
+    req(data["version"] == 1, "cloud_v1.json: version must be 1")
+    req(data["protocol_sha256"] == pinned_protocol_sha_for_effort("none"), "cloud_v1.json: top-level protocol_sha256 must match none protocol")
+    models = data["models"]
+    req(isinstance(models, dict), "cloud_v1.json: models must be object")
+    seen_ident = set()
+    for slug, entry in models.items():
+        req(bool(SLUG_RE.match(slug)), f"cloud.{slug}: invalid slug")
+        req(isinstance(entry, dict), f"cloud.{slug}: entry must be object")
+        st = entry.get("status")
+        req(st in STATUSES, f"cloud.{slug}: invalid status {st}")
+        req(entry.get("provider") in CLOUD_PROVIDERS, f"cloud.{slug}: invalid provider")
+        req(isinstance(entry.get("model_id"), str) and len(entry["model_id"]) > 0, f"cloud.{slug}: missing model_id")
+        req(isinstance(entry.get("display_name"), str) and len(entry["display_name"]) > 0, f"cloud.{slug}: missing display_name")
+        req(entry.get("access_path") == "subscription-cli", f"cloud.{slug}: access_path must be subscription-cli")
+        req(entry.get("tools_enabled") is False and entry.get("web_search_enabled") is False, f"cloud.{slug}: tools and web_search must be false")
+        eff = entry.get("reasoning_effort")
+        req(eff in EFFORTS, f"cloud.{slug}: missing/invalid reasoning_effort {eff}")
+        req(bool(ISO_UTC.match(str(entry.get("measured_at", "")))), f"cloud.{slug}: invalid measured_at")
+        expected_proto = pinned_protocol_sha_for_effort(eff)
+        req(entry.get("protocol_sha256") == expected_proto, f"cloud.{slug}: protocol_sha256 mismatch for effort {eff}")
+        mv = entry.get("model_version") or entry["model_id"]
+        ident = (entry["provider"], entry["model_id"], mv, eff)
+        req(ident not in seen_ident, f"cloud.{slug}: duplicate (provider, model_id, version, effort) {ident}")
+        seen_ident.add(ident)
+
+        if st in ("ready", "tuning") and "eval_sha256" in entry:
+            ev_path = ROOT / "bench/results/runs/cloud" / slug / "eval.json"
+            req(ev_path.is_file(), f"cloud.{slug}: missing eval.json")
+            req(hashlib.sha256(ev_path.read_bytes()).hexdigest() == entry["eval_sha256"], f"cloud.{slug}: eval_sha256 mismatch")
+            ev = json.loads(ev_path.read_text(encoding="utf-8"))
+            req(ev.get("model_id") == entry["model_id"] and ev.get("reasoning_effort") == eff, f"cloud.{slug}: eval metadata mismatch")
+            req(ev.get("protocol_sha256") == expected_proto, f"cloud.{slug}: eval protocol_sha256 mismatch")
+            req(ev.get("access_path") == "subscription-cli" and ev.get("tools_enabled") is False and ev.get("web_search_enabled") is False,
+                f"cloud.{slug}: eval flags mismatch")
+            for sk in FIRE_SUITES:
+                sv = (ev.get("scores") or {}).get(sk)
+                req(isinstance(sv, list) and len(sv) == 2 and sv[1] == 60, f"cloud.{slug}: eval missing {sk}/60")
+            ru = ev.get("reasoning_usage")
+            req(isinstance(ru, dict) and set(ru) == {"requests", "reported", "nonzero", "total_tokens", "max_tokens"},
+                f"cloud.{slug}: eval missing reasoning_usage")
+            req(ru["requests"] == 240, f"cloud.{slug}: reasoning_usage.requests must be 240")
+            if eff == "none":
+                req(ru["reported"] == 240 and ru["nonzero"] == 0 and ru["total_tokens"] == 0,
+                    f"cloud.{slug}: effort=none requires 0 observed reasoning tokens across all 240 items")
+
+        if st == "ready":
+            req("eval_sha256" in entry and "speed_sha256" in entry, f"cloud.{slug}: ready entry requires eval_sha256 and speed_sha256")
+            sp_path = ROOT / "bench/results/runs/cloud" / slug / "speed.json"
+            req(sp_path.is_file(), f"cloud.{slug}: missing speed.json")
+            req(hashlib.sha256(sp_path.read_bytes()).hexdigest() == entry["speed_sha256"], f"cloud.{slug}: speed_sha256 mismatch")
+            sp = json.loads(sp_path.read_text(encoding="utf-8"))
+            req(sp.get("model_id") == entry["model_id"] and sp.get("reasoning_effort") == eff and sp.get("output_budget") == 256,
+                f"cloud.{slug}: speed metadata mismatch")
+            req(isinstance(sp.get("sizes"), dict) and len(sp["sizes"]) > 0, f"cloud.{slug}: speed sizes empty")
+            for sz_k, sz_v in sp["sizes"].items():
+                req(sz_k in {"short", "1024", "8192", "32768"}, f"cloud.{slug}: bad speed size {sz_k}")
+                trials = sz_v.get("fresh")
+                req(isinstance(trials, list) and len(trials) == 3, f"cloud.{slug}.{sz_k}: expected 3 fresh trials")
+                for tr in trials:
+                    req(tr.get("completion_tokens") == 256 and tr.get("delivery") == "streamed" and tr.get("token_source") == "provider",
+                        f"cloud.{slug}.{sz_k}: strict streamed 256-token provenance required")
+                    if eff == "none":
+                        req(tr.get("reasoning_tokens") == 0, f"cloud.{slug}.{sz_k}: effort=none trial must have reasoning_tokens=0")
+                    if sz_k != "short":
+                        req(abs(tr.get("prompt_tokens", 0) - int(sz_k)) <= 32, f"cloud.{slug}.{sz_k}: prompt_tokens outside +/-32")
+                    pos(tr.get("ttft_ms"), f"cloud.{slug}.{sz_k}.ttft_ms")
+                    pos(tr.get("decode_tps"), f"cloud.{slug}.{sz_k}.decode_tps")
+                    pos(tr.get("total_ms"), f"cloud.{slug}.{sz_k}.total_ms")
+        elif "observations_sha256" in entry:
+            obs_path = ROOT / "bench/results/runs/cloud" / slug / "observations.json"
+            req(obs_path.is_file(), f"cloud.{slug}: missing observations.json")
+            req(hashlib.sha256(obs_path.read_bytes()).hexdigest() == entry["observations_sha256"], f"cloud.{slug}: observations_sha256 mismatch")
+
+    print(f"OK: {cloud_path.relative_to(ROOT)} validated ({len(models)} cloud entries)")
 
 
 if __name__ == "__main__":
