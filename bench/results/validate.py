@@ -312,6 +312,14 @@ def validate():
                 req(sp["source"].get("revision") == q["source"].get("revision"), f"variants.{slug}: speed/quality revision mismatch")
                 req(q.get("exact_match_ar") is True, f"variants.{slug}: requires exact_match_ar=true")
                 req(q.get("index_v1", {}).get("protocol_sha256") in allowed_protocol_shas_for_effort(eff), f"variants.{slug}: protocol_sha256 mismatch for effort {eff}")
+                ev_rel = q["source"].get("artifact")
+                if ev_rel:
+                    ev_obj = json.loads((ROOT / ev_rel).read_text(encoding="utf-8"))
+                    if "truncated_count" in ev_obj:
+                        tc = ev_obj["truncated_count"]
+                        req(isinstance(tc, dict) and set(tc) == set(FIRE_SUITES), f"variants.{slug}: bad truncated_count keys")
+                        for sk in FIRE_SUITES:
+                            req(type(tc[sk]) is int and 0 <= tc[sk] <= 60, f"variants.{slug}: invalid truncated_count.{sk}")
 
     print(f"OK: {REPORT.relative_to(ROOT)} validated ({len(speed)} speed, {len(quality)} quality, ready={[k for k,v in status.items() if v=='ready']})")
 

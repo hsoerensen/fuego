@@ -291,15 +291,16 @@ def run_suite(url: str, skip_batch: bool = False):
     cached_t = int((r2["timings"] or {}).get("cached_prefix_tokens") or 0)
     check("multiturn_prefix_cache_reused", cached_t > 200 and bool(r2["content"].strip()), f"cached_prefix_tokens={cached_t}")
 
-    # 7. Real-world usability: temperature + top_p sampling works cleanly and produces coherent text
+    # 7. Real-world usability: temperature + top_p sampling works beyond token 1 (distinct seeds diverge; identical seed repeats)
+    samp_prompt = "Write a vivid 2-sentence story about an unexpected discovery in an old lighthouse."
     st_s1, samp1 = http_json(
         url,
         "/v1/chat/completions",
         {
             "model": model_id,
-            "messages": [{"role": "user", "content": "Give one short creative sentence about a lighthouse."}],
-            "max_tokens": 48,
-            "temperature": 0.6,
+            "messages": [{"role": "user", "content": samp_prompt}],
+            "max_tokens": 64,
+            "temperature": 0.8,
             "top_p": 0.95,
             "seed": 101,
             "reasoning_effort": "none",
@@ -310,20 +311,37 @@ def run_suite(url: str, skip_batch: bool = False):
         "/v1/chat/completions",
         {
             "model": model_id,
-            "messages": [{"role": "user", "content": "Give one short creative sentence about a lighthouse."}],
-            "max_tokens": 48,
-            "temperature": 0.6,
+            "messages": [{"role": "user", "content": samp_prompt}],
+            "max_tokens": 64,
+            "temperature": 0.8,
             "top_p": 0.95,
             "seed": 202,
             "reasoning_effort": "none",
         },
     )
+    st_s3, samp3 = http_json(
+        url,
+        "/v1/chat/completions",
+        {
+            "model": model_id,
+            "messages": [{"role": "user", "content": samp_prompt}],
+            "max_tokens": 64,
+            "temperature": 0.8,
+            "top_p": 0.95,
+            "seed": 101,
+            "reasoning_effort": "none",
+        },
+    )
     s1_txt = ((samp1.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
     s2_txt = ((samp2.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+    s3_txt = ((samp3.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
     check(
         "sampling_temp_top_p",
-        st_s1 == 200 and st_s2 == 200 and len(s1_txt.strip()) > 10 and len(s2_txt.strip()) > 10,
-        f"s1={s1_txt[:60]!r} s2={s2_txt[:60]!r}",
+        st_s1 == 200 and st_s2 == 200 and st_s3 == 200
+        and len(s1_txt.strip()) > 20 and len(s2_txt.strip()) > 20
+        and s1_txt != s2_txt
+        and s1_txt == s3_txt,
+        f"s1={s1_txt[:70]!r} s2={s2_txt[:70]!r} s3_match={s1_txt == s3_txt}",
     )
 
     # 8. Real-world usability: OpenAI tool_calls response parsing

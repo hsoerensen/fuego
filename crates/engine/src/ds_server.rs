@@ -813,7 +813,7 @@ fn run_ds1214_worker_loop(
             off = end;
         }
         first_tok = if is_sampled {
-            let cands = runner.topk_head_at(last_chunk_len - 1, 32).expect("prefill topk head failed");
+            let cands = runner.topk_head_at(last_chunk_len - 1, 64).expect("prefill topk head failed");
             sample_from_candidates(&cands, temperature, top_p, &mut rng)
         } else {
             runner.greedy_head_last_token(last_chunk_len).expect("prefill head failed").0
@@ -1611,7 +1611,7 @@ fn run_ds1214_worker_loop(
                                 as *const std::ffi::c_void
                         }
                     };
-                    if enable_tree {
+                    if enable_tree && !is_sampled {
                         let draft = ds.draft_block_tree(
                             cur_tok,
                             mh_ptr,
@@ -1800,7 +1800,7 @@ fn run_ds1214_worker_loop(
 
                     let tv0 = Instant::now();
                     let (n_match, next_tok) = if is_sampled {
-                        let topk = runner.verify_block_topk(&blk, kv_len, 32).expect("verify topk failed");
+                        let topk = runner.verify_block_topk(&blk, kv_len, 64).expect("verify topk failed");
                         let mut nm = 0usize;
                         let mut resampled: Option<u32> = None;
                         for i in 0..draft_slice.len() {
@@ -1904,7 +1904,7 @@ fn run_ds1214_worker_loop(
                     let tv0 = Instant::now();
                     let _ = runner.forward_tokens_gpu(&[cur_tok], kv_len).expect("ar step failed");
                     let nt = if is_sampled {
-                        let cands = runner.topk_head_at(0, 32).expect("ar topk head failed");
+                        let cands = runner.topk_head_at(0, 64).expect("ar topk head failed");
                         sample_from_candidates(&cands, temperature, top_p, &mut rng)
                     } else {
                         runner.greedy_head_last_token(1).expect("ar head failed").0
