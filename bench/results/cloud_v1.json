@@ -199,6 +199,20 @@
       "protocol_sha256": "26b32742a16aa0431868d315b05b802cbc42e9a72a96f3860b59afb2ae13d40c",
       "eval_sha256": "fbcaea35eda17278ff934d96c92d5ef2ad93053af953b8f03625c9c5e4d2e403"
     },
+    "gpt-6-luna-high": {
+      "status": "tuning",
+      "provider": "OpenAI",
+      "model_id": "gpt-6-luna",
+      "model_version": "gpt-6-luna",
+      "display_name": "GPT 6.0 Luna",
+      "reasoning_effort": "high",
+      "access_path": "subscription-cli",
+      "tools_enabled": false,
+      "web_search_enabled": false,
+      "measured_at": "2026-12-25T07:31:53Z",
+      "protocol_sha256": "6165754852a7e36f5569692630abaf32f2a6bbb91f86612b768c9d44efb1c411",
+      "eval_sha256": "88d7aea5326e38fb68a8432510c507c49bcb0a2fb2c68918f6e6693a3609bfce"
+    },
     "gpt-6-luna-low": {
       "status": "tuning",
       "provider": "OpenAI",
@@ -241,6 +255,20 @@
       "protocol_sha256": "4348240469357cc5c931d14f881af06a4b3e6640c7cce7c7f09063c836c34ff0",
       "eval_sha256": "9e7163d420bc4f65dae7273a13f4b45bea8b040f994695fbcdc4baa717c6e959"
     },
+    "gpt-6.1-terra-high": {
+      "status": "tuning",
+      "provider": "OpenAI",
+      "model_id": "gpt-6.1-terra",
+      "model_version": "gpt-6.1-terra",
+      "display_name": "GPT 6.1 Terra",
+      "reasoning_effort": "high",
+      "access_path": "subscription-cli",
+      "tools_enabled": false,
+      "web_search_enabled": false,
+      "measured_at": "2026-12-25T07:43:11Z",
+      "protocol_sha256": "6165754852a7e36f5569692630abaf32f2a6bbb91f86612b768c9d44efb1c411",
+      "eval_sha256": "cfd7bf4b1cc7f4f34a56c9d5d42ebac19f427f35eda6b034778e4c947677d37e"
+    },
     "gpt-6.1-terra-low": {
       "status": "tuning",
       "provider": "OpenAI",
@@ -269,6 +297,20 @@
       "protocol_sha256": "26b32742a16aa0431868d315b05b802cbc42e9a72a96f3860b59afb2ae13d40c",
       "eval_sha256": "fedaeef49a8bef3880ae1fc9d0bba806553722584eb81dc20c1d1e471e19e127"
     },
+    "gpt-6.2-sol-high": {
+      "status": "tuning",
+      "provider": "OpenAI",
+      "model_id": "gpt-6.2-sol",
+      "model_version": "gpt-6.2-sol",
+      "display_name": "GPT 6.2 Sol",
+      "reasoning_effort": "high",
+      "access_path": "subscription-cli",
+      "tools_enabled": false,
+      "web_search_enabled": false,
+      "measured_at": "2026-12-25T07:59:21Z",
+      "protocol_sha256": "6165754852a7e36f5569692630abaf32f2a6bbb91f86612b768c9d44efb1c411",
+      "eval_sha256": "254e78ac062d05d7e7c0fb719e09e6713abba3ccc737b7c43e836826b1c67162"
+    },
     "gpt-6.2-sol-low": {
       "status": "tuning",
       "provider": "OpenAI",
@@ -296,6 +338,34 @@
       "measured_at": "2026-12-25T07:08:05Z",
       "protocol_sha256": "26b32742a16aa0431868d315b05b802cbc42e9a72a96f3860b59afb2ae13d40c",
       "eval_sha256": "ca3b90e6ca9ab529a50e80ff03ef2024ecef401b6cd9d4feb222bab588337e88"
+    },
+    "gpt-6.2-sol-xhigh": {
+      "status": "tuning",
+      "provider": "OpenAI",
+      "model_id": "gpt-6.2-sol",
+      "model_version": "gpt-6.2-sol",
+      "display_name": "GPT 6.2 Sol",
+      "reasoning_effort": "xhigh",
+      "access_path": "subscription-cli",
+      "tools_enabled": false,
+      "web_search_enabled": false,
+      "measured_at": "2026-12-25T08:57:35Z",
+      "protocol_sha256": "f674ea3da9d7f331b8d88a72699de0dbafc81e0f7903a7c837130b15ef791062",
+      "eval_sha256": "6932bef3cb5ad2f92bf3dce40b2f5a5fdb8b9e78c9acdc07d8edb5929de35124"
+    },
+    "gpt-6.3-astra-high": {
+      "status": "tuning",
+      "provider": "OpenAI",
+      "model_id": "gpt-6.3-astra",
+      "model_version": "gpt-6.3-astra",
+      "display_name": "GPT 6.3 Astra",
+      "reasoning_effort": "high",
+      "access_path": "subscription-cli",
+      "tools_enabled": false,
+      "web_search_enabled": false,
+      "measured_at": "2026-12-25T08:30:55Z",
+      "protocol_sha256": "6165754852a7e36f5569692630abaf32f2a6bbb91f86612b768c9d44efb1c411",
+      "eval_sha256": "ed74f8582a4fa64f6bce21ff0e6c431ba18d1b9c21146621cf1fa29ca25451fd"
     },
     "gpt-6.3-astra-low": {
       "status": "tuning",
