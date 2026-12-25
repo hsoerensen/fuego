@@ -951,6 +951,8 @@ __global__ void __launch_bounds__(128) flash_gqa_tc_swa_prefill_kernel(
     const int* __restrict__ pos_ids,
     const int* __restrict__ d_prefix_len,
     const int* __restrict__ d_seq_ids,
+    const int* __restrict__ d_seq_prefix_lens,
+    const int* __restrict__ d_seq_local_idx,
     int T, int n_q, int n_kv, int sliding_window, float scale_log2
 ) {
     constexpr int Q_TOKS = 8;
@@ -968,7 +970,8 @@ __global__ void __launch_bounds__(128) flash_gqa_tc_swa_prefill_kernel(
     int ti  = lane & 3;
 
     int sid = d_seq_ids ? d_seq_ids[t_base] : 0;
-    int prefix_len = *d_prefix_len;
+    int prefix_len = d_seq_prefix_lens ? d_seq_prefix_lens[t_base] : *d_prefix_len;
+    int loc_base = d_seq_local_idx ? d_seq_local_idx[t_base] : t_base;
     int t_end = min(T, t_base + Q_TOKS);
     int n_qt = t_end - t_base;
     int qh_base = q_grp * 8;
@@ -976,7 +979,7 @@ __global__ void __launch_bounds__(128) flash_gqa_tc_swa_prefill_kernel(
 
     int p_first = pos_ids[t_base];
     int tile_kv_start = (sliding_window > 0) ? max(0, p_first - sliding_window + 1) : 0;
-    int tile_kv_end = prefix_len + t_end;
+    int tile_kv_end = prefix_len + loc_base + n_qt;
 
     for (int idx = tid; idx < 1024; idx += 128) {
         int r = idx >> 4;
@@ -1005,8 +1008,8 @@ __global__ void __launch_bounds__(128) flash_gqa_tc_swa_prefill_kernel(
     int row1 = row0 + 8;
     int tok0 = row0 >> 3;
     int tok1 = row1 >> 3;
-    int max_kv0 = (tok0 < n_qt) ? (prefix_len + t_base + tok0) : -1;
-    int max_kv1 = (tok1 < n_qt) ? (prefix_len + t_base + tok1) : -1;
+    int max_kv0 = (tok0 < n_qt) ? (prefix_len + loc_base + tok0) : -1;
+    int max_kv1 = (tok1 < n_qt) ? (prefix_len + loc_base + tok1) : -1;
     int win0 = (tok0 < n_qt && sliding_window > 0) ? max(0, pos_ids[t_base + tok0] - sliding_window + 1) : 0;
     int win1 = (tok1 < n_qt && sliding_window > 0) ? max(0, pos_ids[t_base + tok1] - sliding_window + 1) : 0;
 
@@ -1163,6 +1166,8 @@ __global__ void __launch_bounds__(128) flash_gqa_tc_nvfp4_prefill_kernel(
     __nv_bfloat16* __restrict__ Out,
     const int* __restrict__ d_prefix_len,
     const int* __restrict__ d_seq_ids,
+    const int* __restrict__ d_seq_prefix_lens,
+    const int* __restrict__ d_seq_local_idx,
     int T, int n_q, int n_kv, int max_seq_stride, float scale_log2
 ) {
     constexpr int Q_TOKS = 8;
@@ -1180,10 +1185,11 @@ __global__ void __launch_bounds__(128) flash_gqa_tc_nvfp4_prefill_kernel(
     int ti  = lane & 3;
 
     int sid = d_seq_ids ? d_seq_ids[t_base] : 0;
-    int prefix_len = *d_prefix_len;
+    int prefix_len = d_seq_prefix_lens ? d_seq_prefix_lens[t_base] : *d_prefix_len;
+    int loc_base = d_seq_local_idx ? d_seq_local_idx[t_base] : t_base;
     int t_end = min(T, t_base + Q_TOKS);
     int n_qt = t_end - t_base;
-    int kv_end = prefix_len + t_end;
+    int kv_end = prefix_len + loc_base + n_qt;
     int qh_base = q_grp * 8;
     int kvh = qh_base / (n_q / n_kv);
     const size_t seq_base_slot = (size_t)sid * (size_t)max_seq_stride;
@@ -1213,8 +1219,8 @@ __global__ void __launch_bounds__(128) flash_gqa_tc_nvfp4_prefill_kernel(
 
     int row0 = warp * 16 + grp;
     int row1 = row0 + 8;
-    int max_kv0 = ((row0 >> 3) < n_qt) ? (prefix_len + t_base + (row0 >> 3)) : -1;
-    int max_kv1 = ((row1 >> 3) < n_qt) ? (prefix_len + t_base + (row1 >> 3)) : -1;
+    int max_kv0 = ((row0 >> 3) < n_qt) ? (prefix_len + loc_base + (row0 >> 3)) : -1;
+    int max_kv1 = ((row1 >> 3) < n_qt) ? (prefix_len + loc_base + (row1 >> 3)) : -1;
 
     float m0 = -1e30f, l0 = 0.0f;
     float m1 = -1e30f, l1 = 0.0f;
@@ -1495,7 +1501,7 @@ extern "C" void spark_launch_flash_gqa_swa_v3(
             reinterpret_cast<const __nv_bfloat16*>(V_cache),
             reinterpret_cast<const __nv_bfloat16*>(Gate),
             reinterpret_cast<__nv_bfloat16*>(Out),
-            pos_ids, d_prefix_len, d_seq_ids, T, n_q, n_kv, sliding_window, scale_log2
+            pos_ids, d_prefix_len, d_seq_ids, d_seq_prefix_lens, d_seq_local_idx, T, n_q, n_kv, sliding_window, scale_log2
         );
     } else {
         flash_gqa_swa_prefill_q4_kernel<<<dim3((T + 3) / 4, n_q / 8), 256, 0, stream>>>(
@@ -1541,7 +1547,7 @@ extern "C" void spark_launch_flash_gqa_nvfp4_v3(
             V_q, reinterpret_cast<const __nv_fp8_e4m3*>(V_s),
             reinterpret_cast<const __nv_bfloat16*>(Gate),
             reinterpret_cast<__nv_bfloat16*>(Out),
-            d_prefix_len, d_seq_ids, T, n_q, n_kv, max_seq_stride, scale_log2
+            d_prefix_len, d_seq_ids, d_seq_prefix_lens, d_seq_local_idx, T, n_q, n_kv, max_seq_stride, scale_log2
         );
     } else {
         flash_gqa_nvfp4_prefill_q4_kernel<<<dim3((T + 3) / 4, n_q / 8), 256, 0, stream>>>(

@@ -636,10 +636,10 @@ impl MuseGlimmerRunner {
             d_mlp_g: DeviceBuf::alloc(max_t * inter_local * 2),
             d_mlp_u: DeviceBuf::alloc(max_t * inter_local * 2),
             d_mlp_act: DeviceBuf::alloc(max_t * inter_local * 2),
-            d_logits_bf16: DeviceBuf::alloc(max_t * (vocab_local + 64) * 2),
-            d_logits_f32: DeviceBuf::alloc(max_t * (vocab_local + 64) * 4),
-            d_argmax: DeviceBuf::alloc(max_t * 4),
-            d_argmax_val: DeviceBuf::alloc(max_t * 4),
+            d_logits_bf16: DeviceBuf::alloc(max_t.min(128) * (vocab_local + 64) * 2),
+            d_logits_f32: DeviceBuf::alloc(max_t.min(128) * (vocab_local + 64) * 4),
+            d_argmax: DeviceBuf::alloc(max_t.min(128) * 4),
+            d_argmax_val: DeviceBuf::alloc(max_t.min(128) * 4),
             d_dflash_feats: DeviceBuf::alloc(5 * max_t * h * 2),
             graph_t1: None,
             graph_t16_block: None,
@@ -737,6 +737,19 @@ impl MuseGlimmerRunner {
         batched: bool,
         kv_only_final_layer: bool,
     ) {
+        self.enqueue_forward_tp1_ex(t, use_tree_mask, capture_dflash, compute_all_logits, batched, kv_only_final_layer, None);
+    }
+
+    fn enqueue_forward_tp1_ex(
+        &self,
+        t: i32,
+        use_tree_mask: bool,
+        capture_dflash: bool,
+        compute_all_logits: bool,
+        batched: bool,
+        kv_only_final_layer: bool,
+        head_indices: Option<&[usize]>,
+    ) {
         let h = self.cfg.hidden_size as i32;
         let inter = self.inter_local as i32;
         let v = self.vocab_local as i32;
@@ -788,7 +801,22 @@ impl MuseGlimmerRunner {
                 return;
             }
 
-            if compute_all_logits || t == 1 {
+            if let Some(idxs) = head_indices {
+                let k = idxs.len() as i32;
+                let row_b = (h as usize) * 2;
+                for (i, &ti) in idxs.iter().enumerate() {
+                    let src = (self.d_h.ptr as *const u8).add(ti * row_b) as *const c_void;
+                    let dst = (self.d_o_out.ptr as *mut u8).add(i * row_b) as *mut c_void;
+                    spark_cuda_memcpy_d2d_async(dst, src, row_b, self.stream);
+                }
+                spark_launch_rms_norm(self.d_o_out.ptr, self.final_norm.ptr, self.d_norm.ptr, k, h, 1e-5, 1, self.stream);
+                self.lm_head.matmul(self.d_norm.ptr, self.d_logits_bf16.ptr, k, self.stream);
+                spark_launch_softcap_logits(
+                    self.d_logits_bf16.ptr, self.d_logits_f32.ptr as *mut f32,
+                    k * v, self.cfg.output_multiplier, self.cfg.final_logit_softcap, self.stream,
+                );
+                spark_launch_argmax_f32(self.d_logits_f32.ptr as *const f32, self.d_argmax.ptr as *mut u32, k, v, self.stream);
+            } else if compute_all_logits || t == 1 {
                 spark_launch_rms_norm(self.d_h.ptr, self.final_norm.ptr, self.d_norm.ptr, t, h, 1e-5, 1, self.stream);
                 self.lm_head.matmul(self.d_norm.ptr, self.d_logits_bf16.ptr, t, self.stream);
                 spark_launch_softcap_logits(
@@ -998,6 +1026,10 @@ impl MuseGlimmerRunner {
     }
 
     fn enqueue_tp_head(&self, t: i32, compute_all_logits: bool) {
+        self.enqueue_tp_head_ex(t, compute_all_logits, None);
+    }
+
+    fn enqueue_tp_head_ex(&self, t: i32, compute_all_logits: bool, head_indices: Option<&[usize]>) {
         let h = self.cfg.hidden_size as i32;
         let v = self.vocab_local as i32;
         let v_off = self.vocab_offset as i32;
@@ -1036,7 +1068,27 @@ impl MuseGlimmerRunner {
                 );
             }
 
-            if compute_all_logits || t == 1 {
+            if let Some(idxs) = head_indices {
+                let k = idxs.len() as i32;
+                let row_b = (h as usize) * 2;
+                for (i, &ti) in idxs.iter().enumerate() {
+                    let src = (self.d_h.ptr as *const u8).add(ti * row_b) as *const c_void;
+                    let dst = (self.d_o_out.ptr as *mut u8).add(i * row_b) as *mut c_void;
+                    spark_cuda_memcpy_d2d_async(dst, src, row_b, self.stream);
+                }
+                spark_launch_rms_norm(self.d_o_out.ptr, self.final_norm.ptr, self.d_norm.ptr, k, h, 1e-5, 1, self.stream);
+                self.lm_head.matmul(self.d_norm.ptr, self.d_logits_bf16.ptr, k, self.stream);
+                spark_launch_softcap_logits(
+                    self.d_logits_bf16.ptr, self.d_logits_f32.ptr as *mut f32,
+                    k * v, self.cfg.output_multiplier, self.cfg.final_logit_softcap, self.stream,
+                );
+                spark_launch_argmax_val_f32(
+                    self.d_logits_f32.ptr as *const f32,
+                    self.d_argmax.ptr as *mut u32,
+                    self.d_argmax_val.ptr as *mut f32,
+                    k, v, v_off, self.stream,
+                );
+            } else if compute_all_logits || t == 1 {
                 spark_launch_rms_norm(self.d_h.ptr, self.final_norm.ptr, self.d_norm.ptr, t, h, 1e-5, 1, self.stream);
                 self.lm_head.matmul(self.d_norm.ptr, self.d_logits_bf16.ptr, t, self.stream);
                 spark_launch_softcap_logits(
@@ -1143,10 +1195,90 @@ impl MuseGlimmerRunner {
         compute_all_logits: bool,
         batched: bool,
     ) {
+        self.run_tp_eager_ex(t, use_tree_mask, capture_dflash, compute_all_logits, batched, false, None);
+    }
+
+    fn run_tp_eager_ex(
+        &mut self,
+        t: i32,
+        use_tree_mask: bool,
+        capture_dflash: bool,
+        compute_all_logits: bool,
+        batched: bool,
+        kv_only_final_layer: bool,
+        head_indices: Option<&[usize]>,
+    ) {
+        static MUSE_PROF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let prof = *MUSE_PROF.get_or_init(|| {
+            std::env::var("FUEGO_MUSE_PROF").map(|v| v == "1").unwrap_or(false)
+        }) && self.tp_rank == 0 && t >= 128;
+        let mut us = [0.0f64; 5]; // 0:attn_half 1:rdma_a 2:mlp_half 3:rdma_m 4:head
+        let mut t_mark = if prof {
+            unsafe { assert_eq!(spark_cuda_stream_sync(self.stream), 0); }
+            Some(Instant::now())
+        } else {
+            None
+        };
+        macro_rules! mp_lap {
+            ($b:expr) => {
+                if let Some(ref mut tm) = t_mark {
+                    unsafe { assert_eq!(spark_cuda_stream_sync(self.stream), 0); }
+                    let now = Instant::now();
+                    us[$b] += now.duration_since(*tm).as_secs_f64() * 1e6;
+                    *tm = now;
+                }
+            };
+        }
         let use_ring4_ar = self.tp_size == 4 && !self.is_hub_group() && t >= 33;
         let total_elems = (t as usize) * self.cfg.hidden_size;
+        let last_l = self.layers.len() - 1;
         for l in 0..self.layers.len() {
+            if kv_only_final_layer && l == last_l {
+                // Only populate final layer's KV cache (skip o_proj, RDMA, MLP, RDMA, and 202k lm_head!)
+                let h = self.cfg.hidden_size as i32;
+                let prev = &self.layers[l - 1];
+                let layer = &self.layers[l];
+                unsafe {
+                    if self.tp_size == 2 {
+                        let peer = self.rdma.as_ref().unwrap();
+                        spark_launch_fused_tp_post_norm_residual(
+                            self.d_h.ptr, peer.tx_slot(1), peer.rx_slot(1), std::ptr::null(), std::ptr::null(),
+                            prev.post_ffn_ln.ptr, t, h, 1e-8, self.stream,
+                        );
+                    } else if self.is_hub_group() {
+                        let p_src: *const c_void = if self.tp_rank == 0 {
+                            self.d_o_out.ptr
+                        } else {
+                            self.rdma_group.as_ref().unwrap().peers[0].as_ref().unwrap().rx_slot(1)
+                        };
+                        spark_launch_fused_tp_post_norm_residual(
+                            self.d_h.ptr, p_src, std::ptr::null(), std::ptr::null(), std::ptr::null(),
+                            prev.post_ffn_ln.ptr, t, h, 1e-8, self.stream,
+                        );
+                    } else if self.tp_size == 4 && t >= 33 {
+                        spark_launch_fused_tp_post_norm_residual(
+                            self.d_h.ptr, self.d_o_out.ptr, std::ptr::null(), std::ptr::null(), std::ptr::null(),
+                            prev.post_ffn_ln.ptr, t, h, 1e-8, self.stream,
+                        );
+                    } else {
+                        let (_, rxs) = self.group_peer_slots(1);
+                        let rx1 = *rxs.get(0).unwrap_or(&std::ptr::null());
+                        let rx2 = *rxs.get(1).unwrap_or(&std::ptr::null());
+                        let rx3 = *rxs.get(2).unwrap_or(&std::ptr::null());
+                        spark_launch_fused_tp_post_norm_residual(
+                            self.d_h.ptr, self.d_o_out.ptr, rx1, rx2, rx3,
+                            prev.post_ffn_ln.ptr, t, h, 1e-8, self.stream,
+                        );
+                    }
+                    spark_launch_rms_norm(self.d_h.ptr, layer.input_ln.ptr, self.d_norm.ptr, t, h, 1e-5, 2, self.stream);
+                    layer.qkvg_proj.matmul4(self.d_norm.ptr, self.d_q.ptr, self.d_k.ptr, self.d_v.ptr, self.d_gate.ptr, t, self.stream);
+                    self.enqueue_layer_attn(l, t, use_tree_mask, batched);
+                }
+                mp_lap!(0);
+                break;
+            }
             self.enqueue_tp_attn_half(l, t, use_tree_mask, capture_dflash, batched);
+            mp_lap!(0);
             if use_ring4_ar {
                 let grp = self.rdma_group.as_mut().unwrap();
                 crate::tp::uma_allreduce_4_ring_bw_inplace(grp, self.d_o_out.ptr, total_elems, self.stream);
@@ -1154,8 +1286,10 @@ impl MuseGlimmerRunner {
                 unsafe { assert_eq!(spark_cuda_stream_sync(self.stream), 0); }
                 self.tp_exchange_slot(0, t);
             }
+            mp_lap!(1);
 
             self.enqueue_tp_mlp_half(l, t);
+            mp_lap!(2);
             if use_ring4_ar {
                 let grp = self.rdma_group.as_mut().unwrap();
                 crate::tp::uma_allreduce_4_ring_bw_inplace(grp, self.d_o_out.ptr, total_elems, self.stream);
@@ -1163,8 +1297,19 @@ impl MuseGlimmerRunner {
                 unsafe { assert_eq!(spark_cuda_stream_sync(self.stream), 0); }
                 self.tp_exchange_slot(1, t);
             }
+            mp_lap!(3);
         }
-        self.enqueue_tp_head(t, compute_all_logits);
+        if !kv_only_final_layer {
+            self.enqueue_tp_head_ex(t, compute_all_logits, head_indices);
+            mp_lap!(4);
+        }
+        if prof {
+            let tot = (us[0] + us[1] + us[2] + us[3] + us[4]) * 1e-3;
+            eprintln!(
+                "[MUSE-PROF T={:4} kv_only={}] tot={:6.1}ms | attn_half={:5.1} rdma_a={:5.1} mlp_half={:5.1} rdma_m={:5.1} head={:4.1}",
+                t, kv_only_final_layer as u8, tot, us[0]*1e-3, us[1]*1e-3, us[2]*1e-3, us[3]*1e-3, us[4]*1e-3
+            );
+        }
     }
 
     fn run_tp_graphs_ptr<F: FnMut(*const c_void, CudaStream)>(
@@ -1561,7 +1706,7 @@ impl MuseGlimmerRunner {
                     unsafe { assert_eq!(spark_cuda_stream_sync(self.stream), 0); }
                 }
             } else {
-                self.run_tp_eager(t as i32, false, need_dflash, false, use_batched);
+                self.run_tp_eager_ex(t as i32, false, need_dflash, false, use_batched, !is_last, None);
                 if need_dflash {
                     if let Some(ref mut cb) = on_dflash_chunk {
                         cb(self.d_dflash_feats.ptr, t, kv_off, self.stream);
@@ -1580,6 +1725,92 @@ impl MuseGlimmerRunner {
             offset = end;
         }
         (last_tok, last_logits)
+    }
+
+    /// Multi-User Batched Prefill in ONE forward pass across up to 16 sequence slots (`total_t <= max_t`).
+    /// Invariant: every non-last segment has `len % 8 == 0` so every 8-token Flash-GQA TC CTA is single-sequence.
+    /// `segs` elements are `(seq_slot, start_pos, len, want_tok)`.
+    /// Returns greedy next tokens in the exact order of segments with `want_tok == true`.
+    pub fn prefill_batch_chunks<F: FnMut(*const c_void, usize, CudaStream)>(
+        &mut self,
+        tokens: &[u32],
+        segs: &[(usize, usize, usize, bool)],
+        capture_dflash: bool,
+        mut on_dflash: Option<F>,
+    ) -> Vec<u32> {
+        let total_t = tokens.len();
+        assert!(total_t >= 1 && total_t <= self.max_t && !segs.is_empty() && segs.len() <= 16);
+        let mut pos_ids = Vec::with_capacity(total_t);
+        let mut seq_ids = Vec::with_capacity(total_t);
+        let mut seq_pfxs = Vec::with_capacity(total_t);
+        let mut seq_locs = Vec::with_capacity(total_t);
+        let mut head_indices = Vec::new();
+        let mut cursor = 0usize;
+        for (si, &(slot, start_pos, len, want_tok)) in segs.iter().enumerate() {
+            assert!(slot < self.n_slots && len > 0 && start_pos + len <= self.max_seq);
+            if si + 1 < segs.len() {
+                assert_eq!(len % 8, 0, "non-last batched prefill segment must be 8-aligned");
+            }
+            for j in 0..len {
+                pos_ids.push((start_pos + j) as i32);
+                seq_ids.push(slot as i32);
+                seq_pfxs.push(start_pos as i32);
+                seq_locs.push(j as i32);
+            }
+            if want_tok {
+                head_indices.push(cursor + len - 1);
+            }
+            cursor += len;
+        }
+        assert_eq!(cursor, total_t);
+        let kv_only = head_indices.is_empty();
+        let pfx0 = segs[0].1 as i32;
+        let use_batched = segs.len() > 1 || segs[0].0 != 0;
+
+        unsafe {
+            spark_cuda_memcpy_h2d_async(self.d_tok_ids.ptr, tokens.as_ptr() as *const c_void, total_t * 4, self.stream);
+            spark_cuda_memcpy_h2d_async(self.d_pos_ids.ptr, pos_ids.as_ptr() as *const c_void, total_t * 4, self.stream);
+            spark_cuda_memcpy_h2d_async(self.d_slot_ids.ptr, pos_ids.as_ptr() as *const c_void, total_t * 4, self.stream);
+            spark_cuda_memcpy_h2d_async(self.d_prefix_len.ptr, &pfx0 as *const i32 as *const c_void, 4, self.stream);
+            if use_batched {
+                spark_cuda_memcpy_h2d_async(self.d_seq_ids.ptr, seq_ids.as_ptr() as *const c_void, total_t * 4, self.stream);
+                spark_cuda_memcpy_h2d_async(self.d_seq_prefix_lens.ptr, seq_pfxs.as_ptr() as *const c_void, total_t * 4, self.stream);
+                spark_cuda_memcpy_h2d_async(self.d_seq_local_idx.ptr, seq_locs.as_ptr() as *const c_void, total_t * 4, self.stream);
+            }
+        }
+        let h_opt = if kv_only { None } else { Some(head_indices.as_slice()) };
+        if self.tp_size == 1 {
+            self.enqueue_forward_tp1_ex(total_t as i32, false, capture_dflash, false, use_batched, kv_only, h_opt);
+            if capture_dflash {
+                if let Some(ref mut cb) = on_dflash {
+                    cb(self.d_dflash_feats.ptr, total_t, self.stream);
+                }
+            }
+            if kv_only {
+                unsafe { assert_eq!(spark_cuda_stream_sync(self.stream), 0); }
+                Vec::new()
+            } else {
+                let mut out = vec![0u32; head_indices.len()];
+                unsafe {
+                    spark_cuda_memcpy_d2h_async(out.as_mut_ptr() as *mut c_void, self.d_argmax.ptr, out.len() * 4, self.stream);
+                    assert_eq!(spark_cuda_stream_sync(self.stream), 0);
+                }
+                out
+            }
+        } else {
+            self.run_tp_eager_ex(total_t as i32, false, capture_dflash, false, use_batched, kv_only, h_opt);
+            if capture_dflash {
+                if let Some(ref mut cb) = on_dflash {
+                    cb(self.d_dflash_feats.ptr, total_t, self.stream);
+                }
+            }
+            if kv_only {
+                unsafe { assert_eq!(spark_cuda_stream_sync(self.stream), 0); }
+                Vec::new()
+            } else {
+                self.reduce_tp_argmax(head_indices.len())
+            }
+        }
     }
 
     /// Gather full 202,048-vocab logits for 1 token across TP ranks (used for exact parity checks).

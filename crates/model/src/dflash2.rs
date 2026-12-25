@@ -258,6 +258,16 @@ impl DFlash2Runner {
         if n_new == 0 {
             return;
         }
+        let max_sub = (self.d_logits_bf16.bytes / (5 * self.cfg.hidden_size * 2)).max(1);
+        if total_t != n_new && n_new > max_sub {
+            let mut off = 0usize;
+            while off < n_new {
+                let take = (n_new - off).min(max_sub);
+                self.ingest_context_slot(seq_slot, d_target_feats, total_t, tok_offset + off, take, start_pos + off, stream);
+                off += take;
+            }
+            return;
+        }
         assert!(seq_slot < self.n_slots);
         let h = self.cfg.hidden_size as i32;
         let pos: Vec<i32> = (0..n_new as i32).map(|i| start_pos as i32 + i).collect();

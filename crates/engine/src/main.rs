@@ -23,7 +23,22 @@ pub struct TpCtrl {
     pub count: u32,
     pub prefix_len: i32,
     pub capture_dflash: u32,
-    pub tokens: [u32; 1024],
+    pub segs: [[u32; 4]; 16],
+    pub tokens: [u32; 2048],
+}
+
+impl TpCtrl {
+    #[inline]
+    pub fn new(cmd: u32, count: u32, prefix_len: i32, capture_dflash: u32) -> Self {
+        Self {
+            cmd,
+            count,
+            prefix_len,
+            capture_dflash,
+            segs: [[0; 4]; 16],
+            tokens: [0; 2048],
+        }
+    }
 }
 
 fn wait_slot_idle_sleep(peer: &RdmaPeer, slot: usize, payload_bytes: usize, seq: u64) {
@@ -56,7 +71,7 @@ pub fn recv_ctrl(peer: &mut RdmaPeer) -> TpCtrl {
     let s = peer.seq;
     peer.seq += 1;
     wait_slot_idle_sleep(peer, 3, bytes, s);
-    let mut ctrl = TpCtrl { cmd: 0, count: 0, prefix_len: 0, capture_dflash: 0, tokens: [0; 1024] };
+    let mut ctrl = TpCtrl::new(0, 0, 0, 0);
     unsafe {
         std::ptr::copy_nonoverlapping(peer.rx_slot(3) as *const u8, &mut ctrl as *mut TpCtrl as *mut u8, bytes);
     }
@@ -82,7 +97,7 @@ pub fn recv_ctrl_group(grp: &mut RdmaGroup) -> TpCtrl {
     grp.seq += 1;
     let p0 = grp.peers[0].as_ref().unwrap();
     wait_slot_idle_sleep(p0, 3, bytes, s);
-    let mut ctrl = TpCtrl { cmd: 0, count: 0, prefix_len: 0, capture_dflash: 0, tokens: [0; 1024] };
+    let mut ctrl = TpCtrl::new(0, 0, 0, 0);
     unsafe {
         std::ptr::copy_nonoverlapping(p0.rx_slot(3) as *const u8, &mut ctrl as *mut TpCtrl as *mut u8, bytes);
     }
@@ -109,7 +124,11 @@ pub fn tp_prefill_slot_with_dflash<F: FnMut(*const std::ffi::c_void, usize, usiz
         let (tok, _) = target.prefill_slot_with_dflash(seq_slot, tokens, start_pos, dflash_window, false, on_dflash_chunk);
         return tok;
     }
-    let chunk_sz = target.max_t.min(1024);
+    let chunk_sz: usize = std::env::var("FUEGO_MUSE_PREFILL_CHUNK")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1024)
+        .clamp(64, target.max_t.min(2048));
     let total_len = tokens.len();
     let dflash_start_off = if dflash_window > 0 {
         total_len.saturating_sub(dflash_window)
@@ -121,31 +140,52 @@ pub fn tp_prefill_slot_with_dflash<F: FnMut(*const std::ffi::c_void, usize, usiz
     while off < total_len {
         let end = (off + chunk_sz).min(total_len);
         let slice = &tokens[off..end];
+        let is_last = end == total_len;
         let need_dflash = dflash_window > 0 && end > dflash_start_off;
-        let cap_flag = ((seq_slot as u32) << 8) | if need_dflash { 1 } else { 0 };
-        let mut c = TpCtrl {
-            cmd: 1,
-            count: slice.len() as u32,
-            prefix_len: (start_pos + off) as i32,
-            capture_dflash: cap_flag,
-            tokens: [0; 1024],
-        };
-        c.tokens[..slice.len()].copy_from_slice(slice);
-        send_ctrl_target(target, &c);
-
-        let chunk_win = if need_dflash { slice.len() } else { 0 };
-        let (tok, _) = target.prefill_slot_with_dflash(
-            seq_slot,
+        let segs = [(seq_slot, start_pos + off, slice.len(), is_last)];
+        let toks = tp_prefill_batch_chunks(
+            target,
             slice,
-            start_pos + off,
-            chunk_win,
-            false,
-            on_dflash_chunk.as_mut(),
+            &segs,
+            need_dflash,
+            on_dflash_chunk.as_mut().map(|cb| {
+                let kv_off = start_pos + off;
+                let t = slice.len();
+                move |d_feats: *const std::ffi::c_void, _tot: usize, st: fuego_kernels::CudaStream| {
+                    cb(d_feats, t, kv_off, st);
+                }
+            }),
         );
-        last_tok = tok;
+        if is_last {
+            last_tok = toks[0];
+        }
         off = end;
     }
     last_tok
+}
+
+pub fn tp_prefill_batch_chunks<F: FnMut(*const std::ffi::c_void, usize, fuego_kernels::CudaStream)>(
+    target: &mut MuseGlimmerRunner,
+    tokens: &[u32],
+    segs: &[(usize, usize, usize, bool)],
+    capture_dflash: bool,
+    on_dflash: Option<F>,
+) -> Vec<u32> {
+    assert!(!tokens.is_empty() && tokens.len() <= 2048 && !segs.is_empty() && segs.len() <= 16);
+    if target.tp_size >= 2 {
+        let mut c = TpCtrl::new(
+            5,
+            tokens.len() as u32,
+            segs.len() as i32,
+            if capture_dflash { 1 } else { 0 },
+        );
+        c.tokens[..tokens.len()].copy_from_slice(tokens);
+        for (i, &(slot, start_pos, len, want_tok)) in segs.iter().enumerate() {
+            c.segs[i] = [slot as u32, start_pos as u32, len as u32, if want_tok { 1 } else { 0 }];
+        }
+        send_ctrl_target(target, &c);
+    }
+    target.prefill_batch_chunks(tokens, segs, capture_dflash, on_dflash)
 }
 
 pub fn send_prefill_slot_ctrl(
@@ -158,15 +198,9 @@ pub fn send_prefill_slot_ctrl(
     if target.tp_size < 2 {
         return;
     }
-    assert!(tokens.len() <= 1024, "use tp_prefill_slot_with_dflash for multi-chunk TP prefill");
+    assert!(tokens.len() <= 2048, "use tp_prefill_slot_with_dflash for multi-chunk TP prefill");
     let cap_flag = ((seq_slot as u32) << 8) | if capture_dflash { 1 } else { 0 };
-    let mut c = TpCtrl {
-        cmd: 1,
-        count: tokens.len() as u32,
-        prefix_len: start_pos as i32,
-        capture_dflash: cap_flag,
-        tokens: [0; 1024],
-    };
+    let mut c = TpCtrl::new(1, tokens.len() as u32, start_pos as i32, cap_flag);
     c.tokens[..tokens.len()].copy_from_slice(tokens);
     send_ctrl_target(target, &c);
 }
@@ -189,13 +223,7 @@ pub fn send_batch_ctrl(
     }
     let b = tok_ids.len();
     assert!(b <= 128);
-    let mut c = TpCtrl {
-        cmd: 4,
-        count: b as u32,
-        prefix_len: 0,
-        capture_dflash: if capture_dflash { 1 } else { 0 },
-        tokens: [0; 1024],
-    };
+    let mut c = TpCtrl::new(4, b as u32, 0, if capture_dflash { 1 } else { 0 });
     for i in 0..b {
         c.tokens[i] = tok_ids[i];
         c.tokens[128 + i] = pos_ids[i] as u32;
@@ -375,13 +403,13 @@ fn run_tp2(
     n_gen: usize,
     max_seq: usize,
 ) {
-    let max_payload = 16 * 1024 * 1024;
+    let max_payload = 32 * 1024 * 1024;
     let peer = RdmaPeer::connect(rank == 0, addr, port, dev0, gid0, Some((dev1, gid1)), max_payload)
         .expect("RDMA TP2 connect failed");
     println!("[TP2 rank {}] Dual-rail 200GbE RoCEv2 connected ({} + {})!", rank, dev0, dev1);
 
     let muse_slots: usize = std::env::var("FUEGO_MUSE_SLOTS").ok().and_then(|s| s.parse().ok()).unwrap_or(16).clamp(1, 16);
-    let mut target = MuseGlimmerRunner::load_tp_group(model_dir, max_seq, 1024, muse_slots, rank, 2, Some(peer), None)
+    let mut target = MuseGlimmerRunner::load_tp_group(model_dir, max_seq, 2048, muse_slots, rank, 2, Some(peer), None)
         .expect("load TP2 target");
     target.capture_t1_graph();
     target.capture_t16_block_graph();
@@ -424,6 +452,18 @@ fn run_tp2(
                     let seq_locs: Vec<i32> = (0..b).map(|i| ctrl.tokens[512 + i] as i32).collect();
                     let _ = target.decode_batch_greedy(&tok_ids, &pos_ids, &seq_ids, &seq_pfxs, &seq_locs, (ctrl.capture_dflash & 1) != 0);
                 }
+                5 => {
+                    let n_tok = ctrl.count as usize;
+                    let n_seg = ctrl.prefix_len as usize;
+                    let mut segs = Vec::with_capacity(n_seg);
+                    for i in 0..n_seg {
+                        let s = ctrl.segs[i];
+                        segs.push((s[0] as usize, s[1] as usize, s[2] as usize, s[3] != 0));
+                    }
+                    let _ = target.prefill_batch_chunks::<fn(*const std::ffi::c_void, usize, fuego_kernels::CudaStream)>(
+                        &ctrl.tokens[..n_tok], &segs, false, None,
+                    );
+                }
                 99 => break,
                 _ => panic!("unknown TP2 cmd {}", ctrl.cmd),
             }
@@ -440,7 +480,7 @@ fn run_tp2(
     let mut ar_tokens = vec![cur];
     let t_ar = Instant::now();
     for step in 0..(n_gen - 1) {
-        let mut c = TpCtrl { cmd: 2, count: 1, prefix_len: (prompt.len() + step) as i32, capture_dflash: 0, tokens: [0; 1024] };
+        let mut c = TpCtrl::new(2, 1, (prompt.len() + step) as i32, 0);
         c.tokens[0] = cur;
         send_ctrl(target.rdma.as_mut().unwrap(), &c);
         cur = target.decode_step_greedy(cur, (prompt.len() + step) as i32);
@@ -490,7 +530,7 @@ fn run_tp2(
 
         while spec_tokens.len() < n_gen {
             let tv0 = Instant::now();
-            let mut c = TpCtrl { cmd: 3, count: blk.len() as u32, prefix_len: kv_len as i32, capture_dflash: 1, tokens: [0; 1024] };
+            let mut c = TpCtrl::new(3, blk.len() as u32, kv_len as i32, 1);
             c.tokens[..blk.len()].copy_from_slice(&blk);
             send_ctrl(target.rdma.as_mut().unwrap(), &c);
             let hidden_sz = target.cfg.hidden_size;
@@ -604,7 +644,7 @@ fn run_tp2(
             draft_ms += td0.elapsed().as_secs_f64() * 1000.0;
 
             let tv0 = Instant::now();
-            let mut c = TpCtrl { cmd: 3, count: blk.len() as u32, prefix_len: kv_len as i32, capture_dflash: 1, tokens: [0; 1024] };
+            let mut c = TpCtrl::new(3, blk.len() as u32, kv_len as i32, 1);
             c.tokens[..blk.len()].copy_from_slice(&blk);
             send_ctrl(target.rdma.as_mut().unwrap(), &c);
             let target_preds = target.verify_block_greedy(&blk, kv_len as i32, true);
@@ -650,7 +690,7 @@ fn run_tp2(
         );
     }
 
-    let exit_c = TpCtrl { cmd: 99, count: 0, prefix_len: 0, capture_dflash: 0, tokens: [0; 1024] };
+    let exit_c = TpCtrl::new(99, 0, 0, 0);
     send_ctrl(target.rdma.as_mut().unwrap(), &exit_c);
 }
 
@@ -817,12 +857,12 @@ fn connect_tp3_group(rank: usize, max_payload: usize) -> RdmaGroup {
 }
 
 fn run_tp3(model_dir: &str, draft_dir: &str, rank: usize, prompt: &[u32], n_gen: usize, max_seq: usize) {
-    let max_payload = 8 * 1024 * 1024;
+    let max_payload = 32 * 1024 * 1024;
     let grp = connect_tp3_group(rank, max_payload);
     println!("[TP3 rank {}] Dual-rail 196Gbps 3-Spark group connected!", rank);
 
     let muse_slots: usize = std::env::var("FUEGO_MUSE_SLOTS").ok().and_then(|s| s.parse().ok()).unwrap_or(16).clamp(1, 16);
-    let mut target = MuseGlimmerRunner::load_tp_group(model_dir, max_seq, 384, muse_slots, rank, 3, None, Some(grp))
+    let mut target = MuseGlimmerRunner::load_tp_group(model_dir, max_seq, 2048, muse_slots, rank, 3, None, Some(grp))
         .expect("load TP3 target");
     target.capture_t1_graph();
     target.capture_t16_block_graph();
@@ -865,6 +905,18 @@ fn run_tp3(model_dir: &str, draft_dir: &str, rank: usize, prompt: &[u32], n_gen:
                     let seq_locs: Vec<i32> = (0..b).map(|i| ctrl.tokens[512 + i] as i32).collect();
                     let _ = target.decode_batch_greedy(&tok_ids, &pos_ids, &seq_ids, &seq_pfxs, &seq_locs, (ctrl.capture_dflash & 1) != 0);
                 }
+                5 => {
+                    let n_tok = ctrl.count as usize;
+                    let n_seg = ctrl.prefix_len as usize;
+                    let mut segs = Vec::with_capacity(n_seg);
+                    for i in 0..n_seg {
+                        let s = ctrl.segs[i];
+                        segs.push((s[0] as usize, s[1] as usize, s[2] as usize, s[3] != 0));
+                    }
+                    let _ = target.prefill_batch_chunks::<fn(*const std::ffi::c_void, usize, fuego_kernels::CudaStream)>(
+                        &ctrl.tokens[..n_tok], &segs, false, None,
+                    );
+                }
                 99 => break,
                 _ => panic!("unknown TP3 cmd {}", ctrl.cmd),
             }
@@ -881,7 +933,7 @@ fn run_tp3(model_dir: &str, draft_dir: &str, rank: usize, prompt: &[u32], n_gen:
     let mut ar_tokens = vec![cur];
     let t_ar = Instant::now();
     for step in 0..(n_gen - 1) {
-        let mut c = TpCtrl { cmd: 2, count: 1, prefix_len: (prompt.len() + step) as i32, capture_dflash: 0, tokens: [0; 1024] };
+        let mut c = TpCtrl::new(2, 1, (prompt.len() + step) as i32, 0);
         c.tokens[0] = cur;
         send_ctrl_target(&mut target, &c);
         cur = target.decode_step_greedy(cur, (prompt.len() + step) as i32);
@@ -925,7 +977,7 @@ fn run_tp3(model_dir: &str, draft_dir: &str, rank: usize, prompt: &[u32], n_gen:
         draft_ms += td0.elapsed().as_secs_f64() * 1000.0;
 
         let tv0 = Instant::now();
-        let mut c = TpCtrl { cmd: 3, count: blk.len() as u32, prefix_len: kv_len as i32, capture_dflash: 1, tokens: [0; 1024] };
+        let mut c = TpCtrl::new(3, blk.len() as u32, kv_len as i32, 1);
         c.tokens[..blk.len()].copy_from_slice(&blk);
         send_ctrl_target(&mut target, &c);
         let target_preds = target.verify_block_greedy(&blk, kv_len as i32, true);
@@ -957,7 +1009,7 @@ fn run_tp3(model_dir: &str, draft_dir: &str, rank: usize, prompt: &[u32], n_gen:
         spec_tokens == ar_tokens
     );
 
-    let exit_c = TpCtrl { cmd: 99, count: 0, prefix_len: 0, capture_dflash: 0, tokens: [0; 1024] };
+    let exit_c = TpCtrl::new(99, 0, 0, 0);
     send_ctrl_target(&mut target, &exit_c);
 }
 
@@ -997,12 +1049,12 @@ fn connect_tp4_switch_group(rank: usize, max_payload: usize) -> RdmaGroup {
 }
 
 fn run_tp4(model_dir: &str, draft_dir: &str, rank: usize, prompt: &[u32], n_gen: usize, max_seq: usize) {
-    let max_payload = 16 * 1024 * 1024;
+    let max_payload = 32 * 1024 * 1024;
     let grp = connect_tp4_switch_group(rank, max_payload);
     println!("[TP4 rank {}] Full-mesh 4-Spark Switch 1-Hop Direct (dual-rail 200GbE GID 5) connected!", rank);
 
     let muse_slots: usize = std::env::var("FUEGO_MUSE_SLOTS").ok().and_then(|s| s.parse().ok()).unwrap_or(16).clamp(1, 16);
-    let mut target = MuseGlimmerRunner::load_tp_group(model_dir, max_seq, 1024, muse_slots, rank, 4, None, Some(grp))
+    let mut target = MuseGlimmerRunner::load_tp_group(model_dir, max_seq, 2048, muse_slots, rank, 4, None, Some(grp))
         .expect("load TP4 target");
     target.capture_t1_graph();
     target.capture_t16_block_graph();
@@ -1045,6 +1097,18 @@ fn run_tp4(model_dir: &str, draft_dir: &str, rank: usize, prompt: &[u32], n_gen:
                     let seq_locs: Vec<i32> = (0..b).map(|i| ctrl.tokens[512 + i] as i32).collect();
                     let _ = target.decode_batch_greedy(&tok_ids, &pos_ids, &seq_ids, &seq_pfxs, &seq_locs, (ctrl.capture_dflash & 1) != 0);
                 }
+                5 => {
+                    let n_tok = ctrl.count as usize;
+                    let n_seg = ctrl.prefix_len as usize;
+                    let mut segs = Vec::with_capacity(n_seg);
+                    for i in 0..n_seg {
+                        let s = ctrl.segs[i];
+                        segs.push((s[0] as usize, s[1] as usize, s[2] as usize, s[3] != 0));
+                    }
+                    let _ = target.prefill_batch_chunks::<fn(*const std::ffi::c_void, usize, fuego_kernels::CudaStream)>(
+                        &ctrl.tokens[..n_tok], &segs, false, None,
+                    );
+                }
                 99 => break,
                 _ => panic!("unknown TP4 cmd {}", ctrl.cmd),
             }
@@ -1061,7 +1125,7 @@ fn run_tp4(model_dir: &str, draft_dir: &str, rank: usize, prompt: &[u32], n_gen:
     let mut ar_tokens = vec![cur];
     let t_ar = Instant::now();
     for step in 0..(n_gen - 1) {
-        let mut c = TpCtrl { cmd: 2, count: 1, prefix_len: (prompt.len() + step) as i32, capture_dflash: 0, tokens: [0; 1024] };
+        let mut c = TpCtrl::new(2, 1, (prompt.len() + step) as i32, 0);
         c.tokens[0] = cur;
         send_ctrl_target(&mut target, &c);
         cur = target.decode_step_greedy(cur, (prompt.len() + step) as i32);
@@ -1105,7 +1169,7 @@ fn run_tp4(model_dir: &str, draft_dir: &str, rank: usize, prompt: &[u32], n_gen:
         draft_ms += td0.elapsed().as_secs_f64() * 1000.0;
 
         let tv0 = Instant::now();
-        let mut c = TpCtrl { cmd: 3, count: blk.len() as u32, prefix_len: kv_len as i32, capture_dflash: 1, tokens: [0; 1024] };
+        let mut c = TpCtrl::new(3, blk.len() as u32, kv_len as i32, 1);
         c.tokens[..blk.len()].copy_from_slice(&blk);
         send_ctrl_target(&mut target, &c);
         let target_preds = target.verify_block_greedy(&blk, kv_len as i32, true);
@@ -1137,7 +1201,7 @@ fn run_tp4(model_dir: &str, draft_dir: &str, rank: usize, prompt: &[u32], n_gen:
         spec_tokens == ar_tokens
     );
 
-    let exit_c = TpCtrl { cmd: 99, count: 0, prefix_len: 0, capture_dflash: 0, tokens: [0; 1024] };
+    let exit_c = TpCtrl::new(99, 0, 0, 0);
     send_ctrl_target(&mut target, &exit_c);
 }
 
@@ -1158,8 +1222,8 @@ fn run_serve(
 ) {
     let muse_slots: usize = std::env::var("FUEGO_MUSE_SLOTS").ok().and_then(|s| s.parse().ok()).unwrap_or(16).clamp(1, 16);
     let target = if tp_size == 4 {
-        let grp = connect_tp4_switch_group(0, 16 * 1024 * 1024);
-        let mut t = MuseGlimmerRunner::load_tp_group(model_dir, max_seq, 1024, muse_slots, 0, 4, None, Some(grp)).expect("load TP4");
+        let grp = connect_tp4_switch_group(0, 32 * 1024 * 1024);
+        let mut t = MuseGlimmerRunner::load_tp_group(model_dir, max_seq, 2048, muse_slots, 0, 4, None, Some(grp)).expect("load TP4");
         t.capture_t1_graph();
         t.capture_t16_block_graph();
         t.capture_batch_graph(16, true);
@@ -1169,8 +1233,8 @@ fn run_serve(
         assert_eq!(tok_p, 13796);
         t
     } else if tp_size == 3 {
-        let grp = connect_tp3_group(0, 16 * 1024 * 1024);
-        let mut t = MuseGlimmerRunner::load_tp_group(model_dir, max_seq, 1024, muse_slots, 0, 3, None, Some(grp)).expect("load TP3");
+        let grp = connect_tp3_group(0, 32 * 1024 * 1024);
+        let mut t = MuseGlimmerRunner::load_tp_group(model_dir, max_seq, 2048, muse_slots, 0, 3, None, Some(grp)).expect("load TP3");
         t.capture_t1_graph();
         t.capture_t16_block_graph();
         t.capture_batch_graph(16, true);
@@ -1180,9 +1244,9 @@ fn run_serve(
         assert_eq!(tok_p, 13796);
         t
     } else if tp_size == 2 {
-        let peer = RdmaPeer::connect(true, addr, port, dev0, gid0, Some((dev1, gid1)), 16 * 1024 * 1024)
+        let peer = RdmaPeer::connect(true, addr, port, dev0, gid0, Some((dev1, gid1)), 32 * 1024 * 1024)
             .expect("RDMA TP2 connect failed");
-        let mut t = MuseGlimmerRunner::load_tp_group(model_dir, max_seq, 1024, muse_slots, 0, 2, Some(peer), None).expect("load TP2");
+        let mut t = MuseGlimmerRunner::load_tp_group(model_dir, max_seq, 2048, muse_slots, 0, 2, Some(peer), None).expect("load TP2");
         t.capture_t1_graph();
         t.capture_t16_block_graph();
         t.capture_batch_graph(16, true);
@@ -1192,7 +1256,7 @@ fn run_serve(
         assert_eq!(tok_p, 13796);
         t
     } else {
-        let mut t = MuseGlimmerRunner::load_with_slots(model_dir, max_seq, 1024, muse_slots).expect("load TP1");
+        let mut t = MuseGlimmerRunner::load_with_slots(model_dir, max_seq, 2048, muse_slots).expect("load TP1");
         t.capture_t1_graph();
         t.capture_t16_block_graph();
         t.capture_t16_tree_graph();
@@ -1200,7 +1264,7 @@ fn run_serve(
         t
     };
 
-    let mut d = DFlash2Runner::load_with_slots(draft_dir, max_seq, 1024, muse_slots).expect("load dflash2");
+    let mut d = DFlash2Runner::load_with_slots(draft_dir, max_seq, 2048, muse_slots).expect("load dflash2");
     let lm = if tp_size >= 2 {
         Some(Nvfp4Linear::load(&SafetensorsStore::open(model_dir).unwrap(), "lm_head").expect("load full lm_head"))
     } else {

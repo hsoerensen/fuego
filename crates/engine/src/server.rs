@@ -5,7 +5,7 @@
 //! - OpenAI function `tools` prompt injection + `tool_calls` response parsing
 
 use crate::saguaro::SaguaroClient;
-use crate::{send_batch_ctrl, send_ctrl_target, tp_prefill_slot_with_dflash, TpCtrl};
+use crate::{send_batch_ctrl, send_ctrl_target, tp_prefill_batch_chunks, tp_prefill_slot_with_dflash, TpCtrl};
 use axum::extract::State;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -286,7 +286,7 @@ impl EngineWorker {
                 for step in 0..(max_tokens - 1) {
                     let pos = (prompt.len() + step) as i32;
                     if is_tp {
-                        let mut c = TpCtrl { cmd: 2, count: 1, prefix_len: pos, capture_dflash: 0, tokens: [0; 1024] };
+                        let mut c = TpCtrl::new(2, 1, pos, 0);
                         c.tokens[0] = cur;
                         send_ctrl_target(&mut self.target, &c);
                     }
@@ -496,7 +496,7 @@ impl EngineWorker {
                 while out.len() < max_tokens && kv_len + 16 < self.target.max_seq {
                     let tv0 = Instant::now();
                     if is_tp {
-                        let mut c = TpCtrl { cmd: 3, count: blk.len() as u32, prefix_len: kv_len as i32, capture_dflash: 1, tokens: [0; 1024] };
+                        let mut c = TpCtrl::new(3, blk.len() as u32, kv_len as i32, 1);
                         c.tokens[..blk.len()].copy_from_slice(&blk);
                         send_ctrl_target(&mut self.target, &c);
                     }
@@ -666,7 +666,7 @@ impl EngineWorker {
 
                 let tv0 = Instant::now();
                 if is_tp {
-                    let mut c = TpCtrl { cmd: 3, count: blk.len() as u32, prefix_len: kv_len as i32, capture_dflash: 1, tokens: [0; 1024] };
+                    let mut c = TpCtrl::new(3, blk.len() as u32, kv_len as i32, 1);
                     c.tokens[..blk.len()].copy_from_slice(&blk);
                     send_ctrl_target(&mut self.target, &c);
                 }
@@ -1266,19 +1266,42 @@ impl ActiveSeq {
     }
 }
 
+struct PrefillingSeq {
+    slot_id: usize,
+    priority: AgentPriority,
+    use_spec: bool,
+    prompt: Vec<u32>,
+    cached_prefix: usize,
+    offset: usize,
+    max_tokens: usize,
+    prefill_start: Instant,
+    stream_tx: Option<tokio::sync::mpsc::UnboundedSender<StreamItem>>,
+    reply_tx: Option<tokio::sync::oneshot::Sender<GenerateOut>>,
+}
+
 fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<GenerateJob>) {
     let max_slots = worker.target.n_slots.min(16);
+    // 1024-token chunks keep [1024, 6656] BF16 (13.6 MB) resident inside GB10's 24 MB L2 cache!
+    let chunk_budget: usize = std::env::var("FUEGO_MUSE_PREFILL_CHUNK")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1024)
+        .clamp(64, worker.target.max_t);
+    let interleave_prefill = std::env::var("FUEGO_MUSE_INTERLEAVE_PREFILL")
+        .map(|v| v == "1")
+        .unwrap_or(false);
     let mut pending: VecDeque<GenerateJob> = VecDeque::new();
+    let mut prefilling: Vec<PrefillingSeq> = Vec::new();
     let mut active: Vec<ActiveSeq> = Vec::new();
     let mut slot_busy = vec![false; max_slots];
 
     loop {
-        if active.is_empty() && pending.is_empty() {
+        if active.is_empty() && prefilling.is_empty() && pending.is_empty() {
             match rx.recv() {
                 Ok(job) => pending.push_back(job),
                 Err(_) => break,
             }
-            // Coalesce burst arrivals within 2 ms so simultaneous C=4..8 agent calls batch immediately!
+            // Coalesce burst arrivals within 2 ms so simultaneous C=2..16 agent calls batch immediately!
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
         while let Ok(job) = rx.try_recv() {
@@ -1286,7 +1309,7 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
         }
 
         // Fast single-request path (preserves Saguaro, UniVer sampled tree, exact FIFO mode, and 0-overhead C=1!)
-        if active.is_empty() && pending.len() == 1 {
+        if active.is_empty() && prefilling.is_empty() && pending.len() == 1 {
             let front = pending.front().unwrap();
             let wants_single = front.fifo_only
                 || worker.saguaro.is_some()
@@ -1310,7 +1333,7 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
                 continue;
             }
         }
-        if active.is_empty() && pending.front().map(|j| j.fifo_only).unwrap_or(false) {
+        if active.is_empty() && prefilling.is_empty() && pending.front().map(|j| j.fifo_only).unwrap_or(false) {
             let job = pending.pop_front().unwrap();
             let out = worker.generate(
                 &job.prompt_ids,
@@ -1328,7 +1351,7 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
         }
 
         // Admit pending jobs into free KV slots, prioritizing Critical/High requests first!
-        if !pending.is_empty() && active.len() < max_slots {
+        if !pending.is_empty() && (active.len() + prefilling.len()) < max_slots {
             let mut v: Vec<GenerateJob> = pending.drain(..).collect();
             v.sort_by(|a, b| b.priority.cmp(&a.priority));
             for job in v {
@@ -1338,14 +1361,12 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
                         .prompt_ids
                         .len()
                         .min(worker.target.max_seq.saturating_sub(job.max_tokens + 32));
-                    let prompt = &job.prompt_ids[..prompt_len];
-                    let reuse_len = if slot_id == 0 && active.is_empty() {
-                        worker.compute_prefix_reuse(prompt)
+                    let prompt = job.prompt_ids[..prompt_len].to_vec();
+                    let reuse_len = if slot_id == 0 && active.is_empty() && prefilling.is_empty() {
+                        worker.compute_prefix_reuse(&prompt)
                     } else {
                         0
                     };
-                    let suffix = &prompt[reuse_len..];
-                    let tp0 = Instant::now();
                     let drafter = worker.drafter.as_mut().unwrap();
                     if reuse_len == 0 {
                         drafter.reset_slot(slot_id);
@@ -1355,28 +1376,125 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
                             drafter.ctx_len = reuse_len;
                         }
                     }
-                    let first_tok = tp_prefill_slot_with_dflash(
-                        &mut worker.target,
-                        slot_id,
-                        suffix,
-                        reuse_len,
-                        2048,
-                        Some(|d_feats: *const std::ffi::c_void, t: usize, kv_off: usize, st: fuego_kernels::CudaStream| {
-                            drafter.ingest_context_slot(slot_id, d_feats, t, 0, t, kv_off, st);
-                        }),
-                    );
-                    let prefill_ms = tp0.elapsed().as_secs_f64() * 1000.0;
-                    let mut seq = ActiveSeq {
+                    prefilling.push(PrefillingSeq {
                         slot_id,
                         priority: job.priority,
                         use_spec: job.use_spec,
-                        prompt_len: prompt.len(),
+                        prompt,
                         cached_prefix: reuse_len,
+                        offset: reuse_len,
                         max_tokens: job.max_tokens,
-                        kv_len: prompt.len(),
+                        prefill_start: Instant::now(),
+                        stream_tx: job.stream_tx,
+                        reply_tx: job.reply_tx,
+                    });
+                } else {
+                    pending.push_back(job);
+                }
+            }
+        }
+
+        // Batched Chunked Prefill: pack up to `chunk_budget` (1024) tokens across pending prefills in ONE forward pass!
+        // Every non-last segment is 8-aligned so every 8-token Flash-GQA TC CTA stays 100% single-sequence.
+        // By default drains admitted prefills before batched decode to minimize burst TTFT (set FUEGO_MUSE_INTERLEAVE_PREFILL=1
+        // to interleave 1 decode step per prefill chunk).
+        while !prefilling.is_empty() {
+            let mut budget_left = chunk_budget;
+            let mut aligned_plan: Vec<(usize, usize, usize, usize, bool)> = Vec::new();
+            let mut tail_plan: Option<(usize, usize, usize, usize, bool)> = None;
+            for (pi, p) in prefilling.iter().enumerate() {
+                if budget_left == 0 {
+                    break;
+                }
+                let rem = p.prompt.len() - p.offset;
+                if rem == 0 {
+                    continue;
+                }
+                if rem <= budget_left {
+                    if rem % 8 == 0 {
+                        aligned_plan.push((pi, p.slot_id, p.offset, rem, true));
+                        budget_left -= rem;
+                    } else if tail_plan.is_none() {
+                        tail_plan = Some((pi, p.slot_id, p.offset, rem, true));
+                        budget_left -= rem;
+                    } else {
+                        let take = (rem & !7).min(budget_left & !7);
+                        if take > 0 {
+                            aligned_plan.push((pi, p.slot_id, p.offset, take, false));
+                            budget_left -= take;
+                        }
+                    }
+                } else {
+                    let take = budget_left & !7;
+                    if take > 0 {
+                        aligned_plan.push((pi, p.slot_id, p.offset, take, false));
+                    }
+                    break;
+                }
+            }
+            if let Some(tp) = tail_plan {
+                aligned_plan.push(tp);
+            }
+            if !aligned_plan.is_empty() {
+                let total_t: usize = aligned_plan.iter().map(|x| x.3).sum();
+                let mut batch_tokens = Vec::with_capacity(total_t);
+                let mut segs = Vec::with_capacity(aligned_plan.len());
+                let mut df_items: Vec<(usize, usize, usize, usize)> = Vec::new();
+                let mut cur_tok_off = 0usize;
+                for &(pi, slot_id, start_pos, len, want_tok) in &aligned_plan {
+                    let p = &prefilling[pi];
+                    batch_tokens.extend_from_slice(&p.prompt[start_pos..start_pos + len]);
+                    segs.push((slot_id, start_pos, len, want_tok));
+                    let df_start = p.prompt.len().saturating_sub(2048);
+                    let ov_start = start_pos.max(df_start);
+                    let ov_end = start_pos + len;
+                    if ov_end > ov_start {
+                        df_items.push((slot_id, cur_tok_off + (ov_start - start_pos), ov_end - ov_start, ov_start));
+                    }
+                    cur_tok_off += len;
+                }
+                let any_dflash = !df_items.is_empty();
+                let drafter = worker.drafter.as_mut().unwrap();
+                let first_toks = tp_prefill_batch_chunks(
+                    &mut worker.target,
+                    &batch_tokens,
+                    &segs,
+                    any_dflash,
+                    if any_dflash {
+                        Some(|d_feats: *const std::ffi::c_void, tot_t: usize, st: fuego_kernels::CudaStream| {
+                            for &(slot_id, tok_off, n_new, kv_start) in &df_items {
+                                drafter.ingest_context_slot(slot_id, d_feats, tot_t, tok_off, n_new, kv_start, st);
+                            }
+                        })
+                    } else {
+                        None
+                    },
+                );
+                let mut tok_cursor = 0usize;
+                let mut finished_pis: Vec<(usize, u32)> = Vec::new();
+                for &(pi, _slot_id, _start_pos, len, want_tok) in &aligned_plan {
+                    prefilling[pi].offset += len;
+                    if want_tok {
+                        finished_pis.push((pi, first_toks[tok_cursor]));
+                        tok_cursor += 1;
+                    }
+                }
+                finished_pis.sort_by(|a, b| b.0.cmp(&a.0));
+                for (pi, first_tok) in finished_pis {
+                    let p = prefilling.remove(pi);
+                    let prefill_ms = p.prefill_start.elapsed().as_secs_f64() * 1000.0;
+                    let prompt_len = p.prompt.len();
+                    let mut seq = ActiveSeq {
+                        slot_id: p.slot_id,
+                        priority: p.priority,
+                        use_spec: p.use_spec,
+                        prompt_len,
+                        cached_prefix: p.cached_prefix,
+                        max_tokens: p.max_tokens,
+                        kv_len: prompt_len,
                         cur_tok: first_tok,
-                        out_ids: Vec::with_capacity(job.max_tokens),
-                        committed_seq: prompt.to_vec(),
+                        out_ids: Vec::with_capacity(p.max_tokens),
+                        committed_seq: p.prompt,
                         prefill_ms,
                         decode_start: Instant::now(),
                         rounds: 0,
@@ -1386,8 +1504,8 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
                         waited_steps: 0,
                         finish_reason: "length".to_string(),
                         done: false,
-                        stream_tx: job.stream_tx,
-                        reply_tx: job.reply_tx,
+                        stream_tx: p.stream_tx,
+                        reply_tx: p.reply_tx,
                     };
                     if EngineWorker::is_eos(first_tok) {
                         seq.finish_reason = "stop".to_string();
@@ -1400,14 +1518,15 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
                         }
                     }
                     if seq.done {
-                        slot_busy[slot_id] = false;
+                        slot_busy[seq.slot_id] = false;
                         seq.finish(&format!("tp{}-specsched", worker.target.tp_size));
                     } else {
                         active.push(seq);
                     }
-                } else {
-                    pending.push_back(job);
                 }
+            }
+            if interleave_prefill && !active.is_empty() {
+                break;
             }
         }
 
@@ -1435,13 +1554,7 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
 
             let tv0 = Instant::now();
             if worker.target.tp_size >= 2 {
-                let mut c = TpCtrl {
-                    cmd: 3,
-                    count: blk.len() as u32,
-                    prefix_len: seq.kv_len as i32,
-                    capture_dflash: 1,
-                    tokens: [0; 1024],
-                };
+                let mut c = TpCtrl::new(3, blk.len() as u32, seq.kv_len as i32, 1);
                 c.tokens[..blk.len()].copy_from_slice(&blk);
                 send_ctrl_target(&mut worker.target, &c);
             }
