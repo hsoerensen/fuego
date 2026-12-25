@@ -5667,7 +5667,7 @@ impl DeepSeekV41Runner {
         self.greedy_head_at(t - 1)
     }
 
-    fn extract_local_topk(logits: &[f32], vocab_start: usize, k: usize) -> Vec<(u32, f32)> {
+    pub fn extract_local_topk(logits: &[f32], vocab_start: usize, k: usize) -> Vec<(u32, f32)> {
         let mut top: Vec<(u32, f32)> = Vec::with_capacity(k + 1);
         let mut min_val = f32::NEG_INFINITY;
         let mut min_idx = 0usize;

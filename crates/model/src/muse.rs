@@ -1867,6 +1867,123 @@ impl MuseGlimmerRunner {
         full
     }
 
+    fn allgather_pairs_tp(&mut self, local: &[(u32, f32)]) -> Vec<(u32, f32)> {
+        if self.tp_size <= 1 {
+            return local.to_vec();
+        }
+        if self.tp_size == 2 {
+            let n = local.len();
+            let bytes = n * 8;
+            let mut raw = vec![0u8; bytes];
+            for (i, &(id, val)) in local.iter().enumerate() {
+                raw[i * 8..i * 8 + 4].copy_from_slice(&id.to_le_bytes());
+                raw[i * 8 + 4..i * 8 + 8].copy_from_slice(&val.to_le_bytes());
+            }
+            let peer = self.rdma.as_mut().unwrap();
+            unsafe {
+                std::ptr::copy_nonoverlapping(raw.as_ptr(), peer.tx_slot(3) as *mut u8, bytes);
+            }
+            peer.exchange_slot(3, bytes);
+            let mut peer_vec = vec![(0u32, f32::NEG_INFINITY); n];
+            let rx = unsafe { std::slice::from_raw_parts(peer.rx_slot(3) as *const u8, bytes) };
+            for i in 0..n {
+                let id = u32::from_le_bytes([rx[i * 8], rx[i * 8 + 1], rx[i * 8 + 2], rx[i * 8 + 3]]);
+                let val = f32::from_le_bytes([rx[i * 8 + 4], rx[i * 8 + 5], rx[i * 8 + 6], rx[i * 8 + 7]]);
+                peer_vec[i] = (id, val);
+            }
+            let mut out = Vec::with_capacity(2 * n);
+            if self.tp_rank == 0 {
+                out.extend_from_slice(local);
+                out.extend_from_slice(&peer_vec);
+            } else {
+                out.extend_from_slice(&peer_vec);
+                out.extend_from_slice(local);
+            }
+            return out;
+        }
+        let grp = self.rdma_group.as_mut().expect("TP > 2 requires RdmaGroup");
+        grp.allgather_topk_batch_f32(local, 3)
+    }
+
+    /// Compute exact full-vocabulary `top_p` nucleus probabilities for the `t` rows currently
+    /// sitting in `self.d_logits_f32` (after prefill, decode_step_greedy, or verify_block_greedy).
+    /// Works identically across TP1, TP2, and TP4 with exact `Z_full` and automatic full-vocab fallback.
+    pub fn sample_nucleus_from_last_logits(
+        &mut self,
+        t: usize,
+        temperature: f32,
+        top_p: f32,
+    ) -> Vec<Vec<(u32, f64)>> {
+        let vl = self.vocab_local;
+        let vstart = self.vocab_offset;
+        let world = self.tp_size.max(1);
+        let temp = (temperature.max(1e-4)) as f64;
+        let k = 64usize.min(vl);
+        let stride = k + 2;
+
+        let mut host_logits = vec![0.0f32; t * vl];
+        unsafe {
+            spark_cuda_memcpy_d2h_async(
+                host_logits.as_mut_ptr() as *mut c_void,
+                self.d_logits_f32.ptr,
+                t * vl * 4,
+                self.stream,
+            );
+            assert_eq!(spark_cuda_stream_sync(self.stream), 0);
+        }
+
+        let mut local_flat = Vec::with_capacity(t * stride);
+        for pos in 0..t {
+            let row = &host_logits[pos * vl..(pos + 1) * vl];
+            let mut smax = f32::NEG_INFINITY;
+            for &v in row {
+                if v.is_finite() && v > smax {
+                    smax = v;
+                }
+            }
+            let mut ssum = 0.0f64;
+            if smax.is_finite() {
+                let smax64 = smax as f64;
+                for &v in row {
+                    if v.is_finite() {
+                        ssum += ((v as f64 - smax64) / temp).exp();
+                    }
+                }
+            }
+            let top = crate::deepseek_v41::DeepSeekV41Runner::extract_local_topk(row, vstart, k);
+            local_flat.extend_from_slice(&top);
+            local_flat.push((u32::MAX, smax));
+            local_flat.push((u32::MAX - 1, ssum as f32));
+        }
+
+        let gathered = self.allgather_pairs_tp(&local_flat);
+        let mut results: Vec<Vec<(u32, f64)>> = Vec::with_capacity(t);
+        let mut fallback_positions: Vec<usize> = Vec::new();
+        for pos in 0..t {
+            if let Some(kept) = crate::deepseek_v41::DeepSeekV41Runner::try_nucleus_from_shard_summaries(
+                &gathered, world, t, pos, k, vl, temperature, top_p,
+            ) {
+                results.push(kept);
+            } else {
+                fallback_positions.push(pos);
+                results.push(Vec::new());
+            }
+        }
+        for pos in fallback_positions {
+            let row = &host_logits[pos * vl..(pos + 1) * vl];
+            let local_all: Vec<(u32, f32)> = row
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| ((vstart + i) as u32, v))
+                .collect();
+            let all_cands = self.allgather_pairs_tp(&local_all);
+            results[pos] = crate::deepseek_v41::DeepSeekV41Runner::exact_nucleus_from_full_logits(
+                &all_cands, temperature, top_p,
+            );
+        }
+        results
+    }
+
     pub fn prefill_from(&mut self, prompt_ids: &[u32], start_pos: usize, capture_dflash: bool) -> (u32, Vec<f32>) {
         let win = if capture_dflash { self.max_t } else { 0 };
         self.prefill_slot_with_dflash::<fn(*const c_void, usize, usize, CudaStream)>(0, prompt_ids, start_pos, win, true, None)

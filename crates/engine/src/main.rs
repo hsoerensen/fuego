@@ -464,6 +464,11 @@ fn run_tp2(
                         &ctrl.tokens[..n_tok], &segs, false, None,
                     );
                 }
+                6 => {
+                    let temp = f32::from_bits(ctrl.tokens[0]);
+                    let top_p = f32::from_bits(ctrl.tokens[1]);
+                    let _ = target.sample_nucleus_from_last_logits(ctrl.count as usize, temp, top_p);
+                }
                 99 => break,
                 _ => panic!("unknown TP2 cmd {}", ctrl.cmd),
             }
@@ -917,6 +922,11 @@ fn run_tp3(model_dir: &str, draft_dir: &str, rank: usize, prompt: &[u32], n_gen:
                         &ctrl.tokens[..n_tok], &segs, false, None,
                     );
                 }
+                6 => {
+                    let temp = f32::from_bits(ctrl.tokens[0]);
+                    let top_p = f32::from_bits(ctrl.tokens[1]);
+                    let _ = target.sample_nucleus_from_last_logits(ctrl.count as usize, temp, top_p);
+                }
                 99 => break,
                 _ => panic!("unknown TP3 cmd {}", ctrl.cmd),
             }
@@ -1108,6 +1118,11 @@ fn run_tp4(model_dir: &str, draft_dir: &str, rank: usize, prompt: &[u32], n_gen:
                     let _ = target.prefill_batch_chunks::<fn(*const std::ffi::c_void, usize, fuego_kernels::CudaStream)>(
                         &ctrl.tokens[..n_tok], &segs, false, None,
                     );
+                }
+                6 => {
+                    let temp = f32::from_bits(ctrl.tokens[0]);
+                    let top_p = f32::from_bits(ctrl.tokens[1]);
+                    let _ = target.sample_nucleus_from_last_logits(ctrl.count as usize, temp, top_p);
                 }
                 99 => break,
                 _ => panic!("unknown TP4 cmd {}", ctrl.cmd),

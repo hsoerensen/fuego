@@ -16,7 +16,6 @@ use serde::{Deserialize, Serialize};
 use fuego_model::dflash2::DFlash2Runner;
 use fuego_model::muse::{MuseGlimmerRunner, Nvfp4Linear};
 use fuego_spec::scheduler::{plan_spec_step, ActiveSeqMeta, AgentPriority};
-use fuego_spec::DraftTree;
 use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::sync::mpsc;
@@ -242,11 +241,84 @@ pub struct GenerateJob {
     pub prompt_ids: Vec<u32>,
     pub max_tokens: usize,
     pub temperature: f32,
+    pub top_p: f32,
+    pub seed: Option<u64>,
     pub use_spec: bool,
     pub priority: AgentPriority,
     pub fifo_only: bool,
     pub stream_tx: Option<tokio::sync::mpsc::UnboundedSender<StreamItem>>,
     pub reply_tx: Option<tokio::sync::oneshot::Sender<GenerateOut>>,
+}
+
+struct MuseSampleRng {
+    state: u64,
+}
+
+impl MuseSampleRng {
+    fn new(seed: u64) -> Self {
+        let mut s = seed ^ 0x9e3779b97f4a7c15;
+        if s == 0 {
+            s = 0xdeadbeefcafebabe;
+        }
+        Self { state: s }
+    }
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.state = x;
+        x
+    }
+    fn next_f64(&mut self) -> f64 {
+        ((self.next_u64() >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+    }
+}
+
+fn muse_sample_from_probs(probs: &[(u32, f64)], rng: &mut MuseSampleRng) -> u32 {
+    if probs.is_empty() {
+        return EOS_EOT;
+    }
+    let u = rng.next_f64();
+    let mut acc = 0.0f64;
+    for &(id, p) in probs {
+        acc += p;
+        if u < acc {
+            return id;
+        }
+    }
+    probs.last().unwrap().0
+}
+
+/// Exact lossless speculative rejection sampling for a deterministic draft token `draft_tok`
+/// against exact full-vocabulary nucleus distribution `probs` (Leviathan et al.).
+fn muse_verify_sampled_candidate(
+    probs: &[(u32, f64)],
+    draft_tok: u32,
+    rng: &mut MuseSampleRng,
+) -> (bool, u32) {
+    let p_draft = probs.iter().find(|&&(id, _)| id == draft_tok).map(|&(_, p)| p).unwrap_or(0.0);
+    if rng.next_f64() < p_draft {
+        return (true, draft_tok);
+    }
+    let rem = 1.0 - p_draft;
+    if rem <= 1e-12 {
+        return (true, draft_tok);
+    }
+    let u = rng.next_f64() * rem;
+    let mut acc = 0.0f64;
+    let mut fallback = probs.first().map(|&(id, _)| id).unwrap_or(EOS_EOT);
+    for &(id, p) in probs {
+        if id == draft_tok {
+            continue;
+        }
+        fallback = id;
+        acc += p;
+        if u < acc {
+            return (false, id);
+        }
+    }
+    (false, fallback)
 }
 
 pub struct GenerateOut {
@@ -291,17 +363,40 @@ impl EngineWorker {
         }
     }
 
+    fn sample_nucleus_tp(&mut self, t: usize, temperature: f32, top_p: f32) -> Vec<Vec<(u32, f64)>> {
+        if self.target.tp_size >= 2 {
+            let mut c = TpCtrl::new(6, t as u32, 0, 0);
+            c.tokens[0] = temperature.to_bits();
+            c.tokens[1] = top_p.to_bits();
+            send_ctrl_target(&mut self.target, &c);
+        }
+        self.target.sample_nucleus_from_last_logits(t, temperature, top_p)
+    }
+
     pub fn generate(
         &mut self,
         prompt_ids: &[u32],
         max_tokens: usize,
         temperature: f32,
+        top_p: f32,
+        seed: Option<u64>,
         use_spec: bool,
         stream_tx: &Option<tokio::sync::mpsc::UnboundedSender<StreamItem>>,
     ) -> GenerateOut {
         let prompt_len = prompt_ids.len().min(self.target.max_seq.saturating_sub(max_tokens + 32));
         let prompt = &prompt_ids[..prompt_len];
         let is_tp = self.target.tp_size >= 2;
+        let is_sampled = temperature > 1e-4;
+        let eff_top_p = if top_p.is_finite() { top_p.clamp(1e-4, 1.0) } else { 1.0 };
+        let mut rng = if let Some(s) = seed {
+            MuseSampleRng::new(s)
+        } else {
+            self.rng_state = self
+                .rng_state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            MuseSampleRng::new(self.rng_state)
+        };
 
         // Multi-turn prefix KV cache reuse (disabled for plain AR parity checks so cold prefill matches exactly).
         let reuse_len = if use_spec && max_tokens > 1 {
@@ -311,12 +406,16 @@ impl EngineWorker {
         };
         let suffix = &prompt[reuse_len..];
 
-        // 1. Plain AR path
-        if !use_spec || max_tokens <= 1 {
+        // 1. Plain AR path (supports greedy AND exact full-vocab top_p sampling across TP1/TP2/TP4)
+        if !use_spec || max_tokens <= 1 || self.drafter.is_none() {
             let tp0 = Instant::now();
             let mut cur = tp_prefill_slot_with_dflash::<fn(*const std::ffi::c_void, usize, usize, fuego_kernels::CudaStream)>(
                 &mut self.target, 0, suffix, reuse_len, 0, None,
             );
+            if is_sampled {
+                let probs = self.sample_nucleus_tp(1, temperature, eff_top_p);
+                cur = muse_sample_from_probs(&probs[0], &mut rng);
+            }
             let prefill_ms = tp0.elapsed().as_secs_f64() * 1000.0;
 
             let td0 = Instant::now();
@@ -335,6 +434,10 @@ impl EngineWorker {
                         send_ctrl_target(&mut self.target, &c);
                     }
                     cur = self.target.decode_step_greedy(cur, pos);
+                    if is_sampled {
+                        let probs = self.sample_nucleus_tp(1, temperature, eff_top_p);
+                        cur = muse_sample_from_probs(&probs[0], &mut rng);
+                    }
                     if Self::is_eos(cur) {
                         finish_reason = "stop".to_string();
                         break;
@@ -368,20 +471,27 @@ impl EngineWorker {
             };
         }
 
-        // 2. Sampled UniVer lossless tree path (TP1, temperature > 0)
-        if !is_tp && temperature > 1e-4 && self.drafter.is_some() {
+        // 2. Exact full-vocabulary lossless speculative rejection sampling (TP1, TP2, TP3, TP4; temperature > 0)
+        if is_sampled && self.drafter.is_some() {
             let tp0 = Instant::now();
-            let (first_tok, _) = self.target.prefill_from(suffix, reuse_len, true);
-            let prefill_ms = tp0.elapsed().as_secs_f64() * 1000.0;
             let drafter = self.drafter.as_mut().unwrap();
             if reuse_len == 0 {
                 drafter.reset();
             } else {
                 drafter.ctx_len = reuse_len;
             }
-            drafter.ingest_context(self.target.d_dflash_feats.ptr, suffix.len(), suffix.len(), reuse_len, self.target.stream);
+            let _greedy_first = tp_prefill_slot_with_dflash(
+                &mut self.target, 0, suffix, reuse_len, 2048,
+                Some(|d_feats: *const std::ffi::c_void, t: usize, kv_off: usize, st: fuego_kernels::CudaStream| {
+                    drafter.ingest_context(d_feats, t, t, kv_off, st);
+                }),
+            );
+            let first_probs = self.sample_nucleus_tp(1, temperature, eff_top_p);
+            let first_tok = muse_sample_from_probs(&first_probs[0], &mut rng);
+            let prefill_ms = tp0.elapsed().as_secs_f64() * 1000.0;
 
             let mut out = Vec::with_capacity(max_tokens);
+            let mut committed_seq = prompt.to_vec();
             let mut finish_reason = "length".to_string();
             let td0 = Instant::now();
             let mut rounds = 0usize;
@@ -396,59 +506,81 @@ impl EngineWorker {
                 Self::emit_tok(stream_tx, first_tok);
                 let mut cur_tok = first_tok;
                 let mut kv_len = prompt.len();
-                let mut rng_state = self.rng_state;
-                let mut rng_u01 = || -> f64 {
-                    rng_state = rng_state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-                    ((rng_state >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
-                };
                 while out.len() < max_tokens && kv_len + 16 < self.target.max_seq {
                     let t0 = Instant::now();
-                    let (blk, _u, ids) = self.drafter.as_ref().unwrap().draft_block_from_target(&self.target, cur_tok, kv_len, false);
+                    let lm = self.full_lm_head.as_ref().unwrap_or(&self.target.lm_head);
+                    let (blk, _, _) = self.drafter.as_ref().unwrap().draft_block(
+                        &self.target.embed,
+                        lm,
+                        self.target.cfg.output_multiplier,
+                        self.target.cfg.final_logit_softcap,
+                        self.target.stream,
+                        cur_tok,
+                        kv_len,
+                        false,
+                    );
                     draft_ms += t0.elapsed().as_secs_f64() * 1000.0;
 
-                    let mut tokens = Vec::with_capacity(16);
-                    let mut parents: Vec<Option<usize>> = Vec::with_capacity(16);
-                    tokens.push(blk[0]);
-                    parents.push(None);
-                    for d in 1..=11 {
-                        tokens.push(blk[d]);
-                        parents.push(Some(d - 1));
+                    let tv0 = Instant::now();
+                    if is_tp {
+                        let mut c = TpCtrl::new(3, blk.len() as u32, kv_len as i32, 1);
+                        c.tokens[..blk.len()].copy_from_slice(&blk);
+                        send_ctrl_target(&mut self.target, &c);
                     }
-                    for d in 1..=4 {
-                        tokens.push(ids[d][1]);
-                        parents.push(Some(d - 1));
-                    }
-                    let tree = DraftTree { tokens, parents };
-                    let t1 = Instant::now();
-                    let (res, path) = self.target.verify_tree_univer(&tree, kv_len as i32, temperature, &mut rng_u01);
-                    verify_ms += t1.elapsed().as_secs_f64() * 1000.0;
+                    let _ = self.target.verify_block_greedy(&blk, kv_len as i32, true);
+                    let probs_all = self.sample_nucleus_tp(blk.len(), temperature, eff_top_p);
+                    verify_ms += tv0.elapsed().as_secs_f64() * 1000.0;
 
-                    let n_commit = path.len();
-                    let contig = path.iter().enumerate().take_while(|&(i, &n)| i == n).count().max(1);
-                    self.drafter.as_mut().unwrap().ingest_context(self.target.d_dflash_feats.ptr, 16, contig, kv_len, self.target.stream);
+                    let mut n_match = 0usize;
+                    let mut next_tok = EOS_EOT;
+                    let mut rejected = false;
+                    for i in 0..(blk.len() - 1) {
+                        let (acc, tok) = muse_verify_sampled_candidate(&probs_all[i], blk[i + 1], &mut rng);
+                        if acc {
+                            n_match += 1;
+                        } else {
+                            next_tok = tok;
+                            rejected = true;
+                            break;
+                        }
+                    }
+                    if !rejected {
+                        next_tok = muse_sample_from_probs(&probs_all[blk.len() - 1], &mut rng);
+                    }
+                    let n_commit = n_match + 1;
+                    self.drafter.as_mut().unwrap().ingest_context(
+                        self.target.d_dflash_feats.ptr,
+                        blk.len(),
+                        n_commit,
+                        kv_len,
+                        self.target.stream,
+                    );
+                    for i in 0..n_commit {
+                        committed_seq.push(blk[i]);
+                    }
 
                     let mut stopped = false;
-                    for &tok in &res.accepted_tokens {
-                        if Self::is_eos(tok) {
+                    for i in 1..=n_match {
+                        if Self::is_eos(blk[i]) {
                             finish_reason = "stop".to_string();
                             stopped = true;
                             break;
                         }
                         if out.len() < max_tokens {
-                            out.push(tok);
-                            Self::emit_tok(stream_tx, tok);
+                            out.push(blk[i]);
+                            Self::emit_tok(stream_tx, blk[i]);
                         }
                     }
                     if !stopped {
-                        if Self::is_eos(res.bonus_token) {
+                        if Self::is_eos(next_tok) {
                             finish_reason = "stop".to_string();
                             stopped = true;
                         } else if out.len() < max_tokens {
-                            out.push(res.bonus_token);
-                            Self::emit_tok(stream_tx, res.bonus_token);
+                            out.push(next_tok);
+                            Self::emit_tok(stream_tx, next_tok);
                         }
                     }
-                    cur_tok = res.bonus_token;
+                    cur_tok = next_tok;
                     kv_len += n_commit;
                     rounds += 1;
                     total_acc += n_commit;
@@ -456,9 +588,8 @@ impl EngineWorker {
                         break;
                     }
                 }
-                self.rng_state = rng_state;
             }
-            self.cached_tokens.clear();
+            self.cached_tokens = committed_seq;
             let decode_ms = td0.elapsed().as_secs_f64() * 1000.0;
             let tps = if decode_ms > 0.0 { out.len() as f64 / (decode_ms / 1000.0) } else { 0.0 };
             return GenerateOut {
@@ -475,7 +606,7 @@ impl EngineWorker {
                     verify_ms_avg: if rounds > 0 { verify_ms / rounds as f64 } else { 0.0 },
                     saguaro_hits: 0,
                     saguaro_misses: 0,
-                    mode: "tp1-univer-tree".into(),
+                    mode: format!("tp{}-dflash2", self.target.tp_size),
                 },
                 token_ids: out,
                 finish_reason,
@@ -1227,6 +1358,8 @@ async fn handle_chat(State(st): State<AppState>, Json(req): Json<ChatCompletionR
                 prompt_ids,
                 max_tokens: effective_max_tokens,
                 temperature: req.temperature,
+                top_p: req.top_p,
+                seed: req.seed,
                 use_spec: req.use_spec,
                 priority,
                 fifo_only,
@@ -1299,6 +1432,8 @@ async fn handle_chat(State(st): State<AppState>, Json(req): Json<ChatCompletionR
             prompt_ids,
             max_tokens: effective_max_tokens,
             temperature: req.temperature,
+            top_p: req.top_p,
+            seed: req.seed,
             use_spec: req.use_spec,
             priority,
             fifo_only,
@@ -1368,6 +1503,8 @@ async fn handle_completions(State(st): State<AppState>, Json(req): Json<Completi
                 prompt_ids,
                 max_tokens: req.max_tokens,
                 temperature: req.temperature,
+                top_p: req.top_p,
+                seed: req.seed,
                 use_spec: req.use_spec,
                 priority,
                 fifo_only,
@@ -1433,6 +1570,8 @@ async fn handle_completions(State(st): State<AppState>, Json(req): Json<Completi
             prompt_ids,
             max_tokens: req.max_tokens,
             temperature: req.temperature,
+            top_p: req.top_p,
+            seed: req.seed,
             use_spec: req.use_spec,
             priority,
             fifo_only,
@@ -1583,6 +1722,8 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
                     &job.prompt_ids,
                     job.max_tokens,
                     job.temperature,
+                    job.top_p,
+                    job.seed,
                     job.use_spec,
                     &job.stream_tx,
                 );
@@ -1594,12 +1735,17 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
                 continue;
             }
         }
-        if active.is_empty() && prefilling.is_empty() && pending.front().map(|j| j.fifo_only).unwrap_or(false) {
+        if active.is_empty()
+            && prefilling.is_empty()
+            && pending.front().map(|j| j.fifo_only || j.temperature > 1e-4).unwrap_or(false)
+        {
             let job = pending.pop_front().unwrap();
             let out = worker.generate(
                 &job.prompt_ids,
                 job.max_tokens,
                 job.temperature,
+                job.top_p,
+                job.seed,
                 job.use_spec,
                 &job.stream_tx,
             );
