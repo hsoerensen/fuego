@@ -7,6 +7,7 @@
 use crate::saguaro::SaguaroClient;
 use crate::{send_batch_ctrl, send_ctrl_target, tp_prefill_batch_chunks, tp_prefill_slot_with_dflash, TpCtrl};
 use axum::extract::State;
+use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -25,7 +26,10 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 use tokio_stream::StreamExt;
 
 const EOS_END_OF_TEXT: u32 = 200001;
+const MUSE_EOM: u32 = 200007;
 const EOS_EOT: u32 = 200008;
+const MUSE_START: u32 = 200022;
+const MUSE_MESSAGE: u32 = 200023;
 
 fn deserialize_opt_content<'de, D>(de: D) -> Result<Option<String>, D::Error>
 where
@@ -72,6 +76,8 @@ pub struct ChatCompletionReq {
     pub stream: bool,
     #[serde(default)]
     pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub max_reasoning_tokens: Option<usize>,
     #[serde(default)]
     pub tools: Option<Vec<serde_json::Value>>,
     #[serde(default)]
@@ -123,11 +129,38 @@ pub struct Timings {
     pub mode: String,
 }
 
+#[derive(Serialize, Debug, Clone)]
+pub struct CompletionTokensDetails {
+    pub reasoning_tokens: usize,
+}
+
 #[derive(Serialize, Debug)]
 struct Usage {
     prompt_tokens: usize,
     completion_tokens: usize,
     total_tokens: usize,
+    completion_tokens_details: CompletionTokensDetails,
+}
+
+/// Standard OpenAI-compatible HTTP 400 error returned instead of silently truncating prompts.
+pub fn context_overflow_response(
+    max_seq: usize,
+    prompt_tokens: usize,
+    requested_completion: usize,
+) -> Response {
+    let total = prompt_tokens.saturating_add(requested_completion);
+    let body = serde_json::json!({
+        "error": {
+            "message": format!(
+                "This model's maximum context length is {} tokens. However, you requested {} tokens ({} in the prompt, {} in the completion).",
+                max_seq, total, prompt_tokens, requested_completion
+            ),
+            "type": "invalid_request_error",
+            "param": "messages",
+            "code": "context_length_exceeded"
+        }
+    });
+    (StatusCode::BAD_REQUEST, Json(body)).into_response()
 }
 
 #[derive(Serialize, Debug, Clone)]
@@ -749,6 +782,17 @@ struct AppState {
     tokenizer: std::sync::Arc<Tokenizer>,
     tp_size: usize,
     has_saguaro: bool,
+    max_seq: usize,
+}
+
+fn normalize_muse_effort(reasoning_effort: Option<&str>) -> &str {
+    match reasoning_effort.unwrap_or("low") {
+        "none" | "0" => "0",
+        "low" => "256",
+        "medium" => "512",
+        "high" => "1024",
+        other => other,
+    }
 }
 
 fn format_muse_chat(
@@ -756,13 +800,7 @@ fn format_muse_chat(
     reasoning_effort: Option<&str>,
     tools: Option<&[serde_json::Value]>,
 ) -> String {
-    let effort = match reasoning_effort.unwrap_or("low") {
-        "none" | "0" => "0",
-        "low" => "256",
-        "medium" => "512",
-        "high" => "1024",
-        other => other,
-    };
+    let effort = normalize_muse_effort(reasoning_effort);
     let mut s = String::from("<|begin_of_text|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\n");
     let mut rest = messages;
     if let Some(first) = messages.first() {
@@ -816,33 +854,173 @@ fn format_muse_chat(
     s
 }
 
-fn split_reasoning_and_content(raw: &str) -> (Option<String>, String) {
-    if let Some(idx) = raw.rfind(" to=user<|message|>") {
-        let reasoning = raw[..idx]
-            .replace(" to=self<|message|>", "")
-            .replace("<|eom|>", "")
-            .replace("<|start|>assistant", "")
-            .trim()
-            .to_string();
-        let content = raw[idx + " to=user<|message|>".len()..]
-            .replace("<|eot|>", "")
-            .replace("<|end_of_text|>", "")
-            .trim()
-            .to_string();
-        let r = if reasoning.is_empty() { None } else { Some(reasoning) };
-        (r, content)
-    } else {
-        let clean = raw
-            .replace(" to=user<|message|>", "")
-            .replace(" to=self<|message|>", "")
-            .replace("<|start|>assistant", "")
-            .replace("<|eom|>", "")
-            .replace("<|eot|>", "")
-            .replace("<|end_of_text|>", "")
-            .trim()
-            .to_string();
-        (None, clean)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MuseChannel {
+    Header,
+    SelfReason,
+    User,
+    Tool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MuseDelta {
+    None,
+    Reasoning(String),
+    Content(String),
+}
+
+/// Stateful Harmony channel parser shared identically between Muse SSE streaming and non-streaming.
+/// Guarantees reasoning tokens (`to=self`) never leak into visible `content` and accurately tracks
+/// visible vs reasoning token counts.
+struct MuseChannelParser {
+    channel: MuseChannel,
+    header_ids: Vec<u32>,
+    rsn_ids: Vec<u32>,
+    rsn_emitted_bytes: usize,
+    vis_ids: Vec<u32>,
+    vis_emitted_bytes: usize,
+    tool_ids: Vec<u32>,
+    reasoning_tokens: usize,
+    visible_tokens: usize,
+    in_reasoning_block: bool,
+}
+
+impl MuseChannelParser {
+    fn new(started_in_user: bool) -> Self {
+        Self {
+            channel: if started_in_user {
+                MuseChannel::User
+            } else {
+                MuseChannel::Header
+            },
+            header_ids: Vec::new(),
+            rsn_ids: Vec::new(),
+            rsn_emitted_bytes: 0,
+            vis_ids: Vec::new(),
+            vis_emitted_bytes: 0,
+            tool_ids: Vec::new(),
+            reasoning_tokens: 0,
+            visible_tokens: 0,
+            in_reasoning_block: false,
+        }
     }
+
+    fn utf8_delta(decoded: &str, emitted_bytes: &mut usize) -> String {
+        if decoded.ends_with('\u{FFFD}') || decoded.len() <= *emitted_bytes {
+            return String::new();
+        }
+        let mut s = (*emitted_bytes).min(decoded.len());
+        while s > 0 && !decoded.is_char_boundary(s) {
+            s -= 1;
+        }
+        let d = decoded[s..].to_string();
+        *emitted_bytes = decoded.len();
+        d
+    }
+
+    fn push_token<F>(&mut self, id: u32, decode: F) -> MuseDelta
+    where
+        F: Fn(&[u32]) -> String,
+    {
+        if id == EOS_END_OF_TEXT || id == EOS_EOT {
+            return MuseDelta::None;
+        }
+        if id == MUSE_EOM || id == MUSE_START {
+            if self.channel == MuseChannel::SelfReason || self.in_reasoning_block {
+                self.reasoning_tokens += 1;
+            }
+            self.channel = MuseChannel::Header;
+            self.header_ids.clear();
+            return MuseDelta::None;
+        }
+        match self.channel {
+            MuseChannel::Header => {
+                if id == MUSE_MESSAGE {
+                    let hdr = decode(&self.header_ids);
+                    let hdr_trim = hdr.trim();
+                    let hdr_toks = self.header_ids.len() + 1;
+                    self.header_ids.clear();
+                    if hdr_trim.contains("to=user") {
+                        if self.in_reasoning_block {
+                            self.reasoning_tokens += hdr_toks;
+                            self.in_reasoning_block = false;
+                        }
+                        self.channel = MuseChannel::User;
+                    } else if hdr_trim.contains("to=tool") || hdr_trim.contains("to=functions.") {
+                        if self.in_reasoning_block {
+                            self.reasoning_tokens += hdr_toks;
+                            self.in_reasoning_block = false;
+                        }
+                        self.channel = MuseChannel::Tool;
+                    } else {
+                        self.reasoning_tokens += hdr_toks;
+                        self.in_reasoning_block = true;
+                        self.channel = MuseChannel::SelfReason;
+                    }
+                } else {
+                    self.header_ids.push(id);
+                }
+                MuseDelta::None
+            }
+            MuseChannel::SelfReason => {
+                self.reasoning_tokens += 1;
+                self.rsn_ids.push(id);
+                let decoded = decode(&self.rsn_ids);
+                let d = Self::utf8_delta(&decoded, &mut self.rsn_emitted_bytes);
+                if d.is_empty() {
+                    MuseDelta::None
+                } else {
+                    MuseDelta::Reasoning(d)
+                }
+            }
+            MuseChannel::User => {
+                self.visible_tokens += 1;
+                self.vis_ids.push(id);
+                let decoded = decode(&self.vis_ids);
+                let d = Self::utf8_delta(&decoded, &mut self.vis_emitted_bytes);
+                if d.is_empty() {
+                    MuseDelta::None
+                } else {
+                    MuseDelta::Content(d)
+                }
+            }
+            MuseChannel::Tool => {
+                self.visible_tokens += 1;
+                self.tool_ids.push(id);
+                MuseDelta::None
+            }
+        }
+    }
+
+    fn finalize<F>(&self, decode: F) -> (Option<String>, String)
+    where
+        F: Fn(&[u32]) -> String,
+    {
+        let rsn = if self.rsn_ids.is_empty() {
+            None
+        } else {
+            let s = decode(&self.rsn_ids);
+            if s.is_empty() { None } else { Some(s) }
+        };
+        let content = if self.vis_ids.is_empty() {
+            String::new()
+        } else {
+            decode(&self.vis_ids)
+        };
+        (rsn, content)
+    }
+}
+
+fn parse_muse_tokens<F>(token_ids: &[u32], started_in_user: bool, decode: F) -> (Option<String>, String, usize, usize)
+where
+    F: Fn(&[u32]) -> String,
+{
+    let mut parser = MuseChannelParser::new(started_in_user);
+    for &id in token_ids {
+        let _ = parser.push_token(id, &decode);
+    }
+    let (rsn, content) = parser.finalize(&decode);
+    (rsn, content, parser.visible_tokens, parser.reasoning_tokens)
 }
 
 /// Extract OpenAI `tool_calls` from native Muse `<atem:invoke>`, `<tool_call>{...}</tool_call>`,
@@ -955,27 +1133,48 @@ async fn handle_health(State(st): State<AppState>) -> Json<serde_json::Value> {
         "version": "1.0.0",
         "model": "muse-glimmer-1.5-30b-nvfp4",
         "tp_size": st.tp_size,
+        "max_model_len": st.max_seq,
+        "default_reasoning_effort": "low",
+        "supported_reasoning_efforts": ["none", "low", "medium", "high"],
         "saguaro": st.has_saguaro,
-        "features": ["sse_stream", "prefix_kv_cache", "tool_calls", "nvfp4_global_kv", "swa_ring_64k", "specsched_batching"]
+        "features": ["sse_stream", "prefix_kv_cache", "tool_calls", "nvfp4_global_kv", "swa_ring_64k", "specsched_batching", "reasoning_telemetry"]
     }))
 }
 
-async fn handle_models() -> Json<serde_json::Value> {
+async fn handle_models(State(st): State<AppState>) -> Json<serde_json::Value> {
     Json(serde_json::json!({
         "object": "list",
         "data": [{
             "id": "muse-glimmer-1.5-30b-nvfp4",
             "object": "model",
-            "owned_by": "fuego"
+            "owned_by": "fuego",
+            "max_model_len": st.max_seq,
+            "default_reasoning_effort": "low",
+            "supported_reasoning_efforts": ["none", "low", "medium", "high"]
         }]
     }))
 }
 
 async fn handle_chat(State(st): State<AppState>, Json(req): Json<ChatCompletionReq>) -> Response {
     let model_name = req.model.unwrap_or_else(|| "muse-glimmer-1.5-30b-nvfp4".into());
+    let has_tools = req.tools.as_ref().map(|t| !t.is_empty()).unwrap_or(false);
+    let effort = normalize_muse_effort(req.reasoning_effort.as_deref());
+    let started_in_user = effort == "0" && !has_tools;
     let prompt_text = format_muse_chat(&req.messages, req.reasoning_effort.as_deref(), req.tools.as_deref());
     let enc = st.tokenizer.encode(prompt_text, false).expect("tokenize chat");
     let prompt_ids: Vec<u32> = enc.get_ids().to_vec();
+
+    let max_allowed = st.max_seq.saturating_sub(32);
+    if prompt_ids.len().saturating_add(req.max_tokens) > max_allowed {
+        return context_overflow_response(st.max_seq, prompt_ids.len(), req.max_tokens);
+    }
+    let effective_max_tokens = match (req.max_reasoning_tokens, started_in_user) {
+        (Some(rb), false) => req
+            .max_tokens
+            .saturating_add(rb)
+            .min(max_allowed.saturating_sub(prompt_ids.len())),
+        _ => req.max_tokens,
+    };
 
     let priority = req.priority.as_deref().map(AgentPriority::parse_str).unwrap_or(AgentPriority::Normal);
     let fifo_only = req.scheduler.as_deref().map(|s| s.eq_ignore_ascii_case("fifo")).unwrap_or(false);
@@ -985,7 +1184,7 @@ async fn handle_chat(State(st): State<AppState>, Json(req): Json<ChatCompletionR
         st.job_tx
             .send(GenerateJob {
                 prompt_ids,
-                max_tokens: req.max_tokens,
+                max_tokens: effective_max_tokens,
                 temperature: req.temperature,
                 use_spec: req.use_spec,
                 priority,
@@ -996,32 +1195,37 @@ async fn handle_chat(State(st): State<AppState>, Json(req): Json<ChatCompletionR
             .expect("worker alive");
 
         let tok_arc = st.tokenizer.clone();
-        let mut acc_ids: Vec<u32> = Vec::new();
-        let mut emitted_len = 0usize;
-        let stream = UnboundedReceiverStream::new(srx).map(move |item| -> Result<Event, Infallible> {
-            match item {
+        let mut parser = MuseChannelParser::new(started_in_user);
+        let stream = UnboundedReceiverStream::new(srx).filter_map(move |item| {
+            let ev_opt: Option<Result<Event, Infallible>> = match item {
                 StreamItem::Token(id) => {
-                    acc_ids.push(id);
-                    let full = tok_arc.decode(&acc_ids, false).unwrap_or_default();
-                    let (_, clean) = split_reasoning_and_content(&full);
-                    let delta = if clean.len() > emitted_len && clean.is_char_boundary(emitted_len) {
-                        let d = clean[emitted_len..].to_string();
-                        emitted_len = clean.len();
-                        d
-                    } else {
-                        String::new()
-                    };
-                    let chunk = serde_json::json!({
-                        "id": "spark-stream",
-                        "object": "chat.completion.chunk",
-                        "model": model_name,
-                        "choices": [{"index": 0, "delta": {"content": delta}, "finish_reason": serde_json::Value::Null}]
-                    });
-                    Ok(Event::default().data(chunk.to_string()))
+                    let delta = parser.push_token(id, |ids| tok_arc.decode(ids, true).unwrap_or_default());
+                    match delta {
+                        MuseDelta::None => None,
+                        MuseDelta::Reasoning(d) => {
+                            let chunk = serde_json::json!({
+                                "id": "spark-stream",
+                                "object": "chat.completion.chunk",
+                                "model": model_name,
+                                "choices": [{"index": 0, "delta": {"reasoning_content": d}, "finish_reason": serde_json::Value::Null}]
+                            });
+                            Some(Ok(Event::default().data(chunk.to_string())))
+                        }
+                        MuseDelta::Content(d) => {
+                            let chunk = serde_json::json!({
+                                "id": "spark-stream",
+                                "object": "chat.completion.chunk",
+                                "model": model_name,
+                                "choices": [{"index": 0, "delta": {"content": d}, "finish_reason": serde_json::Value::Null}]
+                            });
+                            Some(Ok(Event::default().data(chunk.to_string())))
+                        }
+                    }
                 }
                 StreamItem::Done(out) => {
-                    let c_toks = out.token_ids.len();
                     let p_toks = out.timings.prompt_tokens;
+                    let vis_toks = parser.visible_tokens;
+                    let rsn_toks = parser.reasoning_tokens;
                     let chunk = serde_json::json!({
                         "id": "spark-stream",
                         "object": "chat.completion.chunk",
@@ -1029,14 +1233,18 @@ async fn handle_chat(State(st): State<AppState>, Json(req): Json<ChatCompletionR
                         "choices": [{"index": 0, "delta": {}, "finish_reason": out.finish_reason}],
                         "usage": {
                             "prompt_tokens": p_toks,
-                            "completion_tokens": c_toks,
-                            "total_tokens": p_toks + c_toks
+                            "completion_tokens": vis_toks,
+                            "total_tokens": p_toks + vis_toks + rsn_toks,
+                            "completion_tokens_details": {
+                                "reasoning_tokens": rsn_toks
+                            }
                         },
                         "timings": out.timings
                     });
-                    Ok(Event::default().data(chunk.to_string()))
+                    Some(Ok(Event::default().data(chunk.to_string())))
                 }
-            }
+            };
+            ev_opt
         });
         let done_stream = tokio_stream::once(Ok::<Event, Infallible>(Event::default().data("[DONE]")));
         return Sse::new(stream.chain(done_stream))
@@ -1048,7 +1256,7 @@ async fn handle_chat(State(st): State<AppState>, Json(req): Json<ChatCompletionR
     st.job_tx
         .send(GenerateJob {
             prompt_ids,
-            max_tokens: req.max_tokens,
+            max_tokens: effective_max_tokens,
             temperature: req.temperature,
             use_spec: req.use_spec,
             priority,
@@ -1060,8 +1268,11 @@ async fn handle_chat(State(st): State<AppState>, Json(req): Json<ChatCompletionR
 
     let out = rrx.await.expect("worker reply");
     let raw_text = st.tokenizer.decode(&out.token_ids, false).unwrap_or_default();
-    let (reasoning, content) = split_reasoning_and_content(&raw_text);
-    let tool_calls = if req.tools.as_ref().map(|t| !t.is_empty()).unwrap_or(false) {
+    let (reasoning, content, visible_tokens, reasoning_tokens) =
+        parse_muse_tokens(&out.token_ids, started_in_user, |ids| {
+            st.tokenizer.decode(ids, true).unwrap_or_default()
+        });
+    let tool_calls = if has_tools {
         parse_tool_calls(&raw_text, &content)
     } else {
         None
@@ -1073,8 +1284,9 @@ async fn handle_chat(State(st): State<AppState>, Json(req): Json<ChatCompletionR
     };
     let usage = Usage {
         prompt_tokens: out.timings.prompt_tokens,
-        completion_tokens: out.timings.completion_tokens,
-        total_tokens: out.timings.prompt_tokens + out.timings.completion_tokens,
+        completion_tokens: visible_tokens,
+        total_tokens: out.timings.prompt_tokens + visible_tokens + reasoning_tokens,
+        completion_tokens_details: CompletionTokensDetails { reasoning_tokens },
     };
     Json(ChatCompletionResp {
         id: format!("spark-{}", out.timings.completion_tokens),
@@ -1100,6 +1312,10 @@ async fn handle_completions(State(st): State<AppState>, Json(req): Json<Completi
     let model_name = req.model.unwrap_or_else(|| "muse-glimmer-1.5-30b-nvfp4".into());
     let enc = st.tokenizer.encode(req.prompt, true).expect("tokenize prompt");
     let prompt_ids: Vec<u32> = enc.get_ids().to_vec();
+
+    if prompt_ids.len().saturating_add(req.max_tokens) > st.max_seq.saturating_sub(32) {
+        return context_overflow_response(st.max_seq, prompt_ids.len(), req.max_tokens);
+    }
 
     let priority = req.priority.as_deref().map(AgentPriority::parse_str).unwrap_or(AgentPriority::Normal);
     let fifo_only = req.scheduler.as_deref().map(|s| s.eq_ignore_ascii_case("fifo")).unwrap_or(false);
@@ -1153,7 +1369,10 @@ async fn handle_completions(State(st): State<AppState>, Json(req): Json<Completi
                         "usage": {
                             "prompt_tokens": p_toks,
                             "completion_tokens": c_toks,
-                            "total_tokens": p_toks + c_toks
+                            "total_tokens": p_toks + c_toks,
+                            "completion_tokens_details": {
+                                "reasoning_tokens": 0
+                            }
                         },
                         "timings": out.timings
                     });
@@ -1187,6 +1406,7 @@ async fn handle_completions(State(st): State<AppState>, Json(req): Json<Completi
         prompt_tokens: out.timings.prompt_tokens,
         completion_tokens: out.timings.completion_tokens,
         total_tokens: out.timings.prompt_tokens + out.timings.completion_tokens,
+        completion_tokens_details: CompletionTokensDetails { reasoning_tokens: 0 },
     };
     Json(CompletionResp {
         id: format!("spark-cmpl-{}", out.timings.completion_tokens),
@@ -1971,6 +2191,7 @@ pub fn run_http_server(
     let tokenizer = std::sync::Arc::new(Tokenizer::from_file(tokenizer_path).expect("load tokenizer.json"));
     let tp_size = worker.target.tp_size;
     let has_saguaro = worker.saguaro.is_some();
+    let max_seq = worker.target.max_seq;
 
     let (tx, rx) = mpsc::channel::<GenerateJob>();
     std::thread::spawn(move || {
@@ -1982,6 +2203,7 @@ pub fn run_http_server(
         tokenizer,
         tp_size,
         has_saguaro,
+        max_seq,
     };
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -2004,4 +2226,134 @@ pub fn run_http_server(
         );
         axum::serve(listener, app).await.expect("axum serve");
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mock_decode(ids: &[u32]) -> String {
+        let mut s = String::new();
+        for &id in ids {
+            match id {
+                10 => s.push_str(" to=self"),
+                11 => s.push_str(" to=user"),
+                12 => s.push_str("assistant"),
+                20 => s.push_str("Let me "),
+                21 => s.push_str("think."),
+                30 => s.push_str("Final "),
+                31 => s.push_str("answer!"),
+                40 => s.push('\u{FFFD}'),
+                41 => {
+                    if s.ends_with('\u{FFFD}') {
+                        s.pop();
+                        s.push('é');
+                    } else {
+                        s.push('x');
+                    }
+                }
+                _ => {}
+            }
+        }
+        s
+    }
+
+    #[test]
+    fn muse_stream_and_nonstream_match_thinking_on() {
+        let toks = vec![
+            10, MUSE_MESSAGE, 20, 21, MUSE_EOM, MUSE_START, 12, 11, MUSE_MESSAGE, 30, 31, EOS_EOT,
+        ];
+        let mut stream_p = MuseChannelParser::new(false);
+        let mut streamed_rsn = String::new();
+        let mut streamed_vis = String::new();
+        for &t in &toks {
+            match stream_p.push_token(t, mock_decode) {
+                MuseDelta::Reasoning(d) => streamed_rsn.push_str(&d),
+                MuseDelta::Content(d) => streamed_vis.push_str(&d),
+                MuseDelta::None => {}
+            }
+        }
+        let (batch_rsn, batch_vis, vis_n, rsn_n) = parse_muse_tokens(&toks, false, mock_decode);
+        assert_eq!(streamed_rsn, "Let me think.");
+        assert_eq!(streamed_vis, "Final answer!");
+        assert_eq!(batch_rsn.as_deref(), Some("Let me think."));
+        assert_eq!(batch_vis, "Final answer!");
+        assert_eq!(stream_p.visible_tokens, vis_n);
+        assert_eq!(stream_p.reasoning_tokens, rsn_n);
+        assert_eq!(vis_n, 2);
+        assert!(rsn_n > 0);
+    }
+
+    #[test]
+    fn muse_thinking_off_zero_reasoning_and_no_leak() {
+        let toks = vec![30, 31, EOS_EOT];
+        let (rsn, vis, vis_n, rsn_n) = parse_muse_tokens(&toks, true, mock_decode);
+        assert!(rsn.is_none());
+        assert_eq!(vis, "Final answer!");
+        assert_eq!(vis_n, 2);
+        assert_eq!(rsn_n, 0);
+    }
+
+    #[test]
+    fn muse_truncated_mid_thought_never_leaks_into_content() {
+        let toks = vec![10, MUSE_MESSAGE, 20, 21];
+        let mut stream_p = MuseChannelParser::new(false);
+        let mut streamed_vis = String::new();
+        let mut streamed_rsn = String::new();
+        for &t in &toks {
+            match stream_p.push_token(t, mock_decode) {
+                MuseDelta::Reasoning(d) => streamed_rsn.push_str(&d),
+                MuseDelta::Content(d) => streamed_vis.push_str(&d),
+                MuseDelta::None => {}
+            }
+        }
+        let (batch_rsn, batch_vis, vis_n, rsn_n) = parse_muse_tokens(&toks, false, mock_decode);
+        assert_eq!(streamed_vis, "");
+        assert_eq!(batch_vis, "");
+        assert_eq!(vis_n, 0);
+        assert_eq!(streamed_rsn, "Let me think.");
+        assert_eq!(batch_rsn.as_deref(), Some("Let me think."));
+        assert!(rsn_n >= 4);
+    }
+
+    #[test]
+    fn muse_unexpected_reasoning_while_off_is_counted_and_isolated() {
+        let toks = vec![30, MUSE_EOM, MUSE_START, 12, 10, MUSE_MESSAGE, 20, 21];
+        let (rsn, vis, vis_n, rsn_n) = parse_muse_tokens(&toks, true, mock_decode);
+        assert_eq!(vis, "Final ");
+        assert_eq!(rsn.as_deref(), Some("Let me think."));
+        assert_eq!(vis_n, 1);
+        assert!(rsn_n > 0);
+    }
+
+    #[test]
+    fn muse_utf8_boundary_holds_incomplete_sequence() {
+        let toks = vec![30, 40, 41];
+        let mut p = MuseChannelParser::new(true);
+        assert_eq!(p.push_token(toks[0], mock_decode), MuseDelta::Content("Final ".into()));
+        assert_eq!(p.push_token(toks[1], mock_decode), MuseDelta::None);
+        assert_eq!(p.push_token(toks[2], mock_decode), MuseDelta::Content("é".into()));
+    }
+
+    #[test]
+    fn muse_chat_template_reasoning_efforts() {
+        let msgs = vec![ChatMessage { role: "user".into(), content: Some("Hi".into()) }];
+        let off = format_muse_chat(&msgs, Some("none"), None);
+        assert!(off.contains("Reasoning strength: 0."));
+        assert!(off.ends_with("<|start|>assistant to=user<|message|>"));
+
+        let def = format_muse_chat(&msgs, None, None);
+        assert!(def.contains("Reasoning strength: 256."));
+        assert!(def.ends_with("<|start|>assistant"));
+
+        let high = format_muse_chat(&msgs, Some("high"), None);
+        assert!(high.contains("Reasoning strength: 1024."));
+        assert!(high.ends_with("<|start|>assistant"));
+    }
+
+    #[test]
+    fn context_overflow_returns_http_400() {
+        let resp = context_overflow_response(36864, 37000, 256);
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
 }

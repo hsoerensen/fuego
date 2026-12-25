@@ -55,8 +55,8 @@ def is_server_capacity_http_error(exc: Exception) -> bool:
     return False
 
 
-def run_level_repeat(url: str, model: str, setup: str, sz: int, cal_body: str, c: int, pass_idx: int, rep: int, max_tokens: int):
-    _ = sse_chat(url, model, [{"role": "user", "content": f"Reset conc {sz} c{c} p{pass_idx} r{rep}."}], max_tokens=2)
+def run_level_repeat(url: str, model: str, setup: str, sz: int, cal_body: str, c: int, pass_idx: int, rep: int, max_tokens: int, reasoning_effort: str = "none", allow_natural_stop: bool = False):
+    _ = sse_chat(url, model, [{"role": "user", "content": f"Reset conc {sz} c{c} p{pass_idx} r{rep}."}], max_tokens=2, reasoning_effort="none")
 
     wall_start = [0.0]
 
@@ -74,10 +74,16 @@ def run_level_repeat(url: str, model: str, setup: str, sz: int, cal_body: str, c
         prompt = f"[CONC_{setup}_{sz}_C{c}_P{pass_idx}_R{rep}_S{slot}_{ts_base + slot}]\n{cal_body}"
         try:
             barrier.wait(timeout=30)
-            res = sse_chat(url, model, [{"role": "user", "content": prompt}], max_tokens=max_tokens)
+            res = sse_chat(url, model, [{"role": "user", "content": prompt}], max_tokens=max_tokens, reasoning_effort=reasoning_effort)
             res.pop("_text", None)
-            if res["completion_tokens"] != max_tokens:
-                fatal_errors.append(f"slot {slot}: completion_tokens={res['completion_tokens']} != {max_tokens}")
+            ct = res["completion_tokens"]
+            fr = res.get("finish_reason") or "length"
+            if allow_natural_stop:
+                if ct < 64 or ct > max_tokens or (ct < max_tokens and fr != "stop"):
+                    fatal_errors.append(f"slot {slot}: completion_tokens={ct} finish_reason={fr} invalid")
+                    return
+            elif ct != max_tokens:
+                fatal_errors.append(f"slot {slot}: completion_tokens={ct} != {max_tokens}")
                 return
             if abs(res["prompt_tokens"] - sz) > 32:
                 fatal_errors.append(f"slot {slot}: prompt_tokens={res['prompt_tokens']} outside {sz}+/-32")
@@ -93,7 +99,8 @@ def run_level_repeat(url: str, model: str, setup: str, sz: int, cal_body: str, c
                 "prompt_id": pid,
                 "prompt_tokens": res["prompt_tokens"],
                 "cached_prefix_tokens": res["cached_prefix_tokens"],
-                "completion_tokens": res["completion_tokens"],
+                "completion_tokens": ct,
+                "finish_reason": fr,
                 "ttft_ms": res["ttft_ms"],
                 "decode_tps": res["decode_tps"],
                 "total_ms": res["total_ms"],
@@ -145,7 +152,7 @@ def load_or_init_checkpoint(path: Path | None, expected_meta: dict) -> dict:
 
 def measure_pass_resumable(
     url: str, model: str, setup: str, sz: int, cal_body: str, c: int, pass_idx: int, reps: int, max_tokens: int,
-    ckpt: dict, ckpt_path: Path | None,
+    ckpt: dict, ckpt_path: Path | None, reasoning_effort: str = "none", allow_natural_stop: bool = False,
 ):
     sz_state = ckpt["sizes"].setdefault(str(sz), {})
     c_state = sz_state.setdefault(str(c), {"passes": {}, "final": None})
@@ -162,10 +169,10 @@ def measure_pass_resumable(
 
     repeats = list(p_state["repeats"])
     for rep in range(len(repeats) + 1, reps + 1):
-        rep_rec, cap_hit = run_level_repeat(url, model, setup, sz, cal_body, c, pass_idx, rep, max_tokens)
+        rep_rec, cap_hit = run_level_repeat(url, model, setup, sz, cal_body, c, pass_idx, rep, max_tokens, reasoning_effort=reasoning_effort, allow_natural_stop=allow_natural_stop)
         if cap_hit:
             print(f"[{setup} ctx={sz} c={c:2d}] Server capacity rejection observed; confirming with second independent attempt...", flush=True)
-            _, cap_hit2 = run_level_repeat(url, model, setup, sz, cal_body, c, pass_idx + 100, 1, max_tokens)
+            _, cap_hit2 = run_level_repeat(url, model, setup, sz, cal_body, c, pass_idx + 100, 1, max_tokens, reasoning_effort=reasoning_effort, allow_natural_stop=allow_natural_stop)
             if not cap_hit2:
                 raise RuntimeError(f"Non-reproducible capacity error at ctx={sz} c={c}; aborting run")
             p_state["status"] = "capacity_exceeded"
@@ -222,6 +229,8 @@ def main():
     ap.add_argument("--sizes", default="8192")
     ap.add_argument("--reps", type=int, default=3)
     ap.add_argument("--max-tokens", type=int, default=256)
+    ap.add_argument("--reasoning-effort", default="none")
+    ap.add_argument("--allow-natural-stop", action="store_true")
     ap.add_argument("--max-seq", type=int, default=36864)
     ap.add_argument("--max-concurrent-slots", type=int, default=8)
     ap.add_argument("--max-safe-concurrency", type=int, default=32)
@@ -230,7 +239,7 @@ def main():
     args = ap.parse_args()
 
     model = detect_model(args.url)
-    _ = sse_chat(args.url, model, [{"role": "user", "content": "Say ready in one word."}], max_tokens=8)
+    _ = sse_chat(args.url, model, [{"role": "user", "content": "Say ready in one word."}], max_tokens=8, reasoning_effort="none")
 
     harness_sha = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
     helper_sha = hashlib.sha256((Path(__file__).resolve().parent / "muse_context_sweep.py").read_bytes()).hexdigest()
@@ -248,7 +257,7 @@ def main():
         "engine_revision": args.engine_revision,
         "anchor_sha256": anchor_sha,
         "output_budget": args.max_tokens,
-        "reasoning_effort": "none",
+        "reasoning_effort": args.reasoning_effort,
         "reps": args.reps,
         "max_seq": args.max_seq,
         "max_concurrent_slots": args.max_concurrent_slots,
@@ -265,7 +274,7 @@ def main():
         "topology": args.topology,
         "engine_revision": args.engine_revision,
         "output_budget": args.max_tokens,
-        "reasoning_effort": "none",
+        "reasoning_effort": args.reasoning_effort,
         "max_seq": args.max_seq,
         "max_concurrent_slots": args.max_concurrent_slots,
         "sizes": {},
@@ -295,10 +304,10 @@ def main():
                 tps = unrounded_median_total_tps(entry["repeats"]) if entry.get("status") == "ok" else 0.0
                 print(f"[{args.setup} ctx={sz} c={c}] Resumed finalized level from checkpoint (status={entry['status']} tps={tps:.4f})", flush=True)
             else:
-                entry, tps = measure_pass_resumable(args.url, model, args.setup, sz, cal_body, c, 1, args.reps, args.max_tokens, ckpt, ckpt_path)
+                entry, tps = measure_pass_resumable(args.url, model, args.setup, sz, cal_body, c, 1, args.reps, args.max_tokens, ckpt, ckpt_path, reasoning_effort=args.reasoning_effort, allow_natural_stop=args.allow_natural_stop)
                 if entry["status"] == "ok" and rank_key(tps, c) <= rank_key(best_dbl_tps, best_dbl_c):
                     print(f"[{args.setup} ctx={sz} c={c}] Dip/tie ({tps:.4f} vs best {best_dbl_tps:.4f} @ c={best_dbl_c}), confirming...", flush=True)
-                    entry2, tps2 = measure_pass_resumable(args.url, model, args.setup, sz, cal_body, c, 2, args.reps, args.max_tokens, ckpt, ckpt_path)
+                    entry2, tps2 = measure_pass_resumable(args.url, model, args.setup, sz, cal_body, c, 2, args.reps, args.max_tokens, ckpt, ckpt_path, reasoning_effort=args.reasoning_effort, allow_natural_stop=args.allow_natural_stop)
                     if entry2["status"] != "ok":
                         entry, tps = entry2, 0.0
                     else:
@@ -344,7 +353,7 @@ def main():
                 print(f"[{args.setup} ctx={sz} c={cand}] Resumed refinement from checkpoint (tps={tps:.4f})", flush=True)
             else:
                 print(f"[{args.setup} ctx={sz}] Midpoint refinement at c={cand}...", flush=True)
-                entry, tps = measure_pass_resumable(args.url, model, args.setup, sz, cal_body, cand, 1, args.reps, args.max_tokens, ckpt, ckpt_path)
+                entry, tps = measure_pass_resumable(args.url, model, args.setup, sz, cal_body, cand, 1, args.reps, args.max_tokens, ckpt, ckpt_path, reasoning_effort=args.reasoning_effort, allow_natural_stop=args.allow_natural_stop)
                 c_state["final"] = entry
                 save_checkpoint(ckpt_path, ckpt)
             tested[cand] = (entry, tps)

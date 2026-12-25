@@ -213,7 +213,7 @@ def validate():
                 f"concurrency_sweep.{key}: sizes must be non-empty")
             for sz_k, sz_obj in art_obj["sizes"].items():
                 req(sz_k in {"1024", "8192", "32768"}, f"concurrency_sweep.{key}: invalid size {sz_k}")
-                req(sz_obj.get("stop_reason") in {"decline", "capacity_exceeded", "safety_limit"},
+                req(sz_obj.get("stop_reason") in {"decline", "useful_decline", "capacity_exceeded", "safety_limit"},
                     f"concurrency_sweep.{key}.{sz_k}: invalid stop_reason")
                 req(type(sz_obj.get("peak_confirmed")) is bool, f"concurrency_sweep.{key}.{sz_k}: missing peak_confirmed")
                 if sz_obj["stop_reason"] == "safety_limit":
@@ -363,10 +363,13 @@ def validate_cloud(cloud_path: Path):
                 trials = sz_v.get("fresh")
                 req(isinstance(trials, list) and len(trials) == 3, f"cloud.{slug}.{sz_k}: expected 3 fresh trials")
                 for tr in trials:
-                    req(tr.get("completion_tokens") == 256 and tr.get("delivery") == "streamed" and tr.get("token_source") == "provider",
-                        f"cloud.{slug}.{sz_k}: strict streamed 256-token provenance required")
+                    ct = tr.get("completion_tokens")
+                    req(type(ct) is int and ct >= 80 and tr.get("delivery") == "streamed" and tr.get("token_source") == "provider",
+                        f"cloud.{slug}.{sz_k}: strict streamed >=80-token provider provenance required")
+                    rt = tr.get("reasoning_tokens")
+                    req(type(rt) is int and rt >= 0, f"cloud.{slug}.{sz_k}: reasoning_tokens must be non-negative int")
                     if eff == "none":
-                        req(tr.get("reasoning_tokens") == 0, f"cloud.{slug}.{sz_k}: effort=none trial must have reasoning_tokens=0")
+                        req(rt == 0, f"cloud.{slug}.{sz_k}: effort=none trial must have reasoning_tokens=0")
                     if sz_k != "short":
                         req(abs(tr.get("prompt_tokens", 0) - int(sz_k)) <= 32, f"cloud.{slug}.{sz_k}: prompt_tokens outside +/-32")
                     pos(tr.get("ttft_ms"), f"cloud.{slug}.{sz_k}.ttft_ms")

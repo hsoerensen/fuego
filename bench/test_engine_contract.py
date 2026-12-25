@@ -1,0 +1,304 @@
+#!/usr/bin/env python3
+"""Live HTTP/SSE contract and correctness regression suite for Fuego servers (Muse and DeepSeek).
+
+Catches engine and telemetry bugs before trusting any benchmark run:
+1. /health and /v1/models capability metadata (max_model_len, supported_reasoning_efforts).
+2. Thinking-Off zero leakage: reasoning_content absent, usage.completion_tokens_details.reasoning_tokens == 0.
+3. SSE vs non-streaming exact parity for content, reasoning_content, completion_tokens, and reasoning_tokens.
+4. Thinking-On channel isolation: reasoning never leaks into visible content (including truncated mid-thought).
+5. Context overflow rejection: oversized prompts return HTTP 400 context_length_exceeded (no silent truncation).
+6. Loaded batched greedy correctness: concurrent c=4 outputs match solo greedy outputs token-for-token.
+7. Multi-turn prefix cache reuse and A/B/A isolation correctness.
+"""
+import argparse
+import json
+import sys
+import threading
+import urllib.error
+import urllib.request
+
+
+def http_json(url: str, path: str, payload: dict | None = None, timeout: float = 180.0):
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    req = urllib.request.Request(
+        f"{url.rstrip('/')}{path}",
+        data=data,
+        headers={"Content-Type": "application/json"} if data is not None else {},
+        method="POST" if data is not None else "GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", errors="replace")
+        try:
+            body = json.loads(raw)
+        except Exception:
+            body = {"raw": raw}
+        return e.code, body
+
+
+def http_sse(url: str, path: str, payload: dict, timeout: float = 180.0):
+    body = dict(payload, stream=True)
+    req = urllib.request.Request(
+        f"{url.rstrip('/')}{path}",
+        data=json.dumps(body).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    content_parts = []
+    reasoning_parts = []
+    usage = None
+    timings = None
+    finish_reason = None
+    saw_done = False
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        status = r.status
+        for raw in r:
+            line = raw.decode("utf-8", errors="replace").strip()
+            if not line.startswith("data:"):
+                continue
+            pl = line[5:].strip()
+            if pl == "[DONE]":
+                saw_done = True
+                break
+            obj = json.loads(pl)
+            if obj.get("usage"):
+                usage = obj["usage"]
+            if obj.get("timings"):
+                timings = obj["timings"]
+            ch = obj.get("choices") or []
+            if ch:
+                if ch[0].get("finish_reason"):
+                    finish_reason = ch[0]["finish_reason"]
+                d = ch[0].get("delta") or {}
+                if d.get("content"):
+                    content_parts.append(d["content"])
+                if d.get("reasoning_content"):
+                    reasoning_parts.append(d["reasoning_content"])
+    return {
+        "status": status,
+        "content": "".join(content_parts),
+        "reasoning_content": "".join(reasoning_parts) or None,
+        "usage": usage or {},
+        "timings": timings or {},
+        "finish_reason": finish_reason,
+        "saw_done": saw_done,
+    }
+
+
+def run_suite(url: str, skip_batch: bool = False):
+    failures = []
+
+    def check(name: str, cond: bool, detail: str = ""):
+        if cond:
+            print(f"PASS: {name}", flush=True)
+        else:
+            msg = f"FAIL: {name}" + (f" ({detail})" if detail else "")
+            print(msg, flush=True)
+            failures.append(msg)
+
+    # 1. Health & models metadata
+    st_h, health = http_json(url, "/health")
+    st_m, models = http_json(url, "/v1/models")
+    check("health_200", st_h == 200 and health.get("status") == "ok", f"status={st_h} body={health}")
+    model_info = (models.get("data") or [{}])[0]
+    model_id = model_info.get("id", "")
+    max_seq = int(model_info.get("max_model_len") or health.get("max_model_len") or 0)
+    efforts = model_info.get("supported_reasoning_efforts") or health.get("supported_reasoning_efforts") or []
+    check("models_metadata", st_m == 200 and bool(model_id) and max_seq >= 4096 and "none" in efforts, f"model={model_id} max_seq={max_seq} efforts={efforts}")
+
+    # 2. Thinking-Off SSE vs non-streaming exact parity & zero reasoning leakage
+    prompt_off = "List the first 5 prime numbers separated by commas, then write one short sentence."
+    req_off = {
+        "model": model_id,
+        "messages": [{"role": "user", "content": prompt_off}],
+        "max_tokens": 64,
+        "temperature": 0.0,
+        "reasoning_effort": "none",
+    }
+    st_b, batch_off = http_json(url, "/v1/chat/completions", dict(req_off, stream=False))
+    sse_off = http_sse(url, "/v1/chat/completions", req_off)
+    b_msg = (batch_off.get("choices") or [{}])[0].get("message") or {}
+    b_usage = batch_off.get("usage") or {}
+    b_rtok = (b_usage.get("completion_tokens_details") or {}).get("reasoning_tokens")
+    s_usage = sse_off["usage"]
+    s_rtok = (s_usage.get("completion_tokens_details") or {}).get("reasoning_tokens")
+    check("off_zero_reasoning_nonstream", st_b == 200 and b_msg.get("reasoning_content") is None and b_rtok == 0, f"rtok={b_rtok} rsn={b_msg.get('reasoning_content')!r}")
+    check("off_zero_reasoning_sse", sse_off["saw_done"] and sse_off["reasoning_content"] is None and s_rtok == 0, f"rtok={s_rtok} rsn={sse_off['reasoning_content']!r}")
+    check(
+        "off_sse_equals_nonstream",
+        (b_msg.get("content") or "") == sse_off["content"]
+        and b_usage.get("completion_tokens") == s_usage.get("completion_tokens")
+        and len(sse_off["content"]) > 0,
+        f"batch_len={len(b_msg.get('content') or '')} sse_len={len(sse_off['content'])} b_ct={b_usage.get('completion_tokens')} s_ct={s_usage.get('completion_tokens')}",
+    )
+
+    # 3. Thinking-On channel isolation + SSE vs non-streaming parity + mid-thought truncation isolation
+    think_effort = "enabled" if "enabled" in efforts else ("low" if "low" in efforts else None)
+    if think_effort:
+        req_on_short = {
+            "model": model_id,
+            "messages": [{"role": "user", "content": "Prove step by step why sqrt(2) is irrational."}],
+            "max_tokens": 24,
+            "temperature": 0.0,
+            "reasoning_effort": think_effort,
+        }
+        st_on, b_on = http_json(url, "/v1/chat/completions", dict(req_on_short, stream=False))
+        s_on = http_sse(url, "/v1/chat/completions", req_on_short)
+        b_on_msg = (b_on.get("choices") or [{}])[0].get("message") or {}
+        b_on_usage = b_on.get("usage") or {}
+        b_on_rtok = (b_on_usage.get("completion_tokens_details") or {}).get("reasoning_tokens")
+        s_on_rtok = (s_on["usage"].get("completion_tokens_details") or {}).get("reasoning_tokens")
+        check(
+            "on_mid_thought_no_leak",
+            st_on == 200
+            and isinstance(b_on_rtok, int)
+            and b_on_rtok > 0
+            and s_on_rtok == b_on_rtok
+            and (b_on_msg.get("content") or "") == s_on["content"]
+            and (b_on_msg.get("reasoning_content") or "") == (s_on["reasoning_content"] or "")
+            and "to=self" not in s_on["content"]
+            and "<think>" not in s_on["content"],
+            f"b_rtok={b_on_rtok} s_rtok={s_on_rtok} b_vis={b_on_msg.get('content')!r} s_vis={s_on['content']!r}",
+        )
+
+        # Thinking-On with reasoning headroom reaches visible answer
+        req_on_full = {
+            "model": model_id,
+            "messages": [{"role": "user", "content": "What is 17 * 23? Answer briefly."}],
+            "max_tokens": 128,
+            "max_reasoning_tokens": 512,
+            "temperature": 0.0,
+            "reasoning_effort": think_effort,
+        }
+        s_full = http_sse(url, "/v1/chat/completions", req_on_full)
+        full_rtok = (s_full["usage"].get("completion_tokens_details") or {}).get("reasoning_tokens")
+        check(
+            "on_reaches_visible_answer",
+            bool(s_full["content"].strip()) and isinstance(full_rtok, int) and full_rtok > 0 and "391" in s_full["content"],
+            f"rtok={full_rtok} content={s_full['content'][:120]!r}",
+        )
+
+    # 4. Context overflow rejection (HTTP 400 context_length_exceeded, zero silent truncation)
+    if max_seq > 0:
+        # ~3 tokens per repetition -> safely exceeds max_seq
+        oversized = "alpha beta gamma " * (max_seq // 2 + 500)
+        st_ov, ov_body = http_json(
+            url,
+            "/v1/chat/completions",
+            {
+                "model": model_id,
+                "messages": [{"role": "user", "content": oversized}],
+                "max_tokens": 32,
+                "temperature": 0.0,
+                "reasoning_effort": "none",
+            },
+        )
+        err_code = (ov_body.get("error") or {}).get("code")
+        check("context_overflow_http_400", st_ov == 400 and err_code == "context_length_exceeded", f"status={st_ov} body={ov_body}")
+
+    # 5. Loaded batched greedy correctness (c=4 concurrent matches solo token-for-token)
+    if not skip_batch:
+        prompts = [
+            f"Batch parity test {i}: explain the role of a hash table bucket collision chain in 3 numbered points."
+            for i in range(4)
+        ]
+        solo_outputs = []
+        for p in prompts:
+            r = http_sse(
+                url,
+                "/v1/chat/completions",
+                {
+                    "model": model_id,
+                    "messages": [{"role": "user", "content": p}],
+                    "max_tokens": 64,
+                    "temperature": 0.0,
+                    "reasoning_effort": "none",
+                },
+            )
+            solo_outputs.append(r["content"])
+
+        # Reset cache then fire all 4 simultaneously
+        _ = http_sse(url, "/v1/chat/completions", {"model": model_id, "messages": [{"role": "user", "content": "Reset."}], "max_tokens": 4, "temperature": 0.0, "reasoning_effort": "none"})
+        barrier = threading.Barrier(4)
+        batch_outputs = [None] * 4
+        batch_errs = []
+
+        def worker(idx: int):
+            try:
+                barrier.wait(timeout=30)
+                r = http_sse(
+                    url,
+                    "/v1/chat/completions",
+                    {
+                        "model": model_id,
+                        "messages": [{"role": "user", "content": prompts[idx]}],
+                        "max_tokens": 64,
+                        "temperature": 0.0,
+                        "reasoning_effort": "none",
+                    },
+                )
+                batch_outputs[idx] = r["content"]
+            except Exception as exc:
+                batch_errs.append(f"slot {idx}: {exc}")
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        matched = sum(1 for a, b in zip(solo_outputs, batch_outputs) if a == b and bool(a))
+        check(
+            "batched_c4_matches_solo_greedy",
+            not batch_errs and matched == 4,
+            f"matched={matched}/4 errs={batch_errs}",
+        )
+
+    # 6. Multi-turn prefix cache reuse sanity
+    long_prefix = "Prefix context line about distributed Blackwell GPU clusters and RDMA rings.\n" * 40
+    r1 = http_sse(
+        url,
+        "/v1/chat/completions",
+        {
+            "model": model_id,
+            "messages": [{"role": "user", "content": long_prefix + "Summarize in one sentence."}],
+            "max_tokens": 32,
+            "temperature": 0.0,
+            "reasoning_effort": "none",
+        },
+    )
+    r2 = http_sse(
+        url,
+        "/v1/chat/completions",
+        {
+            "model": model_id,
+            "messages": [
+                {"role": "user", "content": long_prefix + "Summarize in one sentence."},
+                {"role": "assistant", "content": r1["content"]},
+                {"role": "user", "content": "Now give one bullet point."},
+            ],
+            "max_tokens": 32,
+            "temperature": 0.0,
+            "reasoning_effort": "none",
+        },
+    )
+    cached_t = int((r2["timings"] or {}).get("cached_prefix_tokens") or 0)
+    check("multiturn_prefix_cache_reused", cached_t > 200 and bool(r2["content"].strip()), f"cached_prefix_tokens={cached_t}")
+
+    if failures:
+        print(f"\nCONTRACT SUITE FAILED ({len(failures)} failures)", file=sys.stderr)
+        sys.exit(1)
+    print("\nALL ENGINE CONTRACT TESTS PASSED!", flush=True)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--url", required=True, help="Base URL of running Fuego server, e.g. http://127.0.0.1:8080")
+    ap.add_argument("--skip-batch", action="store_true", help="Skip c=4 batch parity test")
+    args = ap.parse_args()
+    run_suite(args.url, skip_batch=args.skip_batch)
+
+
+if __name__ == "__main__":
+    main()

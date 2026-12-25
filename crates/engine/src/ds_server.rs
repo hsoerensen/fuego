@@ -50,6 +50,118 @@ struct DsAppState {
     job_tx: mpsc::Sender<DsJob>,
     tokenizer: Arc<Tokenizer>,
     topo_label: String,
+    max_seq: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DsDelta {
+    None,
+    Reasoning(String),
+    Content(String),
+}
+
+/// Stateful DeepSeek `<think>...</think>` parser shared identically by streaming and non-streaming.
+struct DsThinkParser {
+    in_think: bool,
+    rsn_ids: Vec<u32>,
+    rsn_prev_len: usize,
+    vis_ids: Vec<u32>,
+    vis_prev_len: usize,
+    reasoning_tokens: usize,
+    visible_tokens: usize,
+}
+
+impl DsThinkParser {
+    fn new(enable_thinking: bool) -> Self {
+        Self {
+            in_think: enable_thinking,
+            rsn_ids: Vec::new(),
+            rsn_prev_len: 0,
+            vis_ids: Vec::new(),
+            vis_prev_len: 0,
+            reasoning_tokens: 0,
+            visible_tokens: 0,
+        }
+    }
+
+    fn utf8_delta(decoded: &str, prev_len: &mut usize) -> String {
+        if decoded.ends_with('\u{FFFD}') || decoded.len() <= *prev_len {
+            return String::new();
+        }
+        let mut s = (*prev_len).min(decoded.len());
+        while s > 0 && !decoded.is_char_boundary(s) {
+            s -= 1;
+        }
+        let d = decoded[s..].to_string();
+        *prev_len = decoded.len();
+        d
+    }
+
+    fn push_token<F>(&mut self, id: u32, decode: F) -> DsDelta
+    where
+        F: Fn(&[u32]) -> String,
+    {
+        if id == DS_EOS {
+            return DsDelta::None;
+        }
+        let is_think_tok = if id == DS_THINK_START {
+            self.in_think = true;
+            true
+        } else if id == DS_THINK_END && self.in_think {
+            self.in_think = false;
+            true
+        } else {
+            self.in_think
+        };
+        if is_think_tok {
+            self.reasoning_tokens += 1;
+            if id != DS_THINK_START && id != DS_THINK_END {
+                self.rsn_ids.push(id);
+            }
+            let decoded = decode(&self.rsn_ids);
+            let d = Self::utf8_delta(&decoded, &mut self.rsn_prev_len);
+            if d.is_empty() {
+                DsDelta::None
+            } else {
+                DsDelta::Reasoning(d)
+            }
+        } else {
+            self.visible_tokens += 1;
+            self.vis_ids.push(id);
+            let decoded = decode(&self.vis_ids);
+            let d = Self::utf8_delta(&decoded, &mut self.vis_prev_len);
+            if d.is_empty() {
+                DsDelta::None
+            } else {
+                DsDelta::Content(d)
+            }
+        }
+    }
+
+    fn finalize<F>(&self, decode: F) -> (Option<String>, String)
+    where
+        F: Fn(&[u32]) -> String,
+    {
+        let rsn = if self.rsn_ids.is_empty() {
+            None
+        } else {
+            Some(decode(&self.rsn_ids))
+        };
+        let content = decode(&self.vis_ids);
+        (rsn, content)
+    }
+}
+
+fn parse_ds_tokens<F>(token_ids: &[u32], enable_thinking: bool, decode: F) -> (Option<String>, String, usize, usize)
+where
+    F: Fn(&[u32]) -> String,
+{
+    let mut parser = DsThinkParser::new(enable_thinking);
+    for &id in token_ids {
+        let _ = parser.push_token(id, &decode);
+    }
+    let (rsn, content) = parser.finalize(&decode);
+    (rsn, content, parser.visible_tokens, parser.reasoning_tokens)
 }
 
 #[derive(Serialize)]
@@ -1701,16 +1813,22 @@ async fn handle_health(State(st): State<DsAppState>) -> impl IntoResponse {
         "tp_size": 4,
         "topology": st.topo_label,
         "model": DS_MODEL_ID,
+        "max_model_len": st.max_seq,
+        "default_reasoning_effort": "none",
+        "supported_reasoning_efforts": ["none", "enabled"],
     }))
 }
 
-async fn handle_models() -> impl IntoResponse {
+async fn handle_models(State(st): State<DsAppState>) -> impl IntoResponse {
     Json(serde_json::json!({
         "object": "list",
         "data": [{
             "id": DS_MODEL_ID,
             "object": "model",
             "owned_by": "fuego",
+            "max_model_len": st.max_seq,
+            "default_reasoning_effort": "none",
+            "supported_reasoning_efforts": ["none", "enabled"],
         }]
     }))
 }
@@ -1718,9 +1836,20 @@ async fn handle_models() -> impl IntoResponse {
 async fn handle_chat(State(st): State<DsAppState>, Json(req): Json<ChatCompletionReq>) -> Response {
     let enable_thinking = matches!(
         req.reasoning_effort.as_deref(),
-        Some("low") | Some("medium") | Some("high")
+        Some("enabled") | Some("on") | Some("low") | Some("medium") | Some("high")
     );
     let prompt_ids = format_ds1214_chat(&st.tokenizer, &req.messages, &req.tools, enable_thinking);
+    let max_allowed = st.max_seq.saturating_sub(16);
+    if prompt_ids.len().saturating_add(req.max_tokens) > max_allowed {
+        return crate::server::context_overflow_response(st.max_seq, prompt_ids.len(), req.max_tokens);
+    }
+    let effective_max_tokens = match (req.max_reasoning_tokens, enable_thinking) {
+        (Some(rb), true) => req
+            .max_tokens
+            .saturating_add(rb)
+            .min(max_allowed.saturating_sub(prompt_ids.len())),
+        _ => req.max_tokens,
+    };
     let model_name = req.model.unwrap_or_else(|| DS_MODEL_ID.to_string());
     let req_id = format!(
         "chatcmpl-fuego-ds-{}",
@@ -1734,48 +1863,20 @@ async fn handle_chat(State(st): State<DsAppState>, Json(req): Json<ChatCompletio
         let (stx, srx) = tokio::sync::mpsc::unbounded_channel::<StreamItem>();
         let job = DsJob {
             prompt_ids,
-            max_tokens: req.max_tokens,
+            max_tokens: effective_max_tokens,
             use_spec: req.use_spec,
             stream_tx: Some(stx),
             reply_tx: None,
         };
         let _ = st.job_tx.send(job);
         let tok = st.tokenizer.clone();
-        let mut vis_ids: Vec<u32> = Vec::new();
-        let mut vis_prev_len: usize = 0;
-        let mut rsn_ids: Vec<u32> = Vec::new();
-        let mut rsn_prev_len: usize = 0;
-        let mut in_think: bool = enable_thinking;
-        let mut reasoning_tokens: usize = 0;
-        let mut visible_tokens: usize = 0;
+        let mut parser = DsThinkParser::new(enable_thinking);
 
-        let stream = UnboundedReceiverStream::new(srx).map(move |item| {
-            let payload = match item {
-                StreamItem::Token(id) => {
-                    let is_think_tok = if id == DS_THINK_START {
-                        in_think = true;
-                        true
-                    } else if id == DS_THINK_END && in_think {
-                        in_think = false;
-                        true
-                    } else {
-                        in_think
-                    };
-                    if is_think_tok {
-                        reasoning_tokens += 1;
-                        if id != DS_THINK_START && id != DS_THINK_END {
-                            rsn_ids.push(id);
-                        }
-                        let decoded = tok.decode(&rsn_ids, true).unwrap_or_default();
-                        let delta = if !decoded.ends_with('\u{FFFD}') && decoded.len() > rsn_prev_len {
-                            let mut s = rsn_prev_len.min(decoded.len());
-                            while s > 0 && !decoded.is_char_boundary(s) { s -= 1; }
-                            let d = decoded[s..].to_string();
-                            rsn_prev_len = decoded.len();
-                            d
-                        } else {
-                            String::new()
-                        };
+        let stream = UnboundedReceiverStream::new(srx).filter_map(move |item| {
+            let payload_opt = match item {
+                StreamItem::Token(id) => match parser.push_token(id, |ids| tok.decode(ids, true).unwrap_or_default()) {
+                    DsDelta::None => None,
+                    DsDelta::Reasoning(delta) => Some(
                         serde_json::json!({
                             "id": req_id,
                             "object": "chat.completion.chunk",
@@ -1786,20 +1887,9 @@ async fn handle_chat(State(st): State<DsAppState>, Json(req): Json<ChatCompletio
                                 "finish_reason": null,
                             }]
                         })
-                        .to_string()
-                    } else {
-                        visible_tokens += 1;
-                        vis_ids.push(id);
-                        let decoded = tok.decode(&vis_ids, true).unwrap_or_default();
-                        let delta = if !decoded.ends_with('\u{FFFD}') && decoded.len() > vis_prev_len {
-                            let mut s = vis_prev_len.min(decoded.len());
-                            while s > 0 && !decoded.is_char_boundary(s) { s -= 1; }
-                            let d = decoded[s..].to_string();
-                            vis_prev_len = decoded.len();
-                            d
-                        } else {
-                            String::new()
-                        };
+                        .to_string(),
+                    ),
+                    DsDelta::Content(delta) => Some(
                         serde_json::json!({
                             "id": req_id,
                             "object": "chat.completion.chunk",
@@ -1810,31 +1900,33 @@ async fn handle_chat(State(st): State<DsAppState>, Json(req): Json<ChatCompletio
                                 "finish_reason": null,
                             }]
                         })
-                        .to_string()
-                    }
-                }
-                StreamItem::Done(out) => serde_json::json!({
-                    "id": req_id,
-                    "object": "chat.completion.chunk",
-                    "model": model_name,
-                    "choices": [{
-                        "index": 0,
-                        "delta": {},
-                        "finish_reason": out.finish_reason,
-                    }],
-                    "usage": {
-                        "prompt_tokens": out.timings.prompt_tokens,
-                        "completion_tokens": visible_tokens,
-                        "total_tokens": out.timings.prompt_tokens + visible_tokens + reasoning_tokens,
-                        "completion_tokens_details": {
-                            "reasoning_tokens": reasoning_tokens,
+                        .to_string(),
+                    ),
+                },
+                StreamItem::Done(out) => Some(
+                    serde_json::json!({
+                        "id": req_id,
+                        "object": "chat.completion.chunk",
+                        "model": model_name,
+                        "choices": [{
+                            "index": 0,
+                            "delta": {},
+                            "finish_reason": out.finish_reason,
+                        }],
+                        "usage": {
+                            "prompt_tokens": out.timings.prompt_tokens,
+                            "completion_tokens": parser.visible_tokens,
+                            "total_tokens": out.timings.prompt_tokens + parser.visible_tokens + parser.reasoning_tokens,
+                            "completion_tokens_details": {
+                                "reasoning_tokens": parser.reasoning_tokens,
+                            },
                         },
-                    },
-                    "timings": out.timings,
-                })
-                .to_string(),
+                        "timings": out.timings,
+                    })
+                    .to_string(),
+                ),
             };
-            Ok::<Event, Infallible>(Event::default().data(payload))
+            payload_opt.map(|payload| Ok::<Event, Infallible>(Event::default().data(payload)))
         });
         let done_stream = tokio_stream::once(Ok::<Event, Infallible>(Event::default().data("[DONE]")));
         return Sse::new(stream.chain(done_stream))
@@ -1845,38 +1937,17 @@ async fn handle_chat(State(st): State<DsAppState>, Json(req): Json<ChatCompletio
     let (rtx, rrx) = tokio::sync::oneshot::channel::<DsGenOut>();
     let job = DsJob {
         prompt_ids,
-        max_tokens: req.max_tokens,
+        max_tokens: effective_max_tokens,
         use_spec: req.use_spec,
         stream_tx: None,
         reply_tx: Some(rtx),
     };
     let _ = st.job_tx.send(job);
     let out = rrx.await.expect("ds worker dropped");
-    let mut in_think = enable_thinking;
-    let mut rsn_ids: Vec<u32> = Vec::new();
-    let mut vis_ids: Vec<u32> = Vec::new();
-    let mut reasoning_tokens: usize = 0;
-    for &id in &out.token_ids {
-        if id == DS_THINK_START {
-            in_think = true;
-            reasoning_tokens += 1;
-        } else if id == DS_THINK_END && in_think {
-            in_think = false;
-            reasoning_tokens += 1;
-        } else if in_think {
-            reasoning_tokens += 1;
-            rsn_ids.push(id);
-        } else {
-            vis_ids.push(id);
-        }
-    }
-    let text = st.tokenizer.decode(&vis_ids, true).unwrap_or_default();
-    let reasoning_content = if rsn_ids.is_empty() {
-        None
-    } else {
-        Some(st.tokenizer.decode(&rsn_ids, true).unwrap_or_default())
-    };
-    let visible_tokens = vis_ids.len();
+    let (reasoning_content, text, visible_tokens, reasoning_tokens) =
+        parse_ds_tokens(&out.token_ids, enable_thinking, |ids| {
+            st.tokenizer.decode(ids, true).unwrap_or_default()
+        });
     let usage = Usage {
         prompt_tokens: out.timings.prompt_tokens,
         completion_tokens: visible_tokens,
@@ -1906,6 +1977,9 @@ async fn handle_completions(State(st): State<DsAppState>, Json(req): Json<Comple
     let mut prompt_ids = vec![DS_BOS];
     if let Ok(enc) = st.tokenizer.encode(req.prompt, false) {
         prompt_ids.extend_from_slice(enc.get_ids());
+    }
+    if prompt_ids.len().saturating_add(req.max_tokens) > st.max_seq.saturating_sub(16) {
+        return crate::server::context_overflow_response(st.max_seq, prompt_ids.len(), req.max_tokens);
     }
     let model_name = req.model.unwrap_or_else(|| DS_MODEL_ID.to_string());
     let req_id = format!(
@@ -2110,6 +2184,7 @@ pub fn run_serve_ds1214(
         job_tx: tx,
         tokenizer,
         topo_label,
+        max_seq,
     };
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -2127,4 +2202,77 @@ pub fn run_serve_ds1214(
         let listener = tokio::net::TcpListener::bind(http_bind).await.expect("bind HTTP");
         axum::serve(listener, app).await.expect("axum serve");
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mock_decode(ids: &[u32]) -> String {
+        let mut s = String::new();
+        for &id in ids {
+            match id {
+                100 => s.push_str("Step 1. "),
+                101 => s.push_str("Step 2."),
+                200 => s.push_str("Answer: "),
+                201 => s.push_str("42"),
+                _ => {}
+            }
+        }
+        s
+    }
+
+    #[test]
+    fn ds_stream_and_nonstream_match_thinking_on() {
+        let toks = vec![100, 101, DS_THINK_END, 200, 201, DS_EOS];
+        let mut stream_p = DsThinkParser::new(true);
+        let mut streamed_rsn = String::new();
+        let mut streamed_vis = String::new();
+        for &t in &toks {
+            match stream_p.push_token(t, mock_decode) {
+                DsDelta::Reasoning(d) => streamed_rsn.push_str(&d),
+                DsDelta::Content(d) => streamed_vis.push_str(&d),
+                DsDelta::None => {}
+            }
+        }
+        let (batch_rsn, batch_vis, vis_n, rsn_n) = parse_ds_tokens(&toks, true, mock_decode);
+        assert_eq!(streamed_rsn, "Step 1. Step 2.");
+        assert_eq!(streamed_vis, "Answer: 42");
+        assert_eq!(batch_rsn.as_deref(), Some("Step 1. Step 2."));
+        assert_eq!(batch_vis, "Answer: 42");
+        assert_eq!(stream_p.visible_tokens, vis_n);
+        assert_eq!(stream_p.reasoning_tokens, rsn_n);
+        assert_eq!(vis_n, 2);
+        assert_eq!(rsn_n, 3); // 2 thought tokens + DS_THINK_END
+    }
+
+    #[test]
+    fn ds_thinking_off_zero_reasoning() {
+        let toks = vec![200, 201, DS_EOS];
+        let (rsn, vis, vis_n, rsn_n) = parse_ds_tokens(&toks, false, mock_decode);
+        assert!(rsn.is_none());
+        assert_eq!(vis, "Answer: 42");
+        assert_eq!(vis_n, 2);
+        assert_eq!(rsn_n, 0);
+    }
+
+    #[test]
+    fn ds_truncated_mid_thought_never_leaks() {
+        let toks = vec![100, 101];
+        let (rsn, vis, vis_n, rsn_n) = parse_ds_tokens(&toks, true, mock_decode);
+        assert_eq!(rsn.as_deref(), Some("Step 1. Step 2."));
+        assert_eq!(vis, "");
+        assert_eq!(vis_n, 0);
+        assert_eq!(rsn_n, 2);
+    }
+
+    #[test]
+    fn ds_unexpected_think_while_off_is_isolated() {
+        let toks = vec![DS_THINK_START, 100, DS_THINK_END, 200];
+        let (rsn, vis, vis_n, rsn_n) = parse_ds_tokens(&toks, false, mock_decode);
+        assert_eq!(rsn.as_deref(), Some("Step 1. "));
+        assert_eq!(vis, "Answer: ");
+        assert_eq!(vis_n, 1);
+        assert_eq!(rsn_n, 3);
+    }
 }
