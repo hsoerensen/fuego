@@ -4,19 +4,19 @@
   "mode": "tp2-dflash2",
   "scores": {
     "gpqa": [
-      37,
+      36,
       60
     ],
     "mmlu_pro": [
-      37,
+      38,
       60
     ],
     "ifeval": [
-      46,
+      45,
       60
     ],
     "livecodebench": [
-      29,
+      31,
       60
     ],
     "gsm8k": [
