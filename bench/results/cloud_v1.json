@@ -45,6 +45,20 @@
       "protocol_sha256": "6b69ab3e20ab155fd5053ecfb0bcb14f78f575ddf56a667f514a9aa2aaa647c3",
       "eval_sha256": "2f5a49cd4353da00687c170dc190abee366403f891df2c9a5d353ff546cc437d"
     },
+    "claude-fable-5-2-adaptive": {
+      "status": "tuning",
+      "provider": "Anthropic",
+      "model_id": "claude-fable-5-2",
+      "model_version": "claude-fable-5-2",
+      "display_name": "Claude Fable 5.2",
+      "reasoning_effort": "adaptive",
+      "access_path": "subscription-cli",
+      "tools_enabled": false,
+      "web_search_enabled": false,
+      "measured_at": "2026-12-25T05:54:57Z",
+      "protocol_sha256": "6b69ab3e20ab155fd5053ecfb0bcb14f78f575ddf56a667f514a9aa2aaa647c3",
+      "eval_sha256": "b6859691cff9223213637cc378f5c927b174c658a85d1e42108c493c53eac2dd"
+    },
     "gpt-6-luna-low": {
       "status": "tuning",
       "provider": "OpenAI",
@@ -86,6 +100,20 @@
       "measured_at": "2026-12-25T05:15:42Z",
       "protocol_sha256": "832e1c036f529cf72399af2bbd3e433642a21063c9df4dc7f564f27ec2cb5a81",
       "eval_sha256": "54566e161bcbb7dbbf73ef6136b73f2e663d7d3fc10c0cfd1e3d570b399d3d86"
+    },
+    "gpt-6.3-astra-low": {
+      "status": "tuning",
+      "provider": "OpenAI",
+      "model_id": "gpt-6.3-astra",
+      "model_version": "gpt-6.3-astra",
+      "display_name": "GPT 6.3 Astra",
+      "reasoning_effort": "low",
+      "access_path": "subscription-cli",
+      "tools_enabled": false,
+      "web_search_enabled": false,
+      "measured_at": "2026-12-25T05:52:43Z",
+      "protocol_sha256": "832e1c036f529cf72399af2bbd3e433642a21063c9df4dc7f564f27ec2cb5a81",
+      "eval_sha256": "5586eaada72704048da58f8517e5b85199c03f4d38d56eebae249fa9645a67d8"
     }
   }
 }
