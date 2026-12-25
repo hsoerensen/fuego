@@ -53,16 +53,24 @@ struct DsAppState {
 }
 
 #[derive(Serialize)]
+struct CompletionTokensDetails {
+    reasoning_tokens: usize,
+}
+
+#[derive(Serialize)]
 struct Usage {
     prompt_tokens: usize,
     completion_tokens: usize,
     total_tokens: usize,
+    completion_tokens_details: CompletionTokensDetails,
 }
 
 #[derive(Serialize)]
 struct ChatChoiceMsg {
     role: String,
     content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_content: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -1733,41 +1741,77 @@ async fn handle_chat(State(st): State<DsAppState>, Json(req): Json<ChatCompletio
         };
         let _ = st.job_tx.send(job);
         let tok = st.tokenizer.clone();
-        let mut acc_ids: Vec<u32> = Vec::new();
-        let mut prev_len: usize = 0;
+        let mut vis_ids: Vec<u32> = Vec::new();
+        let mut vis_prev_len: usize = 0;
+        let mut rsn_ids: Vec<u32> = Vec::new();
+        let mut rsn_prev_len: usize = 0;
+        let mut in_think: bool = enable_thinking;
+        let mut reasoning_tokens: usize = 0;
+        let mut visible_tokens: usize = 0;
 
         let stream = UnboundedReceiverStream::new(srx).map(move |item| {
             let payload = match item {
                 StreamItem::Token(id) => {
-                    acc_ids.push(id);
-                    let decoded = tok.decode(&acc_ids, true).unwrap_or_default();
-                    let delta = if !decoded.ends_with('\u{FFFD}') && decoded.len() > prev_len {
-                        let start = if decoded.is_char_boundary(prev_len) {
-                            prev_len
-                        } else {
-                            let mut s = prev_len.min(decoded.len());
-                            while s > 0 && !decoded.is_char_boundary(s) {
-                                s -= 1;
-                            }
-                            s
-                        };
-                        let d = decoded[start..].to_string();
-                        prev_len = decoded.len();
-                        d
+                    let is_think_tok = if id == DS_THINK_START {
+                        in_think = true;
+                        true
+                    } else if id == DS_THINK_END {
+                        in_think = false;
+                        true
                     } else {
-                        String::new()
+                        in_think
                     };
-                    serde_json::json!({
-                        "id": req_id,
-                        "object": "chat.completion.chunk",
-                        "model": model_name,
-                        "choices": [{
-                            "index": 0,
-                            "delta": { "content": delta },
-                            "finish_reason": null,
-                        }]
-                    })
-                    .to_string()
+                    if is_think_tok {
+                        reasoning_tokens += 1;
+                        if id != DS_THINK_START && id != DS_THINK_END {
+                            rsn_ids.push(id);
+                        }
+                        let decoded = tok.decode(&rsn_ids, true).unwrap_or_default();
+                        let delta = if !decoded.ends_with('\u{FFFD}') && decoded.len() > rsn_prev_len {
+                            let mut s = rsn_prev_len.min(decoded.len());
+                            while s > 0 && !decoded.is_char_boundary(s) { s -= 1; }
+                            let d = decoded[s..].to_string();
+                            rsn_prev_len = decoded.len();
+                            d
+                        } else {
+                            String::new()
+                        };
+                        serde_json::json!({
+                            "id": req_id,
+                            "object": "chat.completion.chunk",
+                            "model": model_name,
+                            "choices": [{
+                                "index": 0,
+                                "delta": { "reasoning_content": delta },
+                                "finish_reason": null,
+                            }]
+                        })
+                        .to_string()
+                    } else {
+                        visible_tokens += 1;
+                        vis_ids.push(id);
+                        let decoded = tok.decode(&vis_ids, true).unwrap_or_default();
+                        let delta = if !decoded.ends_with('\u{FFFD}') && decoded.len() > vis_prev_len {
+                            let mut s = vis_prev_len.min(decoded.len());
+                            while s > 0 && !decoded.is_char_boundary(s) { s -= 1; }
+                            let d = decoded[s..].to_string();
+                            vis_prev_len = decoded.len();
+                            d
+                        } else {
+                            String::new()
+                        };
+                        serde_json::json!({
+                            "id": req_id,
+                            "object": "chat.completion.chunk",
+                            "model": model_name,
+                            "choices": [{
+                                "index": 0,
+                                "delta": { "content": delta },
+                                "finish_reason": null,
+                            }]
+                        })
+                        .to_string()
+                    }
                 }
                 StreamItem::Done(out) => serde_json::json!({
                     "id": req_id,
@@ -1780,8 +1824,11 @@ async fn handle_chat(State(st): State<DsAppState>, Json(req): Json<ChatCompletio
                     }],
                     "usage": {
                         "prompt_tokens": out.timings.prompt_tokens,
-                        "completion_tokens": out.timings.completion_tokens,
-                        "total_tokens": out.timings.prompt_tokens + out.timings.completion_tokens,
+                        "completion_tokens": visible_tokens,
+                        "total_tokens": out.timings.prompt_tokens + visible_tokens + reasoning_tokens,
+                        "completion_tokens_details": {
+                            "reasoning_tokens": reasoning_tokens,
+                        },
                     },
                     "timings": out.timings,
                 })
@@ -1805,11 +1852,36 @@ async fn handle_chat(State(st): State<DsAppState>, Json(req): Json<ChatCompletio
     };
     let _ = st.job_tx.send(job);
     let out = rrx.await.expect("ds worker dropped");
-    let text = st.tokenizer.decode(&out.token_ids, true).unwrap_or_default();
+    let mut in_think = enable_thinking;
+    let mut rsn_ids: Vec<u32> = Vec::new();
+    let mut vis_ids: Vec<u32> = Vec::new();
+    let mut reasoning_tokens: usize = 0;
+    for &id in &out.token_ids {
+        if id == DS_THINK_START {
+            in_think = true;
+            reasoning_tokens += 1;
+        } else if id == DS_THINK_END {
+            in_think = false;
+            reasoning_tokens += 1;
+        } else if in_think {
+            reasoning_tokens += 1;
+            rsn_ids.push(id);
+        } else {
+            vis_ids.push(id);
+        }
+    }
+    let text = st.tokenizer.decode(&vis_ids, true).unwrap_or_default();
+    let reasoning_content = if rsn_ids.is_empty() {
+        None
+    } else {
+        Some(st.tokenizer.decode(&rsn_ids, true).unwrap_or_default())
+    };
+    let visible_tokens = vis_ids.len();
     let usage = Usage {
         prompt_tokens: out.timings.prompt_tokens,
-        completion_tokens: out.timings.completion_tokens,
-        total_tokens: out.timings.prompt_tokens + out.timings.completion_tokens,
+        completion_tokens: visible_tokens,
+        total_tokens: out.timings.prompt_tokens + visible_tokens + reasoning_tokens,
+        completion_tokens_details: CompletionTokensDetails { reasoning_tokens },
     };
     Json(ChatResp {
         id: req_id,
@@ -1820,6 +1892,7 @@ async fn handle_chat(State(st): State<DsAppState>, Json(req): Json<ChatCompletio
             message: ChatChoiceMsg {
                 role: "assistant".to_string(),
                 content: text,
+                reasoning_content,
             },
             finish_reason: out.finish_reason,
         }],
