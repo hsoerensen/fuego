@@ -1,0 +1,123 @@
+{
+  "model_id": "claude-haiku-5-5",
+  "model_version": "claude-haiku-5-5",
+  "reasoning_effort": "none",
+  "access_path": "subscription-cli",
+  "tools_enabled": false,
+  "web_search_enabled": false,
+  "measured_at": "2026-12-25T05:12:12Z",
+  "output_budget": 256,
+  "sizes": {
+    "1024": {
+      "fresh": [
+        {
+          "prompt_id": "cloud_claude-haiku-5-5_none_ctx1024_r1",
+          "prompt_tokens": 1027,
+          "completion_tokens": 256,
+          "reasoning_tokens": 0,
+          "delivery": "streamed",
+          "token_source": "provider",
+          "ttft_ms": 710.01,
+          "decode_tps": 203.41,
+          "total_ms": 1963.64
+        },
+        {
+          "prompt_id": "cloud_claude-haiku-5-5_none_ctx1024_r2",
+          "prompt_tokens": 1027,
+          "completion_tokens": 256,
+          "reasoning_tokens": 0,
+          "delivery": "streamed",
+          "token_source": "provider",
+          "ttft_ms": 696.26,
+          "decode_tps": 226.07,
+          "total_ms": 1824.24
+        },
+        {
+          "prompt_id": "cloud_claude-haiku-5-5_none_ctx1024_r3",
+          "prompt_tokens": 1027,
+          "completion_tokens": 256,
+          "reasoning_tokens": 0,
+          "delivery": "streamed",
+          "token_source": "provider",
+          "ttft_ms": 619.65,
+          "decode_tps": 207.64,
+          "total_ms": 1847.75
+        }
+      ]
+    },
+    "8192": {
+      "fresh": [
+        {
+          "prompt_id": "cloud_claude-haiku-5-5_none_ctx8192_r1",
+          "prompt_tokens": 8167,
+          "completion_tokens": 256,
+          "reasoning_tokens": 0,
+          "delivery": "streamed",
+          "token_source": "provider",
+          "ttft_ms": 730.15,
+          "decode_tps": 191.83,
+          "total_ms": 2059.42
+        },
+        {
+          "prompt_id": "cloud_claude-haiku-5-5_none_ctx8192_r2",
+          "prompt_tokens": 8167,
+          "completion_tokens": 256,
+          "reasoning_tokens": 0,
+          "delivery": "streamed",
+          "token_source": "provider",
+          "ttft_ms": 706.45,
+          "decode_tps": 196.59,
+          "total_ms": 2003.54
+        },
+        {
+          "prompt_id": "cloud_claude-haiku-5-5_none_ctx8192_r3",
+          "prompt_tokens": 8167,
+          "completion_tokens": 256,
+          "reasoning_tokens": 0,
+          "delivery": "streamed",
+          "token_source": "provider",
+          "ttft_ms": 617.68,
+          "decode_tps": 188.42,
+          "total_ms": 1971.03
+        }
+      ]
+    },
+    "32768": {
+      "fresh": [
+        {
+          "prompt_id": "cloud_claude-haiku-5-5_none_ctx32768_r1",
+          "prompt_tokens": 32783,
+          "completion_tokens": 256,
+          "reasoning_tokens": 0,
+          "delivery": "streamed",
+          "token_source": "provider",
+          "ttft_ms": 665.18,
+          "decode_tps": 210.5,
+          "total_ms": 1876.59
+        },
+        {
+          "prompt_id": "cloud_claude-haiku-5-5_none_ctx32768_r2",
+          "prompt_tokens": 32783,
+          "completion_tokens": 256,
+          "reasoning_tokens": 0,
+          "delivery": "streamed",
+          "token_source": "provider",
+          "ttft_ms": 781.37,
+          "decode_tps": 206.63,
+          "total_ms": 2015.49
+        },
+        {
+          "prompt_id": "cloud_claude-haiku-5-5_none_ctx32768_r3",
+          "prompt_tokens": 32783,
+          "completion_tokens": 256,
+          "reasoning_tokens": 0,
+          "delivery": "streamed",
+          "token_source": "provider",
+          "ttft_ms": 673.28,
+          "decode_tps": 214.32,
+          "total_ms": 1863.11
+        }
+      ]
+    }
+  }
+}
