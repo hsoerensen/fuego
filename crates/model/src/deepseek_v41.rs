@@ -5703,8 +5703,216 @@ impl DeepSeekV41Runner {
         top
     }
 
-    /// Compute global top-K candidates (`tp_size * k` pairs) at `pos_idx` for temperature/top-p sampling.
-    pub fn topk_head_at(&mut self, pos_idx: usize, k: usize) -> Result<Vec<(u32, f32)>, String> {
+    /// Given per-position local shard logits (`t * vl`), return the **100% exact full-vocabulary
+    /// `top_p` nucleus distribution** `(token_id, prob)` for each position across all TP ranks.
+    ///
+    /// Fast path gathers `init_k` candidates + exact full-shard `(max, sum_exp)` per rank in ONE
+    /// RDMA round-trip and mathematically proves completeness against `Z_full` and `tail_bound`.
+    /// For any position with a flat distribution where `init_k` does not cover `top_p` of `Z_full`,
+    /// automatically falls back to gathering all `vl` logits for that position (100% exact).
+    pub fn try_nucleus_from_shard_summaries(
+        gathered: &[(u32, f32)],
+        world: usize,
+        t: usize,
+        pos: usize,
+        k: usize,
+        vl: usize,
+        temperature: f32,
+        top_p: f32,
+    ) -> Option<Vec<(u32, f64)>> {
+        let temp = (temperature.max(1e-4)) as f64;
+        let tp = (top_p.clamp(1e-4, 1.0)) as f64;
+        let stride = k + 2;
+        let mut g_max = f64::NEG_INFINITY;
+        let mut shard_stats = Vec::with_capacity(world);
+        let mut cands: Vec<(u32, f32)> = Vec::with_capacity(world * k);
+        let mut tail_bound = f32::NEG_INFINITY;
+
+        for r in 0..world {
+            let base = r * t * stride + pos * stride;
+            let slice = &gathered[base..base + k];
+            cands.extend_from_slice(slice);
+            if k < vl {
+                let kth = slice[k - 1].1;
+                if kth > tail_bound {
+                    tail_bound = kth;
+                }
+            }
+            let smax = gathered[base + k].1 as f64;
+            let ssum = gathered[base + k + 1].1 as f64;
+            if smax.is_finite() && smax > g_max {
+                g_max = smax;
+            }
+            shard_stats.push((smax, ssum));
+        }
+
+        let mut z_full = 0.0f64;
+        for (smax, ssum) in shard_stats {
+            if smax.is_finite() && ssum > 0.0 {
+                z_full += ssum * ((smax - g_max) / temp).exp();
+            }
+        }
+        if z_full <= 0.0 || !g_max.is_finite() {
+            return Some(vec![(1u32, 1.0)]);
+        }
+
+        cands.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let mut kept: Vec<(u32, f64)> = Vec::with_capacity(cands.len());
+        let mut cum = 0.0f64;
+        let mut guaranteed = false;
+        for &(id, l) in &cands {
+            if !l.is_finite() {
+                break;
+            }
+            if k < vl && l <= tail_bound {
+                break;
+            }
+            let p = ((l as f64 - g_max) / temp).exp() / z_full;
+            kept.push((id, p));
+            cum += p;
+            if cum >= tp {
+                guaranteed = true;
+                break;
+            }
+        }
+        if !guaranteed && k < vl {
+            return None;
+        }
+        let norm: f64 = kept.iter().map(|&(_, p)| p).sum();
+        if norm > 0.0 {
+            for item in &mut kept {
+                item.1 /= norm;
+            }
+        }
+        Some(kept)
+    }
+
+    pub fn exact_nucleus_from_full_logits(
+        all_cands_in: &[(u32, f32)],
+        temperature: f32,
+        top_p: f32,
+    ) -> Vec<(u32, f64)> {
+        let temp = (temperature.max(1e-4)) as f64;
+        let tp = (top_p.clamp(1e-4, 1.0)) as f64;
+        let mut all_cands: Vec<(u32, f32)> = all_cands_in
+            .iter()
+            .copied()
+            .filter(|&(_, v)| v.is_finite())
+            .collect();
+        all_cands.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        if all_cands.is_empty() {
+            return vec![(1u32, 1.0)];
+        }
+        let g_max = all_cands[0].1 as f64;
+        let mut z_full = 0.0f64;
+        for &(_, l) in &all_cands {
+            z_full += ((l as f64 - g_max) / temp).exp();
+        }
+        let mut kept = Vec::new();
+        let mut cum = 0.0f64;
+        for &(id, l) in &all_cands {
+            let p = ((l as f64 - g_max) / temp).exp() / z_full;
+            kept.push((id, p));
+            cum += p;
+            if cum >= tp {
+                break;
+            }
+        }
+        let norm: f64 = kept.iter().map(|&(_, p)| p).sum();
+        if norm > 0.0 {
+            for item in &mut kept {
+                item.1 /= norm;
+            }
+        }
+        kept
+    }
+
+    fn gather_exact_nucleus_rows(
+        &mut self,
+        host_logits: &[f32],
+        t: usize,
+        temperature: f32,
+        top_p: f32,
+        init_k: usize,
+    ) -> Vec<Vec<(u32, f64)>> {
+        let vl = self.layout.vocab_local;
+        let vstart = self.layout.vocab_start;
+        let world = self.layout.tp_size.max(1);
+        let temp = (temperature.max(1e-4)) as f64;
+        let k = init_k.min(vl);
+        let stride = k + 2;
+
+        let mut local_flat = Vec::with_capacity(t * stride);
+        for pos in 0..t {
+            let row = &host_logits[pos * vl..(pos + 1) * vl];
+            let mut smax = f32::NEG_INFINITY;
+            for &v in row {
+                if v.is_finite() && v > smax {
+                    smax = v;
+                }
+            }
+            let mut ssum = 0.0f64;
+            if smax.is_finite() {
+                let smax64 = smax as f64;
+                for &v in row {
+                    if v.is_finite() {
+                        ssum += ((v as f64 - smax64) / temp).exp();
+                    }
+                }
+            }
+            let top = Self::extract_local_topk(row, vstart, k);
+            local_flat.extend_from_slice(&top);
+            local_flat.push((u32::MAX, smax));
+            local_flat.push((u32::MAX - 1, ssum as f32));
+        }
+
+        let gathered = if world > 1 {
+            let rdma = self.rdma.as_mut().expect("TP > 1 requires RdmaGroup");
+            rdma.allgather_topk_batch_f32(&local_flat, 3)
+        } else {
+            local_flat
+        };
+
+        let mut results: Vec<Vec<(u32, f64)>> = Vec::with_capacity(t);
+        let mut fallback_positions: Vec<usize> = Vec::new();
+
+        for pos in 0..t {
+            if let Some(kept) = Self::try_nucleus_from_shard_summaries(
+                &gathered, world, t, pos, k, vl, temperature, top_p,
+            ) {
+                results.push(kept);
+            } else {
+                fallback_positions.push(pos);
+                results.push(Vec::new());
+            }
+        }
+
+        // Exact full-vocabulary fallback for any flat-distribution position!
+        for pos in fallback_positions {
+            let row = &host_logits[pos * vl..(pos + 1) * vl];
+            let local_all: Vec<(u32, f32)> = row
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| ((vstart + i) as u32, v))
+                .collect();
+            let all_cands = if world > 1 {
+                let rdma = self.rdma.as_mut().expect("TP > 1 requires RdmaGroup");
+                rdma.allgather_topk_batch_f32(&local_all, 3)
+            } else {
+                local_all
+            };
+            results[pos] = Self::exact_nucleus_from_full_logits(&all_cands, temperature, top_p);
+        }
+        results
+    }
+
+    /// Compute exact full-vocabulary `top_p` nucleus probabilities at `pos_idx`.
+    pub fn nucleus_head_at(
+        &mut self,
+        pos_idx: usize,
+        temperature: f32,
+        top_p: f32,
+    ) -> Result<Vec<(u32, f64)>, String> {
         let fnorm = self.final_norm.as_ref().ok_or("final_norm not loaded")?;
         let head = self.head_w.as_ref().ok_or("head_w not loaded")?;
         let h_dim = self.cfg.hidden_size;
@@ -5746,23 +5954,18 @@ impl DeepSeekV41Runner {
                 vl * 4,
             );
         }
-        let local_top = Self::extract_local_topk(&host_logits, self.layout.vocab_start, k);
-        if self.layout.tp_size > 1 {
-            let rdma = self.rdma.as_mut().expect("TP > 1 requires RdmaGroup");
-            Ok(rdma.allgather_topk_batch_f32(&local_top, 3))
-        } else {
-            Ok(local_top)
-        }
+        Ok(self.gather_exact_nucleus_rows(&host_logits, 1, temperature, top_p, 64).remove(0))
     }
 
-    /// Run full backbone on `tokens` (`T <= 16`) at `start_pos` and return global top-K candidates
-    /// per position for exact lossless speculative rejection sampling (ONE RDMA round-trip).
-    pub fn verify_block_topk(
+    /// Run full backbone on `tokens` (`T <= 16`) at `start_pos` and return exact full-vocabulary
+    /// `top_p` nucleus probabilities per position for lossless speculative rejection sampling.
+    pub fn verify_block_nucleus(
         &mut self,
         tokens: &[u32],
         start_pos: usize,
-        k: usize,
-    ) -> Result<Vec<Vec<(u32, f32)>>, String> {
+        temperature: f32,
+        top_p: f32,
+    ) -> Result<Vec<Vec<(u32, f64)>>, String> {
         let t = tokens.len();
         let _ = self.forward_tokens_gpu(tokens, start_pos)?;
         let fnorm = self.final_norm.as_ref().ok_or("final_norm not loaded")?;
@@ -5813,27 +6016,7 @@ impl DeepSeekV41Runner {
                 t * vl * 4,
             );
         }
-        let mut local_flat = Vec::with_capacity(t * k);
-        for pos in 0..t {
-            let row = &host_logits[pos * vl..(pos + 1) * vl];
-            local_flat.extend_from_slice(&Self::extract_local_topk(row, self.layout.vocab_start, k));
-        }
-        let gathered = if self.layout.tp_size > 1 {
-            let rdma = self.rdma.as_mut().expect("TP > 1 requires RdmaGroup");
-            rdma.allgather_topk_batch_f32(&local_flat, 3)
-        } else {
-            local_flat
-        };
-        let world = self.layout.tp_size.max(1);
-        let mut per_pos: Vec<Vec<(u32, f32)>> = (0..t).map(|_| Vec::with_capacity(world * k)).collect();
-        for r in 0..world {
-            let r_base = r * t * k;
-            for pos in 0..t {
-                let p_base = r_base + pos * k;
-                per_pos[pos].extend_from_slice(&gathered[p_base..p_base + k]);
-            }
-        }
-        Ok(per_pos)
+        Ok(self.gather_exact_nucleus_rows(&host_logits, t, temperature, top_p, 64))
     }
 
     /// Run full backbone on `tokens` (`T <= 8`) at `start_pos` and return exact greedy predictions
@@ -9337,5 +9520,71 @@ impl DSparkDrafter {
             }
         }
         (drafts, confs_out)
+    }
+}
+
+#[cfg(test)]
+mod nucleus_tests {
+    use super::DeepSeekV41Runner;
+
+    fn pack_shards(shards: &[Vec<f32>], k: usize, temperature: f32) -> (Vec<(u32, f32)>, Vec<(u32, f32)>) {
+        let vl = shards[0].len();
+        let temp = (temperature.max(1e-4)) as f64;
+        let mut gathered = Vec::new();
+        let mut full = Vec::new();
+        for (r, row) in shards.iter().enumerate() {
+            let vstart = r * vl;
+            let mut smax = f32::NEG_INFINITY;
+            for &v in row {
+                if v.is_finite() && v > smax {
+                    smax = v;
+                }
+            }
+            let mut ssum = 0.0f64;
+            for &v in row {
+                if v.is_finite() {
+                    ssum += ((v as f64 - smax as f64) / temp).exp();
+                }
+            }
+            let top = DeepSeekV41Runner::extract_local_topk(row, vstart, k);
+            gathered.extend_from_slice(&top);
+            gathered.push((u32::MAX, smax));
+            gathered.push((u32::MAX - 1, ssum as f32));
+            for (i, &v) in row.iter().enumerate() {
+                full.push(((vstart + i) as u32, v));
+            }
+        }
+        (gathered, full)
+    }
+
+    #[test]
+    fn exact_nucleus_peaked_fast_path_matches_full_vocab() {
+        let mut shards = vec![vec![-10.0f32; 256]; 4];
+        shards[0][5] = 8.0;
+        shards[1][12] = 7.4;
+        shards[2][3] = 6.9;
+        shards[3][99] = 6.2;
+        shards[1][40] = 5.1;
+        let (gathered, full) = pack_shards(&shards, 8, 0.6);
+        let fast = DeepSeekV41Runner::try_nucleus_from_shard_summaries(&gathered, 4, 1, 0, 8, 256, 0.6, 0.95)
+            .expect("peaked distribution should hit exact fast path");
+        let exact = DeepSeekV41Runner::exact_nucleus_from_full_logits(&full, 0.6, 0.95);
+        assert_eq!(fast.len(), exact.len());
+        for ((id_a, p_a), (id_b, p_b)) in fast.iter().zip(exact.iter()) {
+            assert_eq!(id_a, id_b);
+            assert!((p_a - p_b).abs() < 1e-6, "prob mismatch: {p_a} vs {p_b}");
+        }
+    }
+
+    #[test]
+    fn exact_nucleus_flat_distribution_triggers_full_vocab_fallback() {
+        let shards = vec![vec![1.0f32; 256]; 4];
+        let (gathered, full) = pack_shards(&shards, 8, 0.6);
+        let fast = DeepSeekV41Runner::try_nucleus_from_shard_summaries(&gathered, 4, 1, 0, 8, 256, 0.6, 0.95);
+        assert!(fast.is_none(), "flat distribution must trigger full-vocab fallback");
+        let exact = DeepSeekV41Runner::exact_nucleus_from_full_logits(&full, 0.6, 0.95);
+        assert_eq!(exact.len(), 973); // ceil(0.95 * 1024) = 973
+        let sum: f64 = exact.iter().map(|&(_, p)| p).sum();
+        assert!((sum - 1.0).abs() < 1e-9);
     }
 }

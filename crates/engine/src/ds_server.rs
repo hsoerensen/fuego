@@ -63,6 +63,60 @@ impl SampleRng {
     }
 }
 
+fn sample_from_probs(probs: &[(u32, f64)], rng: &mut SampleRng) -> u32 {
+    if probs.is_empty() {
+        return DS_EOS;
+    }
+    let u = rng.next_f64();
+    let mut acc = 0.0f64;
+    for &(id, p) in probs {
+        acc += p;
+        if u < acc {
+            return id;
+        }
+    }
+    probs.last().map(|&(id, _)| id).unwrap_or(DS_EOS)
+}
+
+/// Exact lossless speculative rejection sampling for a deterministic draft token `draft_tok`
+/// against exact full-vocabulary nucleus distribution `probs` (Leviathan et al.):
+/// - Accept `draft_tok` with probability `p(draft_tok)`.
+/// - Otherwise sample from the exact residual `p(x | x != draft_tok)`.
+/// Marginal output distribution equals `p(x)` identically.
+fn verify_sampled_probs(probs: &[(u32, f64)], draft_tok: u32, rng: &mut SampleRng) -> Result<(), u32> {
+    if probs.is_empty() {
+        return Err(DS_EOS);
+    }
+    let p_draft = probs
+        .iter()
+        .find(|&&(id, _)| id == draft_tok)
+        .map(|&(_, p)| p)
+        .unwrap_or(0.0);
+    let u1 = rng.next_f64();
+    if u1 < p_draft {
+        return Ok(());
+    }
+    let rem = 1.0 - p_draft;
+    if rem <= 1e-12 {
+        return Ok(());
+    }
+    let u2 = rng.next_f64() * rem;
+    let mut acc = 0.0f64;
+    let mut last_other = probs[0].0;
+    for &(id, p) in probs {
+        if id == draft_tok {
+            continue;
+        }
+        last_other = id;
+        acc += p;
+        if u2 < acc {
+            return Err(id);
+        }
+    }
+    Err(last_other)
+}
+
+#[cfg(test)]
 fn build_nucleus_probs(cands: &[(u32, f32)], temperature: f32, top_p: f32) -> Vec<(u32, f64)> {
     let mut sorted: Vec<(u32, f32)> = cands.iter().copied().filter(|&(_, v)| v.is_finite()).collect();
     if sorted.is_empty() {
@@ -77,9 +131,6 @@ fn build_nucleus_probs(cands: &[(u32, f32)], temperature: f32, top_p: f32) -> Ve
         let w = ((l as f64 - max_l) / temp).exp();
         sum_w += w;
         weights.push((id, w));
-    }
-    if sum_w <= 0.0 {
-        return vec![(weights[0].0, 1.0)];
     }
     let tp = (top_p.clamp(1e-4, 1.0)) as f64;
     let mut kept: Vec<(u32, f64)> = Vec::with_capacity(weights.len());
@@ -99,61 +150,6 @@ fn build_nucleus_probs(cands: &[(u32, f32)], temperature: f32, top_p: f32) -> Ve
         }
     }
     kept
-}
-
-fn sample_from_candidates(cands: &[(u32, f32)], temperature: f32, top_p: f32, rng: &mut SampleRng) -> u32 {
-    let probs = build_nucleus_probs(cands, temperature, top_p);
-    let u = rng.next_f64();
-    let mut acc = 0.0f64;
-    for &(id, p) in &probs {
-        acc += p;
-        if u < acc {
-            return id;
-        }
-    }
-    probs.last().map(|&(id, _)| id).unwrap_or(DS_EOS)
-}
-
-/// Exact lossless speculative rejection sampling for a deterministic draft token `draft_tok`
-/// against target nucleus distribution `p(·)` (Leviathan et al.):
-/// - Accept `draft_tok` with probability `p(draft_tok)`.
-/// - Otherwise sample from the exact residual `p(x | x != draft_tok)`.
-/// Marginal output distribution equals `p(x)` identically.
-fn verify_sampled_candidate(
-    cands: &[(u32, f32)],
-    draft_tok: u32,
-    temperature: f32,
-    top_p: f32,
-    rng: &mut SampleRng,
-) -> Result<(), u32> {
-    let probs = build_nucleus_probs(cands, temperature, top_p);
-    let p_draft = probs
-        .iter()
-        .find(|&&(id, _)| id == draft_tok)
-        .map(|&(_, p)| p)
-        .unwrap_or(0.0);
-    let u1 = rng.next_f64();
-    if u1 < p_draft {
-        return Ok(());
-    }
-    let rem = 1.0 - p_draft;
-    if rem <= 1e-12 {
-        return Ok(());
-    }
-    let u2 = rng.next_f64() * rem;
-    let mut acc = 0.0f64;
-    let mut last_other = probs[0].0;
-    for &(id, p) in &probs {
-        if id == draft_tok {
-            continue;
-        }
-        last_other = id;
-        acc += p;
-        if u2 < acc {
-            return Err(id);
-        }
-    }
-    Err(last_other)
 }
 
 struct DsGenOut {
@@ -813,8 +809,10 @@ fn run_ds1214_worker_loop(
             off = end;
         }
         first_tok = if is_sampled {
-            let cands = runner.topk_head_at(last_chunk_len - 1, 64).expect("prefill topk head failed");
-            sample_from_candidates(&cands, temperature, top_p, &mut rng)
+            let probs = runner
+                .nucleus_head_at(last_chunk_len - 1, temperature, top_p)
+                .expect("prefill nucleus head failed");
+            sample_from_probs(&probs, &mut rng)
         } else {
             runner.greedy_head_last_token(last_chunk_len).expect("prefill head failed").0
         };
@@ -1800,11 +1798,13 @@ fn run_ds1214_worker_loop(
 
                     let tv0 = Instant::now();
                     let (n_match, next_tok) = if is_sampled {
-                        let topk = runner.verify_block_topk(&blk, kv_len, 64).expect("verify topk failed");
+                        let nuc = runner
+                            .verify_block_nucleus(&blk, kv_len, temperature, top_p)
+                            .expect("verify nucleus failed");
                         let mut nm = 0usize;
                         let mut resampled: Option<u32> = None;
                         for i in 0..draft_slice.len() {
-                            match verify_sampled_candidate(&topk[i], draft_slice[i], temperature, top_p, &mut rng) {
+                            match verify_sampled_probs(&nuc[i], draft_slice[i], &mut rng) {
                                 Ok(()) => nm += 1,
                                 Err(tok) => {
                                     resampled = Some(tok);
@@ -1814,7 +1814,7 @@ fn run_ds1214_worker_loop(
                         }
                         let nt = match resampled {
                             Some(tok) => tok,
-                            None => sample_from_candidates(&topk[nm], temperature, top_p, &mut rng),
+                            None => sample_from_probs(&nuc[nm], &mut rng),
                         };
                         (nm, nt)
                     } else {
@@ -1904,8 +1904,10 @@ fn run_ds1214_worker_loop(
                     let tv0 = Instant::now();
                     let _ = runner.forward_tokens_gpu(&[cur_tok], kv_len).expect("ar step failed");
                     let nt = if is_sampled {
-                        let cands = runner.topk_head_at(0, 64).expect("ar topk head failed");
-                        sample_from_candidates(&cands, temperature, top_p, &mut rng)
+                        let probs = runner
+                            .nucleus_head_at(0, temperature, top_p)
+                            .expect("ar nucleus head failed");
+                        sample_from_probs(&probs, &mut rng)
                     } else {
                         runner.greedy_head_last_token(1).expect("ar head failed").0
                     };
@@ -2494,7 +2496,7 @@ mod tests {
         let n = 60_000usize;
         // Propose draft_tok = 20 every time; lossless rejection sampling must still match exact p(x)!
         for _ in 0..n {
-            let emitted = match verify_sampled_candidate(&cands, 20, temp, top_p, &mut rng) {
+            let emitted = match verify_sampled_probs(&exact, 20, &mut rng) {
                 Ok(()) => 20,
                 Err(tok) => tok,
             };

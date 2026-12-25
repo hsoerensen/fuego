@@ -291,8 +291,8 @@ def run_suite(url: str, skip_batch: bool = False):
     cached_t = int((r2["timings"] or {}).get("cached_prefix_tokens") or 0)
     check("multiturn_prefix_cache_reused", cached_t > 200 and bool(r2["content"].strip()), f"cached_prefix_tokens={cached_t}")
 
-    # 7. Real-world usability: temperature + top_p sampling works beyond token 1 (distinct seeds diverge; identical seed repeats)
-    samp_prompt = "Write a vivid 2-sentence story about an unexpected discovery in an old lighthouse."
+    # 7. Real-world usability: temperature + top_p sampling works BEYOND token 1 (forced identical prefix, distinct seeds diverge past prefix, identical seed repeats)
+    samp_prompt = "Begin your reply with the exact words 'The old lighthouse stood' and continue with two imaginative sentences."
     st_s1, samp1 = http_json(
         url,
         "/v1/chat/completions",
@@ -335,13 +335,15 @@ def run_suite(url: str, skip_batch: bool = False):
     s1_txt = ((samp1.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
     s2_txt = ((samp2.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
     s3_txt = ((samp3.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+    same_prefix = s1_txt.strip().startswith("The old lighthouse stood") and s2_txt.strip().startswith("The old lighthouse stood")
     check(
         "sampling_temp_top_p",
         st_s1 == 200 and st_s2 == 200 and st_s3 == 200
-        and len(s1_txt.strip()) > 20 and len(s2_txt.strip()) > 20
+        and same_prefix
+        and len(s1_txt.strip()) > 35 and len(s2_txt.strip()) > 35
         and s1_txt != s2_txt
         and s1_txt == s3_txt,
-        f"s1={s1_txt[:70]!r} s2={s2_txt[:70]!r} s3_match={s1_txt == s3_txt}",
+        f"same_prefix={same_prefix} s1={s1_txt[:70]!r} s2={s2_txt[:70]!r} s3_match={s1_txt == s3_txt}",
     )
 
     # 8. Real-world usability: OpenAI tool_calls response parsing
