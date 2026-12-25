@@ -7,10 +7,20 @@ on:
     branches: [main]
   merge_group:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: fuego-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   registry-and-harness:
     name: Registry, Protocol & Harness Checks
-    runs-on: 1c-4g
+    # External fork PRs run on GitHub-hosted ubuntu-latest (never touching the private Muster pool);
+    # same-repo branches, main, and merge_group run on Muster 1c-4g.
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-latest' || '1c-4g' }}
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 

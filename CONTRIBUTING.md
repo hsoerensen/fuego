@@ -9,12 +9,24 @@ Welcome! Fuego is an opinionated LLM inference engine and benchmark suite built 
 
 ## Building and Running Tests
 
-### 1. Fast CPU & Registry Checks (runs on every PR in CI)
+### 1. Fast CPU & Registry Checks (automatic on every PR)
+
+- **External / fork PRs** run automatically on public GitHub-hosted `ubuntu-latest` runners (no access to private infrastructure, instant CI feedback on your PR).
+- **Same-repo branches, `main`, and merge queue** run on the maintainer's Muster runner pool before merge.
+
+Run the exact same checks locally before opening a PR:
 
 ```bash
 python3 bench/results/validate.py
 python3 -m unittest bench/results/test_validate.py -v
 ```
+
+### Pull Request Process (External Contributors)
+
+1. Fork `swenor-consulting/fuego` and open a PR against `main`.
+2. Confirm the public GitHub Actions check (`Registry, Protocol & Harness Checks`) passes green.
+3. For any Rust or CUDA change, run `./scripts/ci_spark.sh --url http://127.0.0.1:18080` on your DGX Spark (covers `cargo test -p fuego -p fuego-model` plus the 13-check live contract suite) and paste the summary in your PR description.
+4. Maintainer review and merge to `main` follows the repo's review and Muster CI gate.
 
 ### 2. Rust Unit Tests & Release Build (on DGX Spark)
 
