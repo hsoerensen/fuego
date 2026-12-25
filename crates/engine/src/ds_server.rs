@@ -1755,7 +1755,7 @@ async fn handle_chat(State(st): State<DsAppState>, Json(req): Json<ChatCompletio
                     let is_think_tok = if id == DS_THINK_START {
                         in_think = true;
                         true
-                    } else if id == DS_THINK_END {
+                    } else if id == DS_THINK_END && in_think {
                         in_think = false;
                         true
                     } else {
@@ -1860,7 +1860,7 @@ async fn handle_chat(State(st): State<DsAppState>, Json(req): Json<ChatCompletio
         if id == DS_THINK_START {
             in_think = true;
             reasoning_tokens += 1;
-        } else if id == DS_THINK_END {
+        } else if id == DS_THINK_END && in_think {
             in_think = false;
             reasoning_tokens += 1;
         } else if in_think {

@@ -88,7 +88,7 @@ def run_level_repeat(url: str, model: str, setup: str, sz: int, cal_body: str, c
             if res["ttft_ms"] <= 0 or res["decode_tps"] <= 0 or res["total_ms"] <= 0:
                 fatal_errors.append(f"slot {slot}: non-positive timing")
                 return
-            results[slot] = {
+            slot_rec = {
                 "slot": slot,
                 "prompt_id": pid,
                 "prompt_tokens": res["prompt_tokens"],
@@ -99,6 +99,9 @@ def run_level_repeat(url: str, model: str, setup: str, sz: int, cal_body: str, c
                 "total_ms": res["total_ms"],
                 "ok": True,
             }
+            if "reasoning_tokens" in res:
+                slot_rec["reasoning_tokens"] = res["reasoning_tokens"]
+            results[slot] = slot_rec
         except Exception as exc:
             if is_server_capacity_http_error(exc):
                 capacity_hits.append(f"slot {slot}: HTTP {getattr(exc, 'code', '?')}")

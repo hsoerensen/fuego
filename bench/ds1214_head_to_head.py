@@ -95,7 +95,9 @@ def sse_chat(base_url, model, messages, max_tokens, extra=None, api_key=None):
             ch = obj.get("choices") or []
             if ch:
                 delta = ch[0].get("delta") or {}
-                content = delta.get("content") or delta.get("reasoning_content") or ""
+                if (extra or {}).get("reasoning_effort") == "none" and delta.get("reasoning_content"):
+                    raise RuntimeError("Unexpected reasoning_content emitted while reasoning_effort='none'")
+                content = delta.get("content") or ""
                 if content:
                     if t_first is None:
                         t_first = time.perf_counter()
@@ -109,9 +111,16 @@ def sse_chat(base_url, model, messages, max_tokens, extra=None, api_key=None):
     gen_s = max(t_end - t_first, 1e-6)
     comp_toks = usage.get("completion_tokens") or timings.get("completion_tokens") or chunks
     prompt_toks = usage.get("prompt_tokens") or timings.get("prompt_tokens") or 0
+    ctd = usage.get("completion_tokens_details") or {}
+    if isinstance(ctd, dict) and "reasoning_tokens" in ctd and ctd["reasoning_tokens"] is not None:
+        reasoning_toks = int(ctd["reasoning_tokens"])
+    elif "reasoning_tokens" in usage and usage["reasoning_tokens"] is not None:
+        reasoning_toks = int(usage["reasoning_tokens"])
+    else:
+        reasoning_toks = None
     # Use steady post-TTFT decode tok/s when comp_toks > 1
     decode_tps = ((comp_toks - 1) / gen_s) if comp_toks > 1 else (comp_toks / max(total_ms * 1e-3, 1e-6))
-    return {
+    rec = {
         "prompt_tokens": prompt_toks,
         "completion_tokens": comp_toks,
         "ttft_ms": round(ttft_ms, 2),
@@ -120,6 +129,9 @@ def sse_chat(base_url, model, messages, max_tokens, extra=None, api_key=None):
         "timings": timings,
         "preview": "".join(text_parts)[:160].replace("\n", "\\n"),
     }
+    if reasoning_toks is not None:
+        rec["reasoning_tokens"] = reasoning_toks
+    return rec
 
 
 def make_filler_prompt(approx_tokens):
@@ -167,7 +179,7 @@ def main():
     # Warmup (short 16-tok request so CUDA graphs & caches are warm)
     _ = sse_chat(args.url, model, [{"role": "user", "content": "Say hello in five words."}], 16, extra=base_extra, api_key=api_key)
 
-    results = {"label": args.label, "url": args.url, "model": model, "workloads": {}, "prefill": {}, "prefix_cache": {}, "concurrency": {}}
+    results = {"label": args.label, "url": args.url, "model": model, "reasoning_effort": args.reasoning_effort, "workloads": {}, "prefill": {}, "prefix_cache": {}, "concurrency": {}}
     if args.topology:
         results["topology"] = args.topology
 

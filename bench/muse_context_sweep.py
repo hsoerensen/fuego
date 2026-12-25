@@ -98,8 +98,15 @@ def sse_chat(url: str, model: str, messages, max_tokens: int = 256, reasoning_ef
     comp_toks = int(usage["completion_tokens"] if "completion_tokens" in usage else timings["completion_tokens"])
     prompt_toks = int(usage["prompt_tokens"] if "prompt_tokens" in usage else timings["prompt_tokens"])
     cached_toks = int(timings["cached_prefix_tokens"])
+    ctd = usage.get("completion_tokens_details") or {}
+    if isinstance(ctd, dict) and "reasoning_tokens" in ctd and ctd["reasoning_tokens"] is not None:
+        reasoning_toks = int(ctd["reasoning_tokens"])
+    elif "reasoning_tokens" in usage and usage["reasoning_tokens"] is not None:
+        reasoning_toks = int(usage["reasoning_tokens"])
+    else:
+        reasoning_toks = None
     decode_tps = ((comp_toks - 1) / gen_s) if comp_toks > 1 else (comp_toks / max(total_ms * 1e-3, 1e-6))
-    return {
+    rec = {
         "prompt_tokens": prompt_toks,
         "cached_prefix_tokens": cached_toks,
         "completion_tokens": comp_toks,
@@ -109,6 +116,9 @@ def sse_chat(url: str, model: str, messages, max_tokens: int = 256, reasoning_ef
         "mode": timings.get("mode", ""),
         "_text": "".join(text_parts),
     }
+    if reasoning_toks is not None:
+        rec["reasoning_tokens"] = reasoning_toks
+    return rec
 
 
 def build_prompt_for_target(url: str, model: str, target_tokens: int, tag: str) -> str:
