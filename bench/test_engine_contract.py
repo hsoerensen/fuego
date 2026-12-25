@@ -17,6 +17,7 @@ import argparse
 import json
 import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 
@@ -305,7 +306,7 @@ def run_suite(url: str, skip_batch: bool = False):
     )
 
     # 6b. Requests that finish during prefill (max_tokens=1) overwrite cached KV. A later request must not reuse it.
-    def ask(prompt: str, max_tokens: int):
+    def greedy_chat(prompt: str, max_tokens: int, timeout: float = 180.0):
         return http_json(
             url,
             "/v1/chat/completions",
@@ -316,6 +317,7 @@ def run_suite(url: str, skip_batch: bool = False):
                 "temperature": 0.0,
                 "reasoning_effort": "none",
             },
+            timeout=timeout,
         )
 
     colours = ["red", "blue", "green", "black", "white"]
@@ -331,17 +333,17 @@ def run_suite(url: str, skip_batch: bool = False):
 
     def one_token(idx: int):
         burst.wait(timeout=30)
-        iso_statuses.append(ask(f"{cities} Question {idx}: how many bridges has city 5?", 1)[0])
+        iso_statuses.append(greedy_chat(f"{cities} Question {idx}: how many bridges has city 5?", 1)[0])
 
     # Only a burst that the server batches exercises this, so try a few times.
     for _ in range(3):
-        iso_statuses.append(ask(inventory, 16)[0])
+        iso_statuses.append(greedy_chat(inventory, 16)[0])
         burst_threads = [threading.Thread(target=one_token, args=(i,)) for i in range(2)]
         for t in burst_threads:
             t.start()
         for t in burst_threads:
             t.join()
-        st_iso, iso = ask(inventory, 16)
+        st_iso, iso = greedy_chat(inventory, 16)
         iso_statuses.append(st_iso)
         iso_replies.append(((iso.get("choices") or [{}])[0].get("message") or {}).get("content") or "")
     check(
@@ -361,18 +363,18 @@ def run_suite(url: str, skip_batch: bool = False):
         return u.get("prompt_tokens", 0), (u.get("prompt_tokens_details") or {}).get("cached_tokens", 0)
 
     def short_reply():
-        st, resp = ask("Compute 17 * 23. Reply with only the integer.", 16)
+        st, resp = greedy_chat("Compute 17 * 23. Reply with only the integer.", 16)
         return st, ((resp.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
 
-    long_pt = usage_of(ask(long_chat, 4)[1])[0]
+    long_pt = usage_of(greedy_chat(long_chat, 4)[1])[0]
     st_short, short_txt = short_reply()
     check(
         "short_chat_correct_after_long_chat",
         long_pt > 4200 and st_short == 200 and "391" in short_txt,
         f"status={st_short} long_prompt_tokens={long_pt} reply={short_txt!r}",
     )
-    ask(long_chat, 4)
-    follow_cached = usage_of(ask(follow_up, 4)[1])[1]
+    greedy_chat(long_chat, 4)
+    follow_cached = usage_of(greedy_chat(follow_up, 4)[1])[1]
     st_short, short_txt = short_reply()
     # Only Muse is known to reuse this much here; without the reuse the case is not reached.
     check(
@@ -385,7 +387,7 @@ def run_suite(url: str, skip_batch: bool = False):
     samp_prompt = "Begin your reply with the exact words 'The old lighthouse stood' and continue with two imaginative sentences."
     # Reusing a different number of cached tokens changes the logits slightly, which can change a sampled
     # token. Send the prompt once first so that all three requests below reuse the same prefix.
-    ask(samp_prompt, 4)
+    greedy_chat(samp_prompt, 4)
     st_s1, samp1 = http_json(
         url,
         "/v1/chat/completions",
@@ -627,6 +629,85 @@ def run_suite(url: str, skip_batch: bool = False):
         lp_ok,
         f"status={st_lp} pt={lp_pt} n_lp={len(lp_vals)} mean_nll={mean_nll:.3f}",
     )
+
+    # 10b. Sampling and prompt scoring keep working while other requests are being decoded (Muse only: the
+    # DeepSeek server still decodes both in its greedy batch).
+    if model_id.startswith("muse"):
+        def while_busy(send):
+            """Returns send()'s result, or an error text if it failed or the background load did not run."""
+            load = []
+
+            def background(i: int):
+                body = {"model": model_id, "prompt": f"Write a long story about harbour town number {i}.",
+                        "max_tokens": 400, "temperature": 0.0, "ignore_eos": True}
+                load.append(http_json(url, "/v1/completions", body)[0])
+
+            busy = [threading.Thread(target=background, args=(i,)) for i in range(2)]
+            for t in busy:
+                t.start()
+            time.sleep(1.0)
+            started_busy = not load
+            try:
+                result = send()
+            except OSError as exc:
+                result = repr(exc)
+            for t in busy:
+                t.join()
+            return result if started_busy and load == [200, 200] else f"background load did not run: {load}"
+
+        def two_seeds():
+            replies = []
+            for seed in (1, 2):
+                _, r = http_json(
+                    url,
+                    "/v1/chat/completions",
+                    {
+                        "model": model_id,
+                        "messages": [{"role": "user", "content": "Write two sentences about an invented animal."}],
+                        "max_tokens": 48,
+                        "temperature": 1.0,
+                        "seed": seed,
+                        "reasoning_effort": "none",
+                    },
+                )
+                replies.append(((r.get("choices") or [{}])[0].get("message") or {}).get("content") or "")
+            return replies
+
+        seeded = while_busy(two_seeds)
+        check(
+            "sampling_honored_under_load",
+            isinstance(seeded, list) and all(seeded) and seeded[0] != seeded[1],
+            f"replies={seeded!r}",
+        )
+        busy_lp = while_busy(
+            lambda: http_json(
+                url,
+                "/v1/completions",
+                {"model": model_id, "prompt": lp_prompt, "max_tokens": 1, "temperature": 0.0, "echo": True, "logprobs": 1},
+            )
+        )
+        busy_ok = isinstance(busy_lp, tuple) and busy_lp[0] == 200
+        busy_lps = busy_lp[1]["choices"][0]["logprobs"]["token_logprobs"] if busy_ok else []
+        check(
+            "prompt_logprobs_under_load",
+            len(busy_lps) == lp_pt > 0 and all(abs(a - b) < 0.05 for a, b in zip(busy_lps[1:], lp_vals[1:])),
+            f"result={str(busy_lp)[:160]}",
+        )
+
+        def abandon():
+            """A sampled request whose client gives up while it waits for the batch to finish."""
+            body = {"model": model_id, "prompt": "Once", "max_tokens": 6000, "temperature": 1.0, "ignore_eos": True}
+            try:
+                return http_json(url, "/v1/completions", body, timeout=1.0)
+            except OSError:
+                return "abandoned"
+
+        gave_up = while_busy(abandon)
+        try:
+            after = greedy_chat("Compute 17 * 23. Reply with only the integer.", 16, timeout=30)[0]
+        except OSError as exc:
+            after = repr(exc)
+        check("abandoned_request_does_not_block", gave_up == "abandoned" and after == 200, f"sent={gave_up} after={after}")
 
     # 11. SparkModelBench prefill and c4 compatibility (Muse only)
     if model_id.startswith("muse"):

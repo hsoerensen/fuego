@@ -444,6 +444,20 @@ pub struct GenerateJob {
     pub prompt_logprobs_tx: Option<tokio::sync::oneshot::Sender<(Vec<Option<f64>>, u32, f64)>>,
 }
 
+impl GenerateJob {
+    /// Batched rounds are greedy and return only tokens, so sampled, scoring and FIFO jobs run alone.
+    fn needs_exclusive(&self) -> bool {
+        self.fifo_only || self.temperature > 1e-4 || self.prompt_logprobs_tx.is_some()
+    }
+
+    /// The client disconnected, so nobody receives the result.
+    fn is_abandoned(&self) -> bool {
+        self.stream_tx.as_ref().is_some_and(|tx| tx.is_closed())
+            || self.reply_tx.as_ref().is_some_and(|tx| tx.is_closed())
+            || self.prompt_logprobs_tx.as_ref().is_some_and(|tx| tx.is_closed())
+    }
+}
+
 struct MuseSampleRng {
     state: u64,
 }
@@ -2068,6 +2082,7 @@ async fn handle_completions(State(st): State<AppState>, Json(req): Json<Completi
         return context_overflow_response(st.max_seq, prompt_ids.len(), req.max_tokens);
     }
 
+    let priority = req.priority.as_deref().map(AgentPriority::parse_str).unwrap_or(AgentPriority::Normal);
     let want_prompt_lp = !req.stream && ((req.echo && req.logprobs.is_some()) || req.prompt_logprobs.is_some());
     // Scoring a prompt generates nothing, so it may ask for zero tokens.
     if req.max_tokens == 0 && !want_prompt_lp {
@@ -2084,7 +2099,7 @@ async fn handle_completions(State(st): State<AppState>, Json(req): Json<Completi
                 top_p: 1.0,
                 seed: None,
                 use_spec: false,
-                priority: AgentPriority::Normal,
+                priority,
                 fifo_only: true,
                 ignore_eos: false,
                 cache_salt: None,
@@ -2147,7 +2162,6 @@ async fn handle_completions(State(st): State<AppState>, Json(req): Json<Completi
         .into_response();
     }
 
-    let priority = req.priority.as_deref().map(AgentPriority::parse_str).unwrap_or(AgentPriority::Normal);
     let fifo_only = req.scheduler.as_deref().map(|s| s.eq_ignore_ascii_case("fifo")).unwrap_or(false);
 
     if req.stream {
@@ -2379,16 +2393,18 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
             pending.push_back(job);
         }
 
-        // Fast single-request path (preserves Saguaro, UniVer sampled tree, exact FIFO mode, and 0-overhead C=1!)
-        if active.is_empty() && prefilling.is_empty() && pending.len() == 1 {
-            let front = pending.front().unwrap();
-            let wants_single = front.fifo_only
-                || front.prompt_logprobs_tx.is_some()
-                || worker.saguaro.is_some()
-                || front.temperature > 1e-4
-                || !front.use_spec
-                || front.max_tokens <= 1;
-            if wants_single {
+        // An abandoned exclusive job would otherwise hold up everything behind it for its whole run.
+        pending.retain(|job| !job.is_abandoned());
+        // Stable, so equal priorities keep their arrival order.
+        pending.make_contiguous().sort_by(|a, b| b.priority.cmp(&a.priority));
+
+        // Single-request path (preserves Saguaro, UniVer sampled tree, FIFO order within one priority, and 0-overhead C=1!)
+        if active.is_empty() && prefilling.is_empty() {
+            let alone = pending.len() == 1;
+            let wants_single = |job: &GenerateJob| {
+                job.needs_exclusive() || (alone && (worker.saguaro.is_some() || !job.use_spec || job.max_tokens <= 1))
+            };
+            if pending.front().is_some_and(wants_single) {
                 let job = pending.pop_front().unwrap();
                 if let Some(lptx) = job.prompt_logprobs_tx {
                     let res = worker.compute_prompt_logprobs(&job.prompt_ids);
@@ -2414,44 +2430,18 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
                 continue;
             }
         }
-        if active.is_empty()
-            && prefilling.is_empty()
-            && pending
-                .front()
-                .map(|j| j.fifo_only || j.temperature > 1e-4 || j.prompt_logprobs_tx.is_some())
-                .unwrap_or(false)
-        {
-            let job = pending.pop_front().unwrap();
-            if let Some(lptx) = job.prompt_logprobs_tx {
-                let res = worker.compute_prompt_logprobs(&job.prompt_ids);
-                let _ = lptx.send(res);
-                continue;
-            }
-            let out = worker.generate(
-                &job.prompt_ids,
-                job.max_tokens,
-                job.temperature,
-                job.top_p,
-                job.seed,
-                job.use_spec,
-                job.ignore_eos,
-                &job.cache_salt,
-                &job.stream_tx,
-            );
-            if let Some(stx) = job.stream_tx {
-                let _ = stx.send(StreamItem::Done(out));
-            } else if let Some(rtx) = job.reply_tx {
-                let _ = rtx.send(out);
-            }
-            continue;
-        }
 
         // Admit pending jobs into free KV slots, prioritizing Critical/High requests first!
         if !pending.is_empty() && (active.len() + prefilling.len()) < max_slots {
-            let mut v: Vec<GenerateJob> = pending.drain(..).collect();
-            v.sort_by(|a, b| b.priority.cmp(&a.priority));
+            let v: Vec<GenerateJob> = pending.drain(..).collect();
+            // Jobs behind an exclusive one wait too. Otherwise a steady stream of batchable requests of the
+            // same priority would keep the batch busy and the exclusive job would never run.
+            let mut exclusive_waiting = false;
             for job in v {
-                if let Some(slot_id) = slot_busy.iter().position(|&b| !b) {
+                exclusive_waiting |= job.needs_exclusive();
+                if exclusive_waiting {
+                    pending.push_back(job);
+                } else if let Some(slot_id) = slot_busy.iter().position(|&b| !b) {
                     slot_busy[slot_id] = true;
                     let prompt_len = job
                         .prompt_ids
