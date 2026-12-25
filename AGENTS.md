@@ -1,5 +1,11 @@
 # Fuego agent guidance
 
+## Outside contributors and their agents
+
+Follow [CONTRIBUTING.md](CONTRIBUTING.md). The internal Pad, Fleet, Orca and Main GO procedures below do not apply to you. You may propose changes within the repository rules in CONTRIBUTING.md; never edit benchmark numbers, artifacts, checksums or protocol files by hand. Give the checks and Spark evidence requested there in your PR. The maintainer reviews the diff and supplies the independent verification and merge decision.
+
+## Maintainer procedures
+
 These instructions apply to every coding agent in this repository. Open the matching routes in [.omp/AGENTS.md](.omp/AGENTS.md) before acting.
 
 ## Project context

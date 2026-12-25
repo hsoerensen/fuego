@@ -11,9 +11,9 @@ Welcome! Fuego is an opinionated LLM inference engine and benchmark suite built 
 
 ### 1. Fast CPU & Registry Checks (automatic on every PR)
 
-These checks run on GitHub-hosted `ubuntu-latest` runners for every PR, for `main` and in the merge queue. For contributors without write access, a maintainer approves each run first. Rust and CUDA checks need a DGX Spark and are not part of this CI; run `scripts/ci_spark.sh` on your own Spark (see below).
+These checks run on GitHub-hosted `ubuntu-latest` runners for every PR, for `main` and in the merge queue. For contributors without write access, a maintainer approves each run first. GPU checks need a DGX Spark; run `scripts/ci_spark.sh` on your own Spark when required (see below).
 
-Run the exact same checks locally before opening a PR:
+Run the registry checks locally before opening a PR. The workflow in [ci.yml](.github/workflows/ci.yml) is the authoritative list of public CI checks:
 
 ```bash
 python3 bench/results/validate.py
@@ -25,7 +25,7 @@ python3 -m unittest bench/results/test_validate.py -v
 1. Fork `swenor-consulting/fuego` and open a PR against `main`.
 2. Confirm the public GitHub Actions check (`Registry, Protocol & Harness Checks` on `ubuntu-latest`) passes green.
 3. For any Rust, CUDA, or server change, run `./scripts/ci_spark.sh --url http://127.0.0.1:18080` against your clean PR commit on your own DGX Spark (add `--sparkmodelbench` for kernel, sampling, or serving changes) and paste the generated **Spark CI Proof** block into the PR description.
-4. Once your Spark proof and public CI are green, the maintainer reads the diff, confirms it on their Sparks and merges to `main`.
+4. A pasted proof block is your claim, not independent verification. The maintainer reads the diff and runs their own checks on their Sparks; that run is the gate before merging to `main`.
 
 ### 2. Rust Unit Tests & Release Build (on DGX Spark)
 
@@ -47,6 +47,8 @@ python3 bench/test_engine_contract.py --url http://127.0.0.1:18080
 This checks 13 live HTTP/SSE invariants including SSE/non-stream parity, reasoning-off zero thinking tokens, mid-thought truncation isolation, HTTP 400 overflow, C=4 batched greedy correctness, multi-turn prefix cache reuse, forced-prefix `temperature` + `top_p` sampling past token 1, deterministic seed repeatability, `tool_calls` parsing, and 8K long-context needle retrieval.
 
 ### 4. Spark Hardware + SparkModelBench CI Gate
+
+Running `ci_spark.sh` on a pull request executes that pull request’s code as your user, including `validate.py`, tests and `build.rs`. Read the diff first and use an account without credentials.
 
 ```bash
 ./scripts/ci_spark.sh --url http://127.0.0.1:18080
