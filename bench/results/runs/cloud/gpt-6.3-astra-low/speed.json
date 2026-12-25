@@ -1,0 +1,80 @@
+{
+  "model_id": "gpt-6.3-astra",
+  "model_version": "gpt-6.3-astra",
+  "reasoning_effort": "low",
+  "access_path": "subscription-cli",
+  "tools_enabled": false,
+  "web_search_enabled": false,
+  "measured_at": "2026-12-25T14:41:14Z",
+  "output_budget": 256,
+  "sizes": {
+    "8192": {
+      "fresh": [
+        {
+          "prompt_id": "cloud_gpt-6.3-astra_low_ctx8192_r1",
+          "prompt_tokens": 8187,
+          "completion_tokens": 392,
+          "reasoning_tokens": 0,
+          "delivery": "buffered",
+          "token_source": "provider",
+          "total_ms": 10930.89,
+          "finish_reason": "stop"
+        },
+        {
+          "prompt_id": "cloud_gpt-6.3-astra_low_ctx8192_r2",
+          "prompt_tokens": 8187,
+          "completion_tokens": 423,
+          "reasoning_tokens": 0,
+          "delivery": "buffered",
+          "token_source": "provider",
+          "total_ms": 11489.28,
+          "finish_reason": "stop"
+        },
+        {
+          "prompt_id": "cloud_gpt-6.3-astra_low_ctx8192_r3",
+          "prompt_tokens": 8187,
+          "completion_tokens": 416,
+          "reasoning_tokens": 0,
+          "delivery": "buffered",
+          "token_source": "provider",
+          "total_ms": 11729.25,
+          "finish_reason": "stop"
+        }
+      ]
+    },
+    "32768": {
+      "fresh": [
+        {
+          "prompt_id": "cloud_gpt-6.3-astra_low_ctx32768_r1",
+          "prompt_tokens": 32757,
+          "completion_tokens": 434,
+          "reasoning_tokens": 0,
+          "delivery": "buffered",
+          "token_source": "provider",
+          "total_ms": 11723.08,
+          "finish_reason": "stop"
+        },
+        {
+          "prompt_id": "cloud_gpt-6.3-astra_low_ctx32768_r2",
+          "prompt_tokens": 32757,
+          "completion_tokens": 438,
+          "reasoning_tokens": 0,
+          "delivery": "buffered",
+          "token_source": "provider",
+          "total_ms": 11725.96,
+          "finish_reason": "stop"
+        },
+        {
+          "prompt_id": "cloud_gpt-6.3-astra_low_ctx32768_r3",
+          "prompt_tokens": 32757,
+          "completion_tokens": 474,
+          "reasoning_tokens": 0,
+          "delivery": "buffered",
+          "token_source": "provider",
+          "total_ms": 12575.28,
+          "finish_reason": "stop"
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,80 @@
+{
+  "model_id": "gpt-6-luna",
+  "model_version": "gpt-6-luna",
+  "reasoning_effort": "medium",
+  "access_path": "subscription-cli",
+  "tools_enabled": false,
+  "web_search_enabled": false,
+  "measured_at": "2026-12-25T14:37:44Z",
+  "output_budget": 256,
+  "sizes": {
+    "8192": {
+      "fresh": [
+        {
+          "prompt_id": "cloud_gpt-6-luna_medium_ctx8192_r1",
+          "prompt_tokens": 8201,
+          "completion_tokens": 507,
+          "reasoning_tokens": 0,
+          "delivery": "buffered",
+          "token_source": "provider",
+          "total_ms": 11050.91,
+          "finish_reason": "stop"
+        },
+        {
+          "prompt_id": "cloud_gpt-6-luna_medium_ctx8192_r2",
+          "prompt_tokens": 8201,
+          "completion_tokens": 484,
+          "reasoning_tokens": 0,
+          "delivery": "buffered",
+          "token_source": "provider",
+          "total_ms": 10553.33,
+          "finish_reason": "stop"
+        },
+        {
+          "prompt_id": "cloud_gpt-6-luna_medium_ctx8192_r3",
+          "prompt_tokens": 8201,
+          "completion_tokens": 495,
+          "reasoning_tokens": 0,
+          "delivery": "buffered",
+          "token_source": "provider",
+          "total_ms": 10909.92,
+          "finish_reason": "stop"
+        }
+      ]
+    },
+    "32768": {
+      "fresh": [
+        {
+          "prompt_id": "cloud_gpt-6-luna_medium_ctx32768_r1",
+          "prompt_tokens": 32777,
+          "completion_tokens": 488,
+          "reasoning_tokens": 0,
+          "delivery": "buffered",
+          "token_source": "provider",
+          "total_ms": 12171.95,
+          "finish_reason": "stop"
+        },
+        {
+          "prompt_id": "cloud_gpt-6-luna_medium_ctx32768_r2",
+          "prompt_tokens": 32777,
+          "completion_tokens": 408,
+          "reasoning_tokens": 0,
+          "delivery": "buffered",
+          "token_source": "provider",
+          "total_ms": 9696.25,
+          "finish_reason": "stop"
+        },
+        {
+          "prompt_id": "cloud_gpt-6-luna_medium_ctx32768_r3",
+          "prompt_tokens": 32777,
+          "completion_tokens": 443,
+          "reasoning_tokens": 0,
+          "delivery": "buffered",
+          "token_source": "provider",
+          "total_ms": 10024.4,
+          "finish_reason": "stop"
+        }
+      ]
+    }
+  }
+}

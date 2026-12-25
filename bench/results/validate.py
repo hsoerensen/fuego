@@ -163,6 +163,11 @@ def validate():
                             pos(tr.get("ttft_ms"), f"speed.{key}.context_sweep.{sz_k}.{kind}[{ti}].ttft_ms")
                             pos(tr.get("decode_tps"), f"speed.{key}.context_sweep.{sz_k}.{kind}[{ti}].decode_tps")
                             pos(tr.get("total_ms"), f"speed.{key}.context_sweep.{sz_k}.{kind}[{ti}].total_ms")
+                            if status.get(key) == "ready" and cs.get("engine_revision") != "949a7f0131be04e5971aac006130ddaf66b24d58":
+                                rt = tr.get("reasoning_tokens")
+                                req(type(rt) is int and rt >= 0, f"speed.{key}.context_sweep.{sz_k}.{kind}[{ti}]: missing reasoning_tokens")
+                                if cs.get("reasoning_effort") == "none":
+                                    req(rt == 0, f"speed.{key}.context_sweep.{sz_k}.{kind}[{ti}]: effort=none requires reasoning_tokens=0")
 
     # Quality
     quality = data["quality"]

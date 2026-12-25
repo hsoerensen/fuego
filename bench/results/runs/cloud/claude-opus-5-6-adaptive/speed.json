@@ -1,0 +1,132 @@
+{
+  "model_id": "claude-opus-5-6",
+  "model_version": "claude-opus-5-6",
+  "reasoning_effort": "adaptive",
+  "access_path": "subscription-cli",
+  "tools_enabled": false,
+  "web_search_enabled": false,
+  "measured_at": "2026-12-25T14:36:47Z",
+  "output_budget": 256,
+  "sizes": {
+    "1024": {
+      "fresh": [
+        {
+          "prompt_id": "cloud_claude-opus-5-6_adaptive_ctx1024_r1",
+          "prompt_tokens": 1034,
+          "completion_tokens": 831,
+          "reasoning_tokens": 0,
+          "delivery": "streamed",
+          "token_source": "provider",
+          "ttft_ms": 833.33,
+          "decode_tps": 152.25,
+          "total_ms": 6284.77,
+          "finish_reason": "end_turn"
+        },
+        {
+          "prompt_id": "cloud_claude-opus-5-6_adaptive_ctx1024_r2",
+          "prompt_tokens": 1034,
+          "completion_tokens": 888,
+          "reasoning_tokens": 0,
+          "delivery": "streamed",
+          "token_source": "provider",
+          "ttft_ms": 673.18,
+          "decode_tps": 150.65,
+          "total_ms": 6561.0,
+          "finish_reason": "end_turn"
+        },
+        {
+          "prompt_id": "cloud_claude-opus-5-6_adaptive_ctx1024_r3",
+          "prompt_tokens": 1034,
+          "completion_tokens": 901,
+          "reasoning_tokens": 0,
+          "delivery": "streamed",
+          "token_source": "provider",
+          "ttft_ms": 712.14,
+          "decode_tps": 142.41,
+          "total_ms": 7031.84,
+          "finish_reason": "end_turn"
+        }
+      ]
+    },
+    "8192": {
+      "fresh": [
+        {
+          "prompt_id": "cloud_claude-opus-5-6_adaptive_ctx8192_r1",
+          "prompt_tokens": 8202,
+          "completion_tokens": 916,
+          "reasoning_tokens": 0,
+          "delivery": "streamed",
+          "token_source": "provider",
+          "ttft_ms": 927.52,
+          "decode_tps": 148.17,
+          "total_ms": 7102.83,
+          "finish_reason": "end_turn"
+        },
+        {
+          "prompt_id": "cloud_claude-opus-5-6_adaptive_ctx8192_r2",
+          "prompt_tokens": 8202,
+          "completion_tokens": 827,
+          "reasoning_tokens": 0,
+          "delivery": "streamed",
+          "token_source": "provider",
+          "ttft_ms": 1166.01,
+          "decode_tps": 150.18,
+          "total_ms": 6666.0,
+          "finish_reason": "end_turn"
+        },
+        {
+          "prompt_id": "cloud_claude-opus-5-6_adaptive_ctx8192_r3",
+          "prompt_tokens": 8202,
+          "completion_tokens": 868,
+          "reasoning_tokens": 0,
+          "delivery": "streamed",
+          "token_source": "provider",
+          "ttft_ms": 732.07,
+          "decode_tps": 153.62,
+          "total_ms": 6375.99,
+          "finish_reason": "end_turn"
+        }
+      ]
+    },
+    "32768": {
+      "fresh": [
+        {
+          "prompt_id": "cloud_claude-opus-5-6_adaptive_ctx32768_r1",
+          "prompt_tokens": 32778,
+          "completion_tokens": 836,
+          "reasoning_tokens": 0,
+          "delivery": "streamed",
+          "token_source": "provider",
+          "ttft_ms": 787.54,
+          "decode_tps": 149.05,
+          "total_ms": 6389.67,
+          "finish_reason": "end_turn"
+        },
+        {
+          "prompt_id": "cloud_claude-opus-5-6_adaptive_ctx32768_r2",
+          "prompt_tokens": 32778,
+          "completion_tokens": 879,
+          "reasoning_tokens": 0,
+          "delivery": "streamed",
+          "token_source": "provider",
+          "ttft_ms": 766.73,
+          "decode_tps": 150.48,
+          "total_ms": 6601.49,
+          "finish_reason": "end_turn"
+        },
+        {
+          "prompt_id": "cloud_claude-opus-5-6_adaptive_ctx32768_r3",
+          "prompt_tokens": 32778,
+          "completion_tokens": 949,
+          "reasoning_tokens": 0,
+          "delivery": "streamed",
+          "token_source": "provider",
+          "ttft_ms": 857.79,
+          "decode_tps": 150.06,
+          "total_ms": 7175.46,
+          "finish_reason": "end_turn"
+        }
+      ]
+    }
+  }
+}

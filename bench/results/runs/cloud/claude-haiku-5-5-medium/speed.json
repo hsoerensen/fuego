@@ -1,0 +1,132 @@
+{
+  "model_id": "claude-haiku-5-5",
+  "model_version": "claude-haiku-5-5",
+  "reasoning_effort": "medium",
+  "access_path": "subscription-cli",
+  "tools_enabled": false,
+  "web_search_enabled": false,
+  "measured_at": "2026-12-25T14:40:50Z",
+  "output_budget": 256,
+  "sizes": {
+    "1024": {
+      "fresh": [
+        {
+          "prompt_id": "cloud_claude-haiku-5-5_medium_ctx1024_r1",
+          "prompt_tokens": 1033,
+          "completion_tokens": 857,
+          "reasoning_tokens": 1322,
+          "delivery": "streamed",
+          "token_source": "provider",
+          "ttft_ms": 5074.67,
+          "decode_tps": 331.99,
+          "total_ms": 7653.03,
+          "finish_reason": "end_turn"
+        },
+        {
+          "prompt_id": "cloud_claude-haiku-5-5_medium_ctx1024_r2",
+          "prompt_tokens": 1033,
+          "completion_tokens": 964,
+          "reasoning_tokens": 1241,
+          "delivery": "streamed",
+          "token_source": "provider",
+          "ttft_ms": 4967.61,
+          "decode_tps": 342.09,
+          "total_ms": 7782.64,
+          "finish_reason": "end_turn"
+        },
+        {
+          "prompt_id": "cloud_claude-haiku-5-5_medium_ctx1024_r3",
+          "prompt_tokens": 1033,
+          "completion_tokens": 1122,
+          "reasoning_tokens": 866,
+          "delivery": "streamed",
+          "token_source": "provider",
+          "ttft_ms": 3785.01,
+          "decode_tps": 301.5,
+          "total_ms": 7503.03,
+          "finish_reason": "end_turn"
+        }
+      ]
+    },
+    "8192": {
+      "fresh": [
+        {
+          "prompt_id": "cloud_claude-haiku-5-5_medium_ctx8192_r1",
+          "prompt_tokens": 8201,
+          "completion_tokens": 1191,
+          "reasoning_tokens": 1471,
+          "delivery": "streamed",
+          "token_source": "provider",
+          "ttft_ms": 5980.72,
+          "decode_tps": 346.14,
+          "total_ms": 9418.65,
+          "finish_reason": "end_turn"
+        },
+        {
+          "prompt_id": "cloud_claude-haiku-5-5_medium_ctx8192_r2",
+          "prompt_tokens": 8201,
+          "completion_tokens": 998,
+          "reasoning_tokens": 1133,
+          "delivery": "streamed",
+          "token_source": "provider",
+          "ttft_ms": 4768.41,
+          "decode_tps": 326.88,
+          "total_ms": 7818.51,
+          "finish_reason": "end_turn"
+        },
+        {
+          "prompt_id": "cloud_claude-haiku-5-5_medium_ctx8192_r3",
+          "prompt_tokens": 8201,
+          "completion_tokens": 886,
+          "reasoning_tokens": 1167,
+          "delivery": "streamed",
+          "token_source": "provider",
+          "ttft_ms": 4816.21,
+          "decode_tps": 324.14,
+          "total_ms": 7546.54,
+          "finish_reason": "end_turn"
+        }
+      ]
+    },
+    "32768": {
+      "fresh": [
+        {
+          "prompt_id": "cloud_claude-haiku-5-5_medium_ctx32768_r1",
+          "prompt_tokens": 32777,
+          "completion_tokens": 1106,
+          "reasoning_tokens": 1410,
+          "delivery": "streamed",
+          "token_source": "provider",
+          "ttft_ms": 5554.92,
+          "decode_tps": 333.98,
+          "total_ms": 8863.51,
+          "finish_reason": "end_turn"
+        },
+        {
+          "prompt_id": "cloud_claude-haiku-5-5_medium_ctx32768_r2",
+          "prompt_tokens": 32777,
+          "completion_tokens": 1016,
+          "reasoning_tokens": 1249,
+          "delivery": "streamed",
+          "token_source": "provider",
+          "ttft_ms": 5153.37,
+          "decode_tps": 330.5,
+          "total_ms": 8224.52,
+          "finish_reason": "end_turn"
+        },
+        {
+          "prompt_id": "cloud_claude-haiku-5-5_medium_ctx32768_r3",
+          "prompt_tokens": 32777,
+          "completion_tokens": 983,
+          "reasoning_tokens": 1386,
+          "delivery": "streamed",
+          "token_source": "provider",
+          "ttft_ms": 5928.74,
+          "decode_tps": 325.99,
+          "total_ms": 8941.1,
+          "finish_reason": "end_turn"
+        }
+      ]
+    }
+  }
+}

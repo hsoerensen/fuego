@@ -3,7 +3,7 @@
   "protocol_sha256": "4348240469357cc5c931d14f881af06a4b3e6640c7cce7c7f09063c836c34ff0",
   "models": {
     "claude-fable-5-2-adaptive": {
-      "status": "tuning",
+      "status": "ready",
       "provider": "Anthropic",
       "model_id": "claude-fable-5-2",
       "model_version": "claude-fable-5-2",
@@ -12,9 +12,11 @@
       "access_path": "subscription-cli",
       "tools_enabled": false,
       "web_search_enabled": false,
-      "measured_at": "2026-12-25T05:54:57Z",
+      "measured_at": "2026-12-25T14:36:57Z",
       "protocol_sha256": "6b69ab3e20ab155fd5053ecfb0bcb14f78f575ddf56a667f514a9aa2aaa647c3",
-      "eval_sha256": "b6859691cff9223213637cc378f5c927b174c658a85d1e42108c493c53eac2dd"
+      "eval_sha256": "b6859691cff9223213637cc378f5c927b174c658a85d1e42108c493c53eac2dd",
+      "is_default": true,
+      "speed_sha256": "f3fe14a2ed55b5f1034f438edfdabb43525dbb74ac9532acffaa92cd90f22fc3"
     },
     "claude-fable-5-2-high": {
       "status": "tuning",
@@ -31,7 +33,7 @@
       "eval_sha256": "f560f7b30167594a40e528af9256bff65d40469fa305ab583d8753680e77ce3e"
     },
     "claude-fable-5-2-low": {
-      "status": "tuning",
+      "status": "ready",
       "provider": "Anthropic",
       "model_id": "claude-fable-5-2",
       "model_version": "claude-fable-5-2",
@@ -40,12 +42,13 @@
       "access_path": "subscription-cli",
       "tools_enabled": false,
       "web_search_enabled": false,
-      "measured_at": "2026-12-25T06:21:39Z",
+      "measured_at": "2026-12-25T14:38:14Z",
       "protocol_sha256": "832e1c036f529cf72399af2bbd3e433642a21063c9df4dc7f564f27ec2cb5a81",
-      "eval_sha256": "a581985bb7b40f81952e6ac1953fbade3d2de88197ae4d243fc9217ef9471e81"
+      "eval_sha256": "a581985bb7b40f81952e6ac1953fbade3d2de88197ae4d243fc9217ef9471e81",
+      "speed_sha256": "b74044524af942af49b7c6e90e6a0dee0e8b7abf41de4fac41c091b9d8f455c3"
     },
     "claude-fable-5-2-medium": {
-      "status": "tuning",
+      "status": "ready",
       "provider": "Anthropic",
       "model_id": "claude-fable-5-2",
       "model_version": "claude-fable-5-2",
@@ -54,12 +57,13 @@
       "access_path": "subscription-cli",
       "tools_enabled": false,
       "web_search_enabled": false,
-      "measured_at": "2026-12-25T06:51:48Z",
+      "measured_at": "2026-12-25T14:40:37Z",
       "protocol_sha256": "26b32742a16aa0431868d315b05b802cbc42e9a72a96f3860b59afb2ae13d40c",
-      "eval_sha256": "7a6a559ac5b38bd550a3a1ea9404d96e4a47931537536261e8c4a7596d3b400c"
+      "eval_sha256": "7a6a559ac5b38bd550a3a1ea9404d96e4a47931537536261e8c4a7596d3b400c",
+      "speed_sha256": "f9b5865055b3239b113b2aa795c9bf2dfa244dd96ce28a8f86822927eee05827"
     },
     "claude-haiku-5-5-low": {
-      "status": "tuning",
+      "status": "ready",
       "provider": "Anthropic",
       "model_id": "claude-haiku-5-5",
       "model_version": "claude-haiku-5-5",
@@ -68,12 +72,13 @@
       "access_path": "subscription-cli",
       "tools_enabled": false,
       "web_search_enabled": false,
-      "measured_at": "2026-12-25T06:01:12Z",
+      "measured_at": "2026-12-25T14:38:42Z",
       "protocol_sha256": "832e1c036f529cf72399af2bbd3e433642a21063c9df4dc7f564f27ec2cb5a81",
-      "eval_sha256": "4f4c806db43190f1a7a221c3a66822b4d8a706363aafcf2d7b9fe3797a8bc706"
+      "eval_sha256": "4f4c806db43190f1a7a221c3a66822b4d8a706363aafcf2d7b9fe3797a8bc706",
+      "speed_sha256": "f53ac5909b685eb1266d9abe1625a42a16fc0684bc5732ef10ae9115ae8781ed"
     },
     "claude-haiku-5-5-medium": {
-      "status": "tuning",
+      "status": "ready",
       "provider": "Anthropic",
       "model_id": "claude-haiku-5-5",
       "model_version": "claude-haiku-5-5",
@@ -82,9 +87,10 @@
       "access_path": "subscription-cli",
       "tools_enabled": false,
       "web_search_enabled": false,
-      "measured_at": "2026-12-25T06:33:15Z",
+      "measured_at": "2026-12-25T14:40:50Z",
       "protocol_sha256": "26b32742a16aa0431868d315b05b802cbc42e9a72a96f3860b59afb2ae13d40c",
-      "eval_sha256": "47062921c60096c8394ea32c8c4ef30c01c9afe1f8f773e1bb42cd6a7fe3e8c2"
+      "eval_sha256": "47062921c60096c8394ea32c8c4ef30c01c9afe1f8f773e1bb42cd6a7fe3e8c2",
+      "speed_sha256": "d7cfe5b821917748360f56c32006a3867366418fb5da3296e9a2cb10e09f5780"
     },
     "claude-haiku-5-5-none": {
       "status": "ready",
@@ -99,10 +105,11 @@
       "measured_at": "2026-12-25T05:27:57Z",
       "protocol_sha256": "4348240469357cc5c931d14f881af06a4b3e6640c7cce7c7f09063c836c34ff0",
       "eval_sha256": "026a60bd9490ec51b1506f18a00fba15d484ef7cb3394d84492993b514878f91",
-      "speed_sha256": "f8fc6825c3eef2dc99851a5dbc2cbbe58d334ba3a91bab19b3544a8195eeaee8"
+      "speed_sha256": "f8fc6825c3eef2dc99851a5dbc2cbbe58d334ba3a91bab19b3544a8195eeaee8",
+      "is_default": true
     },
     "claude-opus-5-6-adaptive": {
-      "status": "tuning",
+      "status": "ready",
       "provider": "Anthropic",
       "model_id": "claude-opus-5-6",
       "model_version": "claude-opus-5-6",
@@ -111,9 +118,11 @@
       "access_path": "subscription-cli",
       "tools_enabled": false,
       "web_search_enabled": false,
-      "measured_at": "2026-12-25T05:23:21Z",
+      "measured_at": "2026-12-25T14:36:47Z",
       "protocol_sha256": "6b69ab3e20ab155fd5053ecfb0bcb14f78f575ddf56a667f514a9aa2aaa647c3",
-      "eval_sha256": "2f5a49cd4353da00687c170dc190abee366403f891df2c9a5d353ff546cc437d"
+      "eval_sha256": "2f5a49cd4353da00687c170dc190abee366403f891df2c9a5d353ff546cc437d",
+      "is_default": true,
+      "speed_sha256": "8efd58cca5e4f27f2c589d5714a1628a4f11db35764d656e89564dfe6c857b38"
     },
     "claude-opus-5-6-high": {
       "status": "tuning",
@@ -130,7 +139,7 @@
       "eval_sha256": "a64273d0054789cf6098ae18e18eb7fff653ea2f6b7d7cec0b4164ec7db6eade"
     },
     "claude-opus-5-6-low": {
-      "status": "tuning",
+      "status": "ready",
       "provider": "Anthropic",
       "model_id": "claude-opus-5-6",
       "model_version": "claude-opus-5-6",
@@ -139,12 +148,13 @@
       "access_path": "subscription-cli",
       "tools_enabled": false,
       "web_search_enabled": false,
-      "measured_at": "2026-12-25T06:01:00Z",
+      "measured_at": "2026-12-25T14:39:19Z",
       "protocol_sha256": "832e1c036f529cf72399af2bbd3e433642a21063c9df4dc7f564f27ec2cb5a81",
-      "eval_sha256": "065b15c60b6e9560acc6ab3c32437a6b04c705aaaef8fee426ef819dbd7a6e86"
+      "eval_sha256": "065b15c60b6e9560acc6ab3c32437a6b04c705aaaef8fee426ef819dbd7a6e86",
+      "speed_sha256": "be8afbd45a35ff2283c7f202a0fa23f415c353d197afe3801206c2ffae9bf372"
     },
     "claude-opus-5-6-medium": {
-      "status": "tuning",
+      "status": "ready",
       "provider": "Anthropic",
       "model_id": "claude-opus-5-6",
       "model_version": "claude-opus-5-6",
@@ -153,12 +163,13 @@
       "access_path": "subscription-cli",
       "tools_enabled": false,
       "web_search_enabled": false,
-      "measured_at": "2026-12-25T06:47:35Z",
+      "measured_at": "2026-12-25T14:41:45Z",
       "protocol_sha256": "26b32742a16aa0431868d315b05b802cbc42e9a72a96f3860b59afb2ae13d40c",
-      "eval_sha256": "4dc4b9c58c7989c8e0ca23ab7edf176439c62de564dd868e003ee900bf763c43"
+      "eval_sha256": "4dc4b9c58c7989c8e0ca23ab7edf176439c62de564dd868e003ee900bf763c43",
+      "speed_sha256": "b0ddb6a7ea8938c8849e8fcdf16415c0beae4bb7227c9f604ae304a3a7709d73"
     },
     "claude-sonnet-5-6-adaptive": {
-      "status": "tuning",
+      "status": "ready",
       "provider": "Anthropic",
       "model_id": "claude-sonnet-5-6",
       "model_version": "claude-sonnet-5-6",
@@ -167,9 +178,11 @@
       "access_path": "subscription-cli",
       "tools_enabled": false,
       "web_search_enabled": false,
-      "measured_at": "2026-12-25T04:56:42Z",
+      "measured_at": "2026-12-25T14:37:37Z",
       "protocol_sha256": "6b69ab3e20ab155fd5053ecfb0bcb14f78f575ddf56a667f514a9aa2aaa647c3",
-      "eval_sha256": "86deab4953e3825974348cf7633b36dc17f89b0be8e0826d88b40de1c31679a8"
+      "eval_sha256": "86deab4953e3825974348cf7633b36dc17f89b0be8e0826d88b40de1c31679a8",
+      "is_default": true,
+      "speed_sha256": "eb4c33768405b710263829060fd06dab62edf9e43ad344f2cf383f4dd0ecc598"
     },
     "claude-sonnet-5-6-high": {
       "status": "tuning",
@@ -186,7 +199,7 @@
       "eval_sha256": "c24986a133f5ba3d3801446e66180d49e09bcc45bffbcdbf41b77f38acdbc4ba"
     },
     "claude-sonnet-5-6-low": {
-      "status": "tuning",
+      "status": "ready",
       "provider": "Anthropic",
       "model_id": "claude-sonnet-5-6",
       "model_version": "claude-sonnet-5-6",
@@ -195,12 +208,13 @@
       "access_path": "subscription-cli",
       "tools_enabled": false,
       "web_search_enabled": false,
-      "measured_at": "2026-12-25T05:56:17Z",
+      "measured_at": "2026-12-25T14:39:33Z",
       "protocol_sha256": "832e1c036f529cf72399af2bbd3e433642a21063c9df4dc7f564f27ec2cb5a81",
-      "eval_sha256": "323990c3ff986a6b22d9cb312f43364f361367547445fabff2a5730669fba71e"
+      "eval_sha256": "323990c3ff986a6b22d9cb312f43364f361367547445fabff2a5730669fba71e",
+      "speed_sha256": "a0683012b8d67cadf24cc5484e44dcbffb4cd2204fd850fbdc41b2c6271f63f0"
     },
     "claude-sonnet-5-6-medium": {
-      "status": "tuning",
+      "status": "ready",
       "provider": "Anthropic",
       "model_id": "claude-sonnet-5-6",
       "model_version": "claude-sonnet-5-6",
@@ -209,9 +223,10 @@
       "access_path": "subscription-cli",
       "tools_enabled": false,
       "web_search_enabled": false,
-      "measured_at": "2026-12-25T06:23:44Z",
+      "measured_at": "2026-12-25T14:41:42Z",
       "protocol_sha256": "26b32742a16aa0431868d315b05b802cbc42e9a72a96f3860b59afb2ae13d40c",
-      "eval_sha256": "fbcaea35eda17278ff934d96c92d5ef2ad93053af953b8f03625c9c5e4d2e403"
+      "eval_sha256": "fbcaea35eda17278ff934d96c92d5ef2ad93053af953b8f03625c9c5e4d2e403",
+      "speed_sha256": "17bad1c44e6ce97da928b860e77bf31e768304d4b93de7becf10d0fba60e1892"
     },
     "gpt-6-luna-high": {
       "status": "tuning",
@@ -228,7 +243,7 @@
       "eval_sha256": "88d7aea5326e38fb68a8432510c507c49bcb0a2fb2c68918f6e6693a3609bfce"
     },
     "gpt-6-luna-low": {
-      "status": "tuning",
+      "status": "ready",
       "provider": "OpenAI",
       "model_id": "gpt-6-luna",
       "model_version": "gpt-6-luna",
@@ -237,12 +252,13 @@
       "access_path": "subscription-cli",
       "tools_enabled": false,
       "web_search_enabled": false,
-      "measured_at": "2026-12-25T04:19:40Z",
+      "measured_at": "2026-12-25T14:38:47Z",
       "protocol_sha256": "832e1c036f529cf72399af2bbd3e433642a21063c9df4dc7f564f27ec2cb5a81",
-      "eval_sha256": "64221a9b132da0835e469792dc144b1cb9ee8408f281baaf2af1888d17d2411a"
+      "eval_sha256": "64221a9b132da0835e469792dc144b1cb9ee8408f281baaf2af1888d17d2411a",
+      "speed_sha256": "50a74db069f706e369052ffc9ad839c9d1c0741cc71a427909d77035eaa28bce"
     },
     "gpt-6-luna-medium": {
-      "status": "tuning",
+      "status": "ready",
       "provider": "OpenAI",
       "model_id": "gpt-6-luna",
       "model_version": "gpt-6-luna",
@@ -251,12 +267,14 @@
       "access_path": "subscription-cli",
       "tools_enabled": false,
       "web_search_enabled": false,
-      "measured_at": "2026-12-25T06:34:22Z",
+      "measured_at": "2026-12-25T14:37:44Z",
       "protocol_sha256": "26b32742a16aa0431868d315b05b802cbc42e9a72a96f3860b59afb2ae13d40c",
-      "eval_sha256": "50d847a3db042c5aad56c676b23fd73dfd9c975b38966b7c5b72ab8fd3a5a1ad"
+      "eval_sha256": "50d847a3db042c5aad56c676b23fd73dfd9c975b38966b7c5b72ab8fd3a5a1ad",
+      "is_default": true,
+      "speed_sha256": "44c92d88cb5041b8d5f92c27dda793923c0712764b0693b2297a7d091448e873"
     },
     "gpt-6-luna-none": {
-      "status": "tuning",
+      "status": "ready",
       "provider": "OpenAI",
       "model_id": "gpt-6-luna",
       "model_version": "gpt-6-luna",
@@ -265,9 +283,10 @@
       "access_path": "subscription-cli",
       "tools_enabled": false,
       "web_search_enabled": false,
-      "measured_at": "2026-12-25T06:00:23Z",
+      "measured_at": "2026-12-25T14:39:53Z",
       "protocol_sha256": "4348240469357cc5c931d14f881af06a4b3e6640c7cce7c7f09063c836c34ff0",
-      "eval_sha256": "9e7163d420bc4f65dae7273a13f4b45bea8b040f994695fbcdc4baa717c6e959"
+      "eval_sha256": "9e7163d420bc4f65dae7273a13f4b45bea8b040f994695fbcdc4baa717c6e959",
+      "speed_sha256": "3b45fa225056c221dba3266e75044e4af03d6cce1d351ecbc9a6ef5d6107851a"
     },
     "gpt-6.1-terra-high": {
       "status": "tuning",
@@ -284,7 +303,7 @@
       "eval_sha256": "cfd7bf4b1cc7f4f34a56c9d5d42ebac19f427f35eda6b034778e4c947677d37e"
     },
     "gpt-6.1-terra-low": {
-      "status": "tuning",
+      "status": "ready",
       "provider": "OpenAI",
       "model_id": "gpt-6.1-terra",
       "model_version": "gpt-6.1-terra",
@@ -293,12 +312,14 @@
       "access_path": "subscription-cli",
       "tools_enabled": false,
       "web_search_enabled": false,
-      "measured_at": "2026-12-25T04:46:58Z",
+      "measured_at": "2026-12-25T14:36:38Z",
       "protocol_sha256": "832e1c036f529cf72399af2bbd3e433642a21063c9df4dc7f564f27ec2cb5a81",
-      "eval_sha256": "7604fee2b8bdaa6a0d68097fcab9441e7aace5bf3f0565432822d123ab2ccd73"
+      "eval_sha256": "7604fee2b8bdaa6a0d68097fcab9441e7aace5bf3f0565432822d123ab2ccd73",
+      "is_default": true,
+      "speed_sha256": "5c259475394f915dfa92aa4e51cb13c14d9229b4b40571f55ac61b91c120f518"
     },
     "gpt-6.1-terra-medium": {
-      "status": "tuning",
+      "status": "ready",
       "provider": "OpenAI",
       "model_id": "gpt-6.1-terra",
       "model_version": "gpt-6.1-terra",
@@ -307,9 +328,10 @@
       "access_path": "subscription-cli",
       "tools_enabled": false,
       "web_search_enabled": false,
-      "measured_at": "2026-12-25T06:37:19Z",
+      "measured_at": "2026-12-25T14:40:48Z",
       "protocol_sha256": "26b32742a16aa0431868d315b05b802cbc42e9a72a96f3860b59afb2ae13d40c",
-      "eval_sha256": "fedaeef49a8bef3880ae1fc9d0bba806553722584eb81dc20c1d1e471e19e127"
+      "eval_sha256": "fedaeef49a8bef3880ae1fc9d0bba806553722584eb81dc20c1d1e471e19e127",
+      "speed_sha256": "be4948cdf1042c037a694c090bf0d5c3f92e0d51e4292cb193c00e0bd90d83df"
     },
     "gpt-6.2-sol-high": {
       "status": "tuning",
@@ -326,7 +348,7 @@
       "eval_sha256": "254e78ac062d05d7e7c0fb719e09e6713abba3ccc737b7c43e836826b1c67162"
     },
     "gpt-6.2-sol-low": {
-      "status": "tuning",
+      "status": "ready",
       "provider": "OpenAI",
       "model_id": "gpt-6.2-sol",
       "model_version": "gpt-6.2-sol",
@@ -335,9 +357,11 @@
       "access_path": "subscription-cli",
       "tools_enabled": false,
       "web_search_enabled": false,
-      "measured_at": "2026-12-25T05:15:42Z",
+      "measured_at": "2026-12-25T14:37:17Z",
       "protocol_sha256": "832e1c036f529cf72399af2bbd3e433642a21063c9df4dc7f564f27ec2cb5a81",
-      "eval_sha256": "54566e161bcbb7dbbf73ef6136b73f2e663d7d3fc10c0cfd1e3d570b399d3d86"
+      "eval_sha256": "54566e161bcbb7dbbf73ef6136b73f2e663d7d3fc10c0cfd1e3d570b399d3d86",
+      "is_default": true,
+      "speed_sha256": "7087074a87ca8ec58085322d3305edc12d49407e26ebe44e53939211a549c41e"
     },
     "gpt-6.2-sol-medium": {
       "status": "tuning",
@@ -382,7 +406,7 @@
       "eval_sha256": "ed74f8582a4fa64f6bce21ff0e6c431ba18d1b9c21146621cf1fa29ca25451fd"
     },
     "gpt-6.3-astra-low": {
-      "status": "tuning",
+      "status": "ready",
       "provider": "OpenAI",
       "model_id": "gpt-6.3-astra",
       "model_version": "gpt-6.3-astra",
@@ -391,9 +415,10 @@
       "access_path": "subscription-cli",
       "tools_enabled": false,
       "web_search_enabled": false,
-      "measured_at": "2026-12-25T05:52:43Z",
+      "measured_at": "2026-12-25T14:41:14Z",
       "protocol_sha256": "832e1c036f529cf72399af2bbd3e433642a21063c9df4dc7f564f27ec2cb5a81",
-      "eval_sha256": "5586eaada72704048da58f8517e5b85199c03f4d38d56eebae249fa9645a67d8"
+      "eval_sha256": "5586eaada72704048da58f8517e5b85199c03f4d38d56eebae249fa9645a67d8",
+      "speed_sha256": "660217a9cf7d327e5a071cba82245424c7c4777c946e765cd892787906322e82"
     },
     "gpt-6.3-astra-medium": {
       "status": "tuning",
@@ -407,7 +432,8 @@
       "web_search_enabled": false,
       "measured_at": "2026-12-25T07:17:35Z",
       "protocol_sha256": "26b32742a16aa0431868d315b05b802cbc42e9a72a96f3860b59afb2ae13d40c",
-      "eval_sha256": "f4553ec7055da475dd98f31df9f9ed919f4d0b8639f985846fbd06b151fa6935"
+      "eval_sha256": "f4553ec7055da475dd98f31df9f9ed919f4d0b8639f985846fbd06b151fa6935",
+      "is_default": true
     }
   }
 }

@@ -1,0 +1,132 @@
+{
+  "model_id": "claude-sonnet-5-6",
+  "model_version": "claude-sonnet-5-6",
+  "reasoning_effort": "adaptive",
+  "access_path": "subscription-cli",
+  "tools_enabled": false,
+  "web_search_enabled": false,
+  "measured_at": "2026-12-25T14:37:37Z",
+  "output_budget": 256,
+  "sizes": {
+    "1024": {
+      "fresh": [
+        {
+          "prompt_id": "cloud_claude-sonnet-5-6_adaptive_ctx1024_r1",
+          "prompt_tokens": 1036,
+          "completion_tokens": 890,
+          "reasoning_tokens": 23,
+          "delivery": "streamed",
+          "token_source": "provider",
+          "ttft_ms": 1362.99,
+          "decode_tps": 200.48,
+          "total_ms": 5797.34,
+          "finish_reason": "end_turn"
+        },
+        {
+          "prompt_id": "cloud_claude-sonnet-5-6_adaptive_ctx1024_r2",
+          "prompt_tokens": 1036,
+          "completion_tokens": 877,
+          "reasoning_tokens": 15,
+          "delivery": "streamed",
+          "token_source": "provider",
+          "ttft_ms": 823.41,
+          "decode_tps": 198.75,
+          "total_ms": 5231.04,
+          "finish_reason": "end_turn"
+        },
+        {
+          "prompt_id": "cloud_claude-sonnet-5-6_adaptive_ctx1024_r3",
+          "prompt_tokens": 1036,
+          "completion_tokens": 894,
+          "reasoning_tokens": 15,
+          "delivery": "streamed",
+          "token_source": "provider",
+          "ttft_ms": 838.78,
+          "decode_tps": 197.89,
+          "total_ms": 5351.48,
+          "finish_reason": "end_turn"
+        }
+      ]
+    },
+    "8192": {
+      "fresh": [
+        {
+          "prompt_id": "cloud_claude-sonnet-5-6_adaptive_ctx8192_r1",
+          "prompt_tokens": 8204,
+          "completion_tokens": 746,
+          "reasoning_tokens": 21,
+          "delivery": "streamed",
+          "token_source": "provider",
+          "ttft_ms": 996.38,
+          "decode_tps": 188.54,
+          "total_ms": 4947.85,
+          "finish_reason": "end_turn"
+        },
+        {
+          "prompt_id": "cloud_claude-sonnet-5-6_adaptive_ctx8192_r2",
+          "prompt_tokens": 8204,
+          "completion_tokens": 803,
+          "reasoning_tokens": 45,
+          "delivery": "streamed",
+          "token_source": "provider",
+          "ttft_ms": 1110.67,
+          "decode_tps": 202.43,
+          "total_ms": 5072.51,
+          "finish_reason": "end_turn"
+        },
+        {
+          "prompt_id": "cloud_claude-sonnet-5-6_adaptive_ctx8192_r3",
+          "prompt_tokens": 8204,
+          "completion_tokens": 779,
+          "reasoning_tokens": 18,
+          "delivery": "streamed",
+          "token_source": "provider",
+          "ttft_ms": 836.61,
+          "decode_tps": 209.8,
+          "total_ms": 4544.88,
+          "finish_reason": "end_turn"
+        }
+      ]
+    },
+    "32768": {
+      "fresh": [
+        {
+          "prompt_id": "cloud_claude-sonnet-5-6_adaptive_ctx32768_r1",
+          "prompt_tokens": 32780,
+          "completion_tokens": 814,
+          "reasoning_tokens": 33,
+          "delivery": "streamed",
+          "token_source": "provider",
+          "ttft_ms": 1297.89,
+          "decode_tps": 189.63,
+          "total_ms": 5585.13,
+          "finish_reason": "end_turn"
+        },
+        {
+          "prompt_id": "cloud_claude-sonnet-5-6_adaptive_ctx32768_r2",
+          "prompt_tokens": 32780,
+          "completion_tokens": 777,
+          "reasoning_tokens": 83,
+          "delivery": "streamed",
+          "token_source": "provider",
+          "ttft_ms": 1464.13,
+          "decode_tps": 197.73,
+          "total_ms": 5388.71,
+          "finish_reason": "end_turn"
+        },
+        {
+          "prompt_id": "cloud_claude-sonnet-5-6_adaptive_ctx32768_r3",
+          "prompt_tokens": 32780,
+          "completion_tokens": 723,
+          "reasoning_tokens": 17,
+          "delivery": "streamed",
+          "token_source": "provider",
+          "ttft_ms": 1018.92,
+          "decode_tps": 198.77,
+          "total_ms": 4651.3,
+          "finish_reason": "end_turn"
+        }
+      ]
+    }
+  }
+}
