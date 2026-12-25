@@ -14,7 +14,7 @@
       "web_search_enabled": false,
       "measured_at": "2026-12-25T05:27:57Z",
       "protocol_sha256": "4348240469357cc5c931d14f881af06a4b3e6640c7cce7c7f09063c836c34ff0",
-      "eval_sha256": "124ddcd56b466ef8563be4575c045f0e91bd65a53e241d8f14f29a6ffe3a2cbe",
+      "eval_sha256": "026a60bd9490ec51b1506f18a00fba15d484ef7cb3394d84492993b514878f91",
       "speed_sha256": "f8fc6825c3eef2dc99851a5dbc2cbbe58d334ba3a91bab19b3544a8195eeaee8"
     },
     "claude-sonnet-5-6-adaptive": {
@@ -29,7 +29,7 @@
       "web_search_enabled": false,
       "measured_at": "2026-12-25T04:56:42Z",
       "protocol_sha256": "6b69ab3e20ab155fd5053ecfb0bcb14f78f575ddf56a667f514a9aa2aaa647c3",
-      "eval_sha256": "97801cb0848b6e73a63ed1513d5c8a8aa8953ff143e30bac328250a668693458"
+      "eval_sha256": "86deab4953e3825974348cf7633b36dc17f89b0be8e0826d88b40de1c31679a8"
     },
     "claude-opus-5-6-adaptive": {
       "status": "tuning",
@@ -43,7 +43,7 @@
       "web_search_enabled": false,
       "measured_at": "2026-12-25T05:23:21Z",
       "protocol_sha256": "6b69ab3e20ab155fd5053ecfb0bcb14f78f575ddf56a667f514a9aa2aaa647c3",
-      "eval_sha256": "dd578e141c565b11c6d45a27a5b3eb9d78ee371fbd90ed00daf03a7da5dccdfd"
+      "eval_sha256": "2f5a49cd4353da00687c170dc190abee366403f891df2c9a5d353ff546cc437d"
     },
     "gpt-6-luna-low": {
       "status": "tuning",
@@ -57,7 +57,7 @@
       "web_search_enabled": false,
       "measured_at": "2026-12-25T04:19:40Z",
       "protocol_sha256": "832e1c036f529cf72399af2bbd3e433642a21063c9df4dc7f564f27ec2cb5a81",
-      "eval_sha256": "a6ef8cb82d55ec14b415381076f46c1d7486c85b9f71ce871bf4791f407e0d8b"
+      "eval_sha256": "64221a9b132da0835e469792dc144b1cb9ee8408f281baaf2af1888d17d2411a"
     },
     "gpt-6.1-terra-low": {
       "status": "tuning",
@@ -71,7 +71,7 @@
       "web_search_enabled": false,
       "measured_at": "2026-12-25T04:46:58Z",
       "protocol_sha256": "832e1c036f529cf72399af2bbd3e433642a21063c9df4dc7f564f27ec2cb5a81",
-      "eval_sha256": "2e1fb7fda2ce1b7d39bb9e14df488c4b26fc87ef8e044c8f847df71eb9df01f3"
+      "eval_sha256": "7604fee2b8bdaa6a0d68097fcab9441e7aace5bf3f0565432822d123ab2ccd73"
     },
     "gpt-6.2-sol-low": {
       "status": "tuning",
@@ -85,7 +85,7 @@
       "web_search_enabled": false,
       "measured_at": "2026-12-25T05:15:42Z",
       "protocol_sha256": "832e1c036f529cf72399af2bbd3e433642a21063c9df4dc7f564f27ec2cb5a81",
-      "eval_sha256": "fb2c67c9d37115c67896156f4a4e4318deaff5716a9d7208db2f01894f67112e"
+      "eval_sha256": "54566e161bcbb7dbbf73ef6136b73f2e663d7d3fc10c0cfd1e3d570b399d3d86"
     }
   }
 }

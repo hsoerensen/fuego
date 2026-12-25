@@ -37,5 +37,12 @@
     "nonzero": 135,
     "total_tokens": 41556,
     "max_tokens": 4303
+  },
+  "token_usage": {
+    "requests": 240,
+    "reported": 240,
+    "input_tokens": 93272,
+    "output_tokens": 117701,
+    "max_input_tokens": 2104
   }
 }
