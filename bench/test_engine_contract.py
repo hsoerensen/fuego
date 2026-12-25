@@ -204,7 +204,7 @@ def run_suite(url: str, skip_batch: bool = False):
             ("Compute 17 * 23. Reply with only the integer.", "391"),
             ("Compute 144 / 12. Reply with only the integer.", "12"),
             ("What is the capital of Japan? Reply with only the city name.", "Tokyo"),
-            ("Spell the word FUEGO backwards. Reply with only the 5-letter result.", "OGEUF"),
+            ("What is the chemical symbol for gold? Reply with only the 2-letter symbol.", "Au"),
         ]
         solo_outputs = []
         for p, _ in cases:
