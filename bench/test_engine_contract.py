@@ -48,6 +48,7 @@ def http_sse(url: str, path: str, payload: dict, timeout: float = 180.0):
     )
     content_parts = []
     reasoning_parts = []
+    tool_calls = []
     usage = None
     timings = None
     finish_reason = None
@@ -76,10 +77,12 @@ def http_sse(url: str, path: str, payload: dict, timeout: float = 180.0):
                     content_parts.append(d["content"])
                 if d.get("reasoning_content"):
                     reasoning_parts.append(d["reasoning_content"])
+                tool_calls.extend(d.get("tool_calls") or [])
     return {
         "status": status,
         "content": "".join(content_parts),
         "reasoning_content": "".join(reasoning_parts) or None,
+        "tool_calls": tool_calls,
         "usage": usage or {},
         "timings": timings or {},
         "finish_reason": finish_reason,
@@ -384,6 +387,100 @@ def run_suite(url: str, skip_batch: bool = False):
         and "dorado" in str((tc_list[0].get("function") or {}).get("arguments", "")).lower()
     )
     check("tool_calls_parsed", tc_ok, f"finish={tc_ch.get('finish_reason')} tc={tc_list!r} content={(tc_ch.get('message') or {}).get('content')!r}")
+
+    # Muse follows its own chat template for tools. DeepSeek uses a different tool format.
+    if "muse" in model_id.lower():
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "description": desc,
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}},
+                        "required": ["city"],
+                    },
+                },
+            }
+            for name, desc in (
+                ("get_weather", "Get current weather for a city."),
+                ("get_local_time", "Get the current local time in a city."),
+            )
+        ]
+
+        def tool_chat(messages, effort):
+            st, resp = http_json(
+                url,
+                "/v1/chat/completions",
+                {
+                    "model": model_id,
+                    "messages": messages,
+                    "tools": tools,
+                    "max_tokens": 1024,
+                    "temperature": 0.0,
+                    "reasoning_effort": effort,
+                },
+            )
+            ch = (resp.get("choices") or [{}])[0]
+            return st, ch.get("message") or {}, ch.get("finish_reason")
+
+        def call_list(msg):
+            return [
+                (c["function"]["name"], json.loads(c["function"]["arguments"]))
+                for c in msg.get("tool_calls") or []
+            ]
+
+        for effort in ("none", "low"):
+            ask = [{"role": "user", "content": "What is the weather in Dorado, and what time is it there?"}]
+            st_a, msg_a, fin_a = tool_chat(ask, effort)
+            calls = call_list(msg_a)
+            check(
+                f"tool_calls_parallel_{effort}",
+                st_a == 200 and fin_a == "tool_calls"
+                and sorted(n for n, _ in calls) == ["get_local_time", "get_weather"]
+                and all("dorado" in str(a.get("city", "")).lower() for _, a in calls),
+                f"finish={fin_a} calls={calls} content={msg_a.get('content')!r}",
+            )
+
+            results = {"get_weather": "31 C, sunny", "get_local_time": "14:05"}
+            history = ask + [msg_a] + [
+                {"role": "tool", "tool_call_id": c["id"], "content": results.get(c["function"]["name"], "")}
+                for c in msg_a.get("tool_calls") or []
+            ]
+            st_b2, msg_b, fin_b = tool_chat(history, effort)
+            answer = msg_b.get("content") or ""
+            check(
+                f"tool_results_used_{effort}",
+                st_b2 == 200 and fin_b == "stop" and not msg_b.get("tool_calls") and "31" in answer,
+                f"finish={fin_b} calls={call_list(msg_b)} content={answer!r}",
+            )
+
+            st_c, msg_c, fin_c = tool_chat([{"role": "user", "content": "What is 2 + 2?"}], effort)
+            check(
+                f"tools_offered_not_needed_{effort}",
+                st_c == 200 and fin_c == "stop" and not msg_c.get("tool_calls") and "4" in (msg_c.get("content") or ""),
+                f"finish={fin_c} calls={call_list(msg_c)} content={msg_c.get('content')!r}",
+            )
+
+        sse_tc = http_sse(
+            url,
+            "/v1/chat/completions",
+            {
+                "model": model_id,
+                "messages": [{"role": "user", "content": "What is the weather in Dorado?"}],
+                "tools": tools,
+                "max_tokens": 1024,
+                "temperature": 0.0,
+                "reasoning_effort": "low",
+            },
+        )
+        names = [c["function"]["name"] for c in sse_tc["tool_calls"]]
+        check(
+            "tool_calls_streamed",
+            sse_tc["finish_reason"] == "tool_calls" and names == ["get_weather"],
+            f"finish={sse_tc['finish_reason']} calls={sse_tc['tool_calls']}",
+        )
 
     # 9. Real-world usability: 8K long-context needle retrieval accuracy
     filler = (
