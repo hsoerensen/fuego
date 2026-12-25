@@ -4,7 +4,7 @@
     "muse1": "ready",
     "muse2": "ready",
     "muse4": "ready",
-    "deep4-switch": "tuning",
+    "deep4-switch": "ready",
     "deep4-ring": "tuning"
   },
   "references": {
@@ -187,60 +187,60 @@
       "topology": "switch",
       "source": {
         "kind": "sse",
-        "sha256": "2df39779cf06e42ccbf1aa1d8eccdb578533ef4a6e6fbcefefa3f1646b2572e3",
-        "revision": "7e8d7aae9c958ef7e1ac741ed99887ca000a3169",
+        "sha256": "1b493f45050a2a0f9dd741a5b1da411104cb1f5c9d0147d1012d4b1f73ff6f38",
+        "revision": "f7061e3102a9d11afcfda84c5521b453b0a96ea1",
         "artifact": "bench/results/runs/deep4-switch/speed.json",
-        "measured_at": "2026-12-25T14:16:55Z"
+        "measured_at": "2026-12-25T15:18:12Z"
       },
       "decode": {
-        "code_python": 110.47,
-        "code_rust": 108.19,
-        "chat_tech": 78.28,
-        "json_struct": 136.33,
-        "agentic_edit": 95.17
+        "code_python": 112.16,
+        "code_rust": 108.31,
+        "chat_tech": 78.37,
+        "json_struct": 136.71,
+        "agentic_edit": 95.33
       },
       "prefill": {
         "512": {
-          "tokens": 570,
-          "tps": 2063.8
+          "tokens": 565,
+          "tps": 2042.3
         },
         "1024": {
-          "tokens": 1099,
-          "tps": 3179.8
+          "tokens": 1094,
+          "tps": 3165.4
         },
         "2048": {
-          "tokens": 2155,
-          "tps": 4186.8
+          "tokens": 2150,
+          "tps": 4244.9
         },
         "4096": {
-          "tokens": 4267,
-          "tps": 5459.2
+          "tokens": 4262,
+          "tps": 5446.1
         }
       },
       "concurrency": {
         "1": {
-          "aggregate": 124.09,
-          "ttft_ms": 94.4
+          "aggregate": 119.61,
+          "ttft_ms": 93.1
         },
         "4": {
-          "aggregate": 140.74,
-          "ttft_ms": 156.2
+          "aggregate": 135.44,
+          "ttft_ms": 157.8
         },
         "8": {
-          "aggregate": 185.29,
-          "ttft_ms": 209.6
+          "aggregate": 176.61,
+          "ttft_ms": 208.9
         },
         "12": {
-          "aggregate": 226.43,
-          "ttft_ms": 269.2
+          "aggregate": 225.27,
+          "ttft_ms": 261.6
         },
         "16": {
-          "aggregate": 246.45,
-          "ttft_ms": 328.5
+          "aggregate": 249.42,
+          "ttft_ms": 303.8
         }
       },
-      "prefix_ms": 117.02,
-      "prefix_gain": 2.86
+      "prefix_ms": 115.4,
+      "prefix_gain": 3.0
     },
     "deep4-ring": {
       "model": "deep",
@@ -442,38 +442,38 @@
       "topology": "switch",
       "source": {
         "kind": "eval",
-        "sha256": "bb4353561e15f4b4bbbecadeaf531d3c15c3d3071fcd488b49e5bc41a1310056",
-        "revision": "7e8d7aae9c958ef7e1ac741ed99887ca000a3169",
+        "sha256": "a2048facba1d6c0ed363943faba46ae24b9a59c27cb75d52f289239a3aa2aa0b",
+        "revision": "f7061e3102a9d11afcfda84c5521b453b0a96ea1",
         "artifact": "bench/results/runs/deep4-switch/eval.json",
-        "measured_at": "2026-12-25T14:16:55Z"
+        "measured_at": "2026-12-25T15:18:12Z"
       },
-      "exact_match_ar": true,
       "scores": {
         "gpqa": [
           28,
           60
         ],
         "mmlu_pro": [
-          38,
+          37,
           60
         ],
         "ifeval": [
-          48,
+          47,
           60
         ],
         "livecodebench": [
-          21,
+          17,
           60
         ],
         "gsm8k": [
-          39,
+          40,
           40
         ],
         "humaneval": [
-          18,
+          17,
           20
         ]
       },
+      "exact_match_ar": true,
       "index_v1": {
         "protocol_sha256": "4348240469357cc5c931d14f881af06a4b3e6640c7cce7c7f09063c836c34ff0",
         "weights_revision": "1589ebaad349c28fa53ee02584ff0b48c1728522",
@@ -502,9 +502,9 @@
     },
     "deep4-switch": {
       "artifact": "bench/results/runs/deep4-switch/concurrency_sweep.json",
-      "sha256": "4ca4d7712db81cec0240ecd48ddbfa072878c194e98ef0e636bcc38d9b35f765",
-      "revision": "7e8d7aae9c958ef7e1ac741ed99887ca000a3169",
-      "measured_at": "2026-12-25T14:16:55Z"
+      "sha256": "2a3060e324e0d7b06ac2fbfafceac182d807bac1756b261823c0fc71cf8cf0a8",
+      "revision": "f7061e3102a9d11afcfda84c5521b453b0a96ea1",
+      "measured_at": "2026-12-25T15:18:12Z"
     }
   }
 }

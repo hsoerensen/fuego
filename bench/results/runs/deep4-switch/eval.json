@@ -1,5 +1,5 @@
 {
-  "label": "deep4-switch-tel_7e8d-fire-v1",
+  "label": "deep4-switch-v134-fire-v1",
   "model": "deepseek-v4.1-flash",
   "mode": "ds1214-tp4-switch-dspark",
   "scores": {
@@ -8,23 +8,23 @@
       60
     ],
     "mmlu_pro": [
-      38,
+      37,
       60
     ],
     "ifeval": [
-      48,
+      47,
       60
     ],
     "livecodebench": [
-      21,
+      17,
       60
     ],
     "gsm8k": [
-      39,
+      40,
       40
     ],
     "humaneval": [
-      18,
+      17,
       20
     ]
   },
@@ -35,9 +35,9 @@
     "livecodebench": "3dad33ce830fb3944414d6bb65c09feaf54632002760db05a06e0776153ac651"
   },
   "topology": "switch",
-  "gsm8k_correct": 39,
+  "gsm8k_correct": 40,
   "gsm8k_total": 40,
-  "humaneval_pass": 18,
+  "humaneval_pass": 17,
   "humaneval_total": 20,
   "exact_match_ar": true,
   "parity_matched": 5,
