@@ -1944,8 +1944,9 @@ impl MuseGlimmerRunner {
             let mut ssum = 0.0f64;
             if smax.is_finite() {
                 let smax64 = smax as f64;
+                let cutoff = (smax64 - 30.0 * temp) as f32;
                 for &v in row {
-                    if v.is_finite() {
+                    if v > cutoff && v.is_finite() {
                         ssum += ((v as f64 - smax64) / temp).exp();
                     }
                 }

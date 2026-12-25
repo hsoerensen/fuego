@@ -14,11 +14,13 @@ import argparse
 import base64
 import hashlib
 import json
+import math
 import pickle
 import re
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.request
 import zlib
 from pathlib import Path
@@ -67,8 +69,11 @@ def post_chat(base_url: str, model: str, messages, max_tokens: int = 4096,
         data=body,
         headers={"Content-Type": "application/json"},
     )
+    t0 = time.monotonic()
     with urllib.request.urlopen(req, timeout=600) as r:
-        return json.loads(r.read().decode("utf-8"))
+        raw = r.read()
+    elapsed_ms = (time.monotonic() - t0) * 1000.0
+    return json.loads(raw.decode("utf-8")), elapsed_ms
 
 
 def extract_choice(text: str, valid_letters: str) -> str:
@@ -450,9 +455,11 @@ def main():
     truncated_count = {}
     rsn_stats = {"requests": 0, "reported": 0, "nonzero": 0, "total_tokens": 0, "max_tokens": 0}
     tok_stats = {"requests": 0, "reported": 0, "input_tokens": 0, "output_tokens": 0, "max_input_tokens": 0}
+    solve_ms_by_suite: dict[str, list[float]] = {}
 
-    def record_telemetry(resp: dict, suite_key: str):
+    def record_telemetry(resp: dict, suite_key: str, elapsed_ms: float):
         nonlocal mode_name
+        solve_ms_by_suite.setdefault(suite_key, []).append(float(elapsed_ms))
         mode_name = resp.get("timings", {}).get("mode", mode_name)
         ch0 = (resp.get("choices") or [{}])[0]
         if ch0.get("finish_reason") == "length":
@@ -491,8 +498,8 @@ def main():
                 {"role": "user", "content": r["problem"]},
             ]
             seed = (1000 + i) if args.temperature > 0.0 else None
-            resp = post_chat(args.url, model, msgs, max_tokens=max_tok_map["gpqa"], temperature=args.temperature, top_p=args.top_p, reasoning_effort=args.reasoning_effort, seed=seed)
-            record_telemetry(resp, "gpqa")
+            resp, elapsed_ms = post_chat(args.url, model, msgs, max_tokens=max_tok_map["gpqa"], temperature=args.temperature, top_p=args.top_p, reasoning_effort=args.reasoning_effort, seed=seed)
+            record_telemetry(resp, "gpqa", elapsed_ms)
             ans = resp["choices"][0]["message"].get("content") or ""
             gold = extract_choice(r["solution"], "ABCD")
             pred = extract_choice(ans, "ABCD")
@@ -516,8 +523,8 @@ def main():
                 {"role": "user", "content": f"{r['question']}\n\n{opts}"},
             ]
             seed = (2000 + i) if args.temperature > 0.0 else None
-            resp = post_chat(args.url, model, msgs, max_tokens=max_tok_map["mmlu_pro"], temperature=args.temperature, top_p=args.top_p, reasoning_effort=args.reasoning_effort, seed=seed)
-            record_telemetry(resp, "mmlu_pro")
+            resp, elapsed_ms = post_chat(args.url, model, msgs, max_tokens=max_tok_map["mmlu_pro"], temperature=args.temperature, top_p=args.top_p, reasoning_effort=args.reasoning_effort, seed=seed)
+            record_telemetry(resp, "mmlu_pro", elapsed_ms)
             ans = resp["choices"][0]["message"].get("content") or ""
             gold = str(r["answer"]).strip().upper()
             pred = extract_choice(ans, letters[: len(r["options"])])
@@ -536,8 +543,8 @@ def main():
         for i, r in enumerate(rows):
             msgs = [{"role": "user", "content": r["prompt"]}]
             seed = (3000 + i) if args.temperature > 0.0 else None
-            resp = post_chat(args.url, model, msgs, max_tokens=max_tok_map["ifeval"], temperature=args.temperature, top_p=args.top_p, reasoning_effort=args.reasoning_effort, seed=seed)
-            record_telemetry(resp, "ifeval")
+            resp, elapsed_ms = post_chat(args.url, model, msgs, max_tokens=max_tok_map["ifeval"], temperature=args.temperature, top_p=args.top_p, reasoning_effort=args.reasoning_effort, seed=seed)
+            record_telemetry(resp, "ifeval", elapsed_ms)
             ans = resp["choices"][0]["message"].get("content") or ""
             all_ok = True
             for iid, kw in zip(r["instruction_id_list"], r["kwargs"]):
@@ -566,8 +573,8 @@ def main():
                 user_msg = r["question_content"]
             msgs = [{"role": "system", "content": sys_msg}, {"role": "user", "content": user_msg}]
             seed = (4000 + i) if args.temperature > 0.0 else None
-            resp = post_chat(args.url, model, msgs, max_tokens=max_tok_map["livecodebench"], temperature=args.temperature, top_p=args.top_p, reasoning_effort=args.reasoning_effort, seed=seed)
-            record_telemetry(resp, "livecodebench")
+            resp, elapsed_ms = post_chat(args.url, model, msgs, max_tokens=max_tok_map["livecodebench"], temperature=args.temperature, top_p=args.top_p, reasoning_effort=args.reasoning_effort, seed=seed)
+            record_telemetry(resp, "livecodebench", elapsed_ms)
             ans = resp["choices"][0]["message"].get("content") or ""
             code = extract_python_block(ans)
             if check_livecodebench(r, code):
@@ -575,6 +582,33 @@ def main():
             if (i + 1) % 15 == 0 or i == 0:
                 print(f"[{args.label}] LiveCodeBench {i+1}/{len(rows)}: pass@1={ok}/{i+1} trunc={truncated_count['livecodebench']}", flush=True)
         scores["livecodebench"] = [ok, len(rows)]
+
+    all_solve_ms = [ms for s in ("gpqa", "mmlu_pro", "ifeval", "livecodebench") for ms in solve_ms_by_suite.get(s, [])]
+    solve_time = None
+    if all_solve_ms:
+        sorted_ms = sorted(all_solve_ms)
+        n_ms = len(sorted_ms)
+        med_ms = (
+            (sorted_ms[n_ms // 2 - 1] + sorted_ms[n_ms // 2]) / 2.0
+            if n_ms % 2 == 0
+            else sorted_ms[n_ms // 2]
+        )
+        p90_idx = max(0, min(n_ms - 1, math.ceil(0.90 * n_ms) - 1))
+        total_ms = sum(sorted_ms)
+        solve_time = {
+            "clock": "http_submit_to_body",
+            "requests": n_ms,
+            "reported": n_ms,
+            "total_ms": round(total_ms, 3),
+            "mean_ms": round(total_ms / n_ms, 3),
+            "median_ms": round(med_ms, 3),
+            "p90_ms": round(sorted_ms[p90_idx], 3),
+            "by_suite_mean_ms": {
+                s: round(sum(solve_ms_by_suite[s]) / len(solve_ms_by_suite[s]), 3)
+                for s in ("gpqa", "mmlu_pro", "ifeval", "livecodebench")
+                if solve_ms_by_suite.get(s)
+            },
+        }
 
     summary = {
         "label": args.label,
@@ -587,6 +621,8 @@ def main():
         "token_usage": tok_stats,
         "task_ids_sha256": digests,
     }
+    if solve_time is not None:
+        summary["solve_time"] = solve_time
     if protocol_sha256:
         summary["protocol_sha256"] = protocol_sha256
     if args.topology:

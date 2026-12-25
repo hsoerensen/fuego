@@ -44,5 +44,20 @@
     "input_tokens": 1735099,
     "output_tokens": 33800,
     "max_input_tokens": 8186
+  },
+  "solve_time": {
+    "clock": "codex_turn_to_exit",
+    "requests": 240,
+    "reported": 240,
+    "total_ms": 1651955.83,
+    "mean_ms": 6883.149,
+    "median_ms": 4863.521,
+    "p90_ms": 12349.633,
+    "by_suite_mean_ms": {
+      "gpqa": 6166.65,
+      "mmlu_pro": 4683.231,
+      "ifeval": 7007.094,
+      "livecodebench": 9675.622
+    }
   }
 }

@@ -40,11 +40,35 @@ def pinned_protocol_sha_for_effort(effort: str) -> str:
 
 def allowed_protocol_shas_for_effort(effort: str) -> set[str]:
     shas = {pinned_protocol_sha_for_effort(effort)}
-    fname11 = "quality_v1_1_protocol.json" if effort == "none" else f"quality_v1_1_protocol_{effort}.json"
-    p11 = ROOT / "bench/results" / fname11
-    if p11.is_file():
-        shas.add(hashlib.sha256(p11.read_bytes()).hexdigest())
+    for prefix in ("quality_v1_1_protocol", "quality_v1_2_protocol"):
+        fname = f"{prefix}.json" if effort == "none" else f"{prefix}_{effort}.json"
+        p = ROOT / "bench/results" / fname
+        if p.is_file():
+            shas.add(hashlib.sha256(p.read_bytes()).hexdigest())
     return shas
+
+
+SOLVE_CLOCKS = {"http_submit_to_body", "claude_launch_to_exit", "codex_turn_to_exit"}
+
+
+def check_solve_time(st_obj, allowed_clocks: set[str], ctx: str):
+    req(isinstance(st_obj, dict), f"{ctx}: solve_time must be object")
+    req(
+        set(st_obj) == {"clock", "requests", "reported", "total_ms", "mean_ms", "median_ms", "p90_ms", "by_suite_mean_ms"},
+        f"{ctx}: invalid solve_time keys",
+    )
+    req(st_obj["clock"] in allowed_clocks, f"{ctx}: invalid solve_time.clock {st_obj['clock']!r}")
+    req(type(st_obj["requests"]) is int and st_obj["requests"] == 240, f"{ctx}: solve_time.requests must be 240")
+    req(type(st_obj["reported"]) is int and st_obj["reported"] == 240, f"{ctx}: solve_time.reported must be 240")
+    for k in ("total_ms", "mean_ms", "median_ms", "p90_ms"):
+        pos(st_obj[k], f"{ctx}.solve_time.{k}")
+    req(abs(st_obj["total_ms"] / 240.0 - st_obj["mean_ms"]) <= 0.01, f"{ctx}: solve_time total_ms/240 != mean_ms")
+    bs = st_obj["by_suite_mean_ms"]
+    req(isinstance(bs, dict) and set(bs) == set(FIRE_SUITES), f"{ctx}: invalid solve_time.by_suite_mean_ms keys")
+    for sk in FIRE_SUITES:
+        pos(bs[sk], f"{ctx}.solve_time.by_suite_mean_ms.{sk}")
+    suite_avg = sum(bs[sk] for sk in FIRE_SUITES) / 4.0
+    req(abs(suite_avg - st_obj["mean_ms"]) <= 0.01, f"{ctx}: solve_time suite mean average != mean_ms")
 
 
 def req(cond, msg):
@@ -279,6 +303,8 @@ def validate():
                 req(isinstance(tc, dict) and set(tc) == set(FIRE_SUITES), f"ready profile {key}: bad truncated_count keys")
                 for sk in FIRE_SUITES:
                     req(type(tc[sk]) is int and 0 <= tc[sk] <= 60, f"ready profile {key}: invalid truncated_count.{sk}")
+            if "solve_time" in ev_art:
+                check_solve_time(ev_art["solve_time"], {"http_submit_to_body"}, f"ready profile {key}")
             sp_art_rel = sp_entry["source"].get("artifact")
             req(bool(sp_art_rel), f"ready profile {key}: requires speed artifact")
             sp_art = json.loads((ROOT / sp_art_rel).read_text(encoding="utf-8"))
@@ -320,6 +346,8 @@ def validate():
                         req(isinstance(tc, dict) and set(tc) == set(FIRE_SUITES), f"variants.{slug}: bad truncated_count keys")
                         for sk in FIRE_SUITES:
                             req(type(tc[sk]) is int and 0 <= tc[sk] <= 60, f"variants.{slug}: invalid truncated_count.{sk}")
+                    if "solve_time" in ev_obj:
+                        check_solve_time(ev_obj["solve_time"], {"http_submit_to_body"}, f"variants.{slug}")
 
     print(f"OK: {REPORT.relative_to(ROOT)} validated ({len(speed)} speed, {len(quality)} quality, ready={[k for k,v in status.items() if v=='ready']})")
 
@@ -386,6 +414,9 @@ def validate_cloud(cloud_path: Path):
             if eff == "none":
                 req(ru["reported"] == 240 and ru["nonzero"] == 0 and ru["total_tokens"] == 0,
                     f"cloud.{slug}: effort=none requires 0 observed reasoning tokens across all 240 items")
+            if "solve_time" in ev:
+                expected_clk = {"claude_launch_to_exit"} if str(entry["provider"]).lower() == "anthropic" else {"codex_turn_to_exit"}
+                check_solve_time(ev["solve_time"], expected_clk, f"cloud.{slug}")
 
         if st == "ready":
             req("eval_sha256" in entry and "speed_sha256" in entry, f"cloud.{slug}: ready entry requires eval_sha256 and speed_sha256")

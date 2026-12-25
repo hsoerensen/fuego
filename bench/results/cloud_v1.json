@@ -14,7 +14,7 @@
       "web_search_enabled": false,
       "measured_at": "2026-12-25T14:36:57Z",
       "protocol_sha256": "6b69ab3e20ab155fd5053ecfb0bcb14f78f575ddf56a667f514a9aa2aaa647c3",
-      "eval_sha256": "b6859691cff9223213637cc378f5c927b174c658a85d1e42108c493c53eac2dd",
+      "eval_sha256": "303397359e1133285b221314b7469d34d25afc3aa338683cc400e90c01108ad7",
       "is_default": true,
       "speed_sha256": "f3fe14a2ed55b5f1034f438edfdabb43525dbb74ac9532acffaa92cd90f22fc3"
     },
@@ -30,7 +30,7 @@
       "web_search_enabled": false,
       "measured_at": "2026-12-25T14:43:17Z",
       "protocol_sha256": "6165754852a7e36f5569692630abaf32f2a6bbb91f86612b768c9d44efb1c411",
-      "eval_sha256": "f560f7b30167594a40e528af9256bff65d40469fa305ab583d8753680e77ce3e",
+      "eval_sha256": "836535add80dffb9fea93ed00ec8ba38b852314bb55fcd8ca47f3e6b64b11888",
       "speed_sha256": "903411a09aab27043b1294758bebaa83bad54725ba568f6dba4cdf679396984c"
     },
     "claude-fable-5-2-low": {
@@ -45,7 +45,7 @@
       "web_search_enabled": false,
       "measured_at": "2026-12-25T14:38:14Z",
       "protocol_sha256": "832e1c036f529cf72399af2bbd3e433642a21063c9df4dc7f564f27ec2cb5a81",
-      "eval_sha256": "a581985bb7b40f81952e6ac1953fbade3d2de88197ae4d243fc9217ef9471e81",
+      "eval_sha256": "6cf3c1c77ae651b233178a1cec6042b61da1099e3a1b23736637d95fc495eb88",
       "speed_sha256": "b74044524af942af49b7c6e90e6a0dee0e8b7abf41de4fac41c091b9d8f455c3"
     },
     "claude-fable-5-2-medium": {
@@ -60,7 +60,7 @@
       "web_search_enabled": false,
       "measured_at": "2026-12-25T14:40:37Z",
       "protocol_sha256": "26b32742a16aa0431868d315b05b802cbc42e9a72a96f3860b59afb2ae13d40c",
-      "eval_sha256": "7a6a559ac5b38bd550a3a1ea9404d96e4a47931537536261e8c4a7596d3b400c",
+      "eval_sha256": "5f964174a21eefcf71786a489102ab3dafa3cd8a677c505f54494a3b3de25963",
       "speed_sha256": "f9b5865055b3239b113b2aa795c9bf2dfa244dd96ce28a8f86822927eee05827"
     },
     "claude-haiku-5-5-low": {
@@ -75,7 +75,7 @@
       "web_search_enabled": false,
       "measured_at": "2026-12-25T14:38:42Z",
       "protocol_sha256": "832e1c036f529cf72399af2bbd3e433642a21063c9df4dc7f564f27ec2cb5a81",
-      "eval_sha256": "4f4c806db43190f1a7a221c3a66822b4d8a706363aafcf2d7b9fe3797a8bc706",
+      "eval_sha256": "429261baca6ff7204826dd403b8287e27128fe2e2ceba19a386ba77f9359066a",
       "speed_sha256": "f53ac5909b685eb1266d9abe1625a42a16fc0684bc5732ef10ae9115ae8781ed"
     },
     "claude-haiku-5-5-medium": {
@@ -90,7 +90,7 @@
       "web_search_enabled": false,
       "measured_at": "2026-12-25T14:40:50Z",
       "protocol_sha256": "26b32742a16aa0431868d315b05b802cbc42e9a72a96f3860b59afb2ae13d40c",
-      "eval_sha256": "47062921c60096c8394ea32c8c4ef30c01c9afe1f8f773e1bb42cd6a7fe3e8c2",
+      "eval_sha256": "171b145db7c1470a48c730a6ff9f0cce4cfef3449016cf71e7e69ade22542a44",
       "speed_sha256": "d7cfe5b821917748360f56c32006a3867366418fb5da3296e9a2cb10e09f5780"
     },
     "claude-haiku-5-5-none": {
@@ -105,7 +105,7 @@
       "web_search_enabled": false,
       "measured_at": "2026-12-25T05:27:57Z",
       "protocol_sha256": "4348240469357cc5c931d14f881af06a4b3e6640c7cce7c7f09063c836c34ff0",
-      "eval_sha256": "026a60bd9490ec51b1506f18a00fba15d484ef7cb3394d84492993b514878f91",
+      "eval_sha256": "891359720fea58588a83e078092ff015d4f1fdc61b09271d4b1495b6b98cf43a",
       "speed_sha256": "f8fc6825c3eef2dc99851a5dbc2cbbe58d334ba3a91bab19b3544a8195eeaee8",
       "is_default": true
     },
@@ -121,7 +121,7 @@
       "web_search_enabled": false,
       "measured_at": "2026-12-25T14:36:47Z",
       "protocol_sha256": "6b69ab3e20ab155fd5053ecfb0bcb14f78f575ddf56a667f514a9aa2aaa647c3",
-      "eval_sha256": "2f5a49cd4353da00687c170dc190abee366403f891df2c9a5d353ff546cc437d",
+      "eval_sha256": "9df1747866b60fd8431d0e66f9461fc970ad4a8f09780db9a0e5fbcbc9c7627c",
       "is_default": true,
       "speed_sha256": "8efd58cca5e4f27f2c589d5714a1628a4f11db35764d656e89564dfe6c857b38"
     },
@@ -137,7 +137,7 @@
       "web_search_enabled": false,
       "measured_at": "2026-12-25T14:42:52Z",
       "protocol_sha256": "6165754852a7e36f5569692630abaf32f2a6bbb91f86612b768c9d44efb1c411",
-      "eval_sha256": "a64273d0054789cf6098ae18e18eb7fff653ea2f6b7d7cec0b4164ec7db6eade",
+      "eval_sha256": "a1a414a57881fa6b930cd7921cbd17a892858ce98fdc18664a2f88feb44c6e97",
       "speed_sha256": "51c859e3446be4988bf733b62c0378f1d4996f539e670c325c575606602612b9"
     },
     "claude-opus-5-6-low": {
@@ -152,7 +152,7 @@
       "web_search_enabled": false,
       "measured_at": "2026-12-25T14:39:19Z",
       "protocol_sha256": "832e1c036f529cf72399af2bbd3e433642a21063c9df4dc7f564f27ec2cb5a81",
-      "eval_sha256": "065b15c60b6e9560acc6ab3c32437a6b04c705aaaef8fee426ef819dbd7a6e86",
+      "eval_sha256": "3462eeb25a6580d02bf1a0b9d83cbcadbcf4dfebb23ae3537e5508ce2837db3a",
       "speed_sha256": "be8afbd45a35ff2283c7f202a0fa23f415c353d197afe3801206c2ffae9bf372"
     },
     "claude-opus-5-6-medium": {
@@ -167,7 +167,7 @@
       "web_search_enabled": false,
       "measured_at": "2026-12-25T14:41:45Z",
       "protocol_sha256": "26b32742a16aa0431868d315b05b802cbc42e9a72a96f3860b59afb2ae13d40c",
-      "eval_sha256": "4dc4b9c58c7989c8e0ca23ab7edf176439c62de564dd868e003ee900bf763c43",
+      "eval_sha256": "f908200161b40b043df46b44ec4c4042f0c4e9b576df0b44e2dc4ebe68b4cfb2",
       "speed_sha256": "b0ddb6a7ea8938c8849e8fcdf16415c0beae4bb7227c9f604ae304a3a7709d73"
     },
     "claude-sonnet-5-6-adaptive": {
@@ -182,7 +182,7 @@
       "web_search_enabled": false,
       "measured_at": "2026-12-25T14:37:37Z",
       "protocol_sha256": "6b69ab3e20ab155fd5053ecfb0bcb14f78f575ddf56a667f514a9aa2aaa647c3",
-      "eval_sha256": "86deab4953e3825974348cf7633b36dc17f89b0be8e0826d88b40de1c31679a8",
+      "eval_sha256": "27279b5a50592b4bbe8a098e0ae6eff2434d064df0d31fa9c99c721b1804ab9b",
       "is_default": true,
       "speed_sha256": "eb4c33768405b710263829060fd06dab62edf9e43ad344f2cf383f4dd0ecc598"
     },
@@ -198,7 +198,7 @@
       "web_search_enabled": false,
       "measured_at": "2026-12-25T14:43:53Z",
       "protocol_sha256": "6165754852a7e36f5569692630abaf32f2a6bbb91f86612b768c9d44efb1c411",
-      "eval_sha256": "c24986a133f5ba3d3801446e66180d49e09bcc45bffbcdbf41b77f38acdbc4ba",
+      "eval_sha256": "48f089d231837a6ecd947b8edb86c5e38f4398dd30cd840de3843a8c38d8ab80",
       "speed_sha256": "c3b7a9878e8b2d23b6a01f16ae969a06d9515ed500754fd780041dea98a3242d"
     },
     "claude-sonnet-5-6-low": {
@@ -213,7 +213,7 @@
       "web_search_enabled": false,
       "measured_at": "2026-12-25T14:39:33Z",
       "protocol_sha256": "832e1c036f529cf72399af2bbd3e433642a21063c9df4dc7f564f27ec2cb5a81",
-      "eval_sha256": "323990c3ff986a6b22d9cb312f43364f361367547445fabff2a5730669fba71e",
+      "eval_sha256": "9d4d2412065904661181b7b6128a4be8239131b0ad65b5f303a8e560c7e0ebe7",
       "speed_sha256": "a0683012b8d67cadf24cc5484e44dcbffb4cd2204fd850fbdc41b2c6271f63f0"
     },
     "claude-sonnet-5-6-medium": {
@@ -228,7 +228,7 @@
       "web_search_enabled": false,
       "measured_at": "2026-12-25T14:41:42Z",
       "protocol_sha256": "26b32742a16aa0431868d315b05b802cbc42e9a72a96f3860b59afb2ae13d40c",
-      "eval_sha256": "fbcaea35eda17278ff934d96c92d5ef2ad93053af953b8f03625c9c5e4d2e403",
+      "eval_sha256": "f524997f282c84fc8fe76d6b8ecb842664d0d9d536541426e538921a79e03b68",
       "speed_sha256": "17bad1c44e6ce97da928b860e77bf31e768304d4b93de7becf10d0fba60e1892"
     },
     "gpt-6-luna-high": {
@@ -243,7 +243,7 @@
       "web_search_enabled": false,
       "measured_at": "2026-12-25T14:42:30Z",
       "protocol_sha256": "6165754852a7e36f5569692630abaf32f2a6bbb91f86612b768c9d44efb1c411",
-      "eval_sha256": "88d7aea5326e38fb68a8432510c507c49bcb0a2fb2c68918f6e6693a3609bfce",
+      "eval_sha256": "ce468bd8a31143ef533635e205b293d02b30d06787774aa9126edab55ca1e80c",
       "speed_sha256": "79af58eee7401ce46145d44a46c589b94da3f148a331008987ae067ad2b2e921"
     },
     "gpt-6-luna-low": {
@@ -258,7 +258,7 @@
       "web_search_enabled": false,
       "measured_at": "2026-12-25T14:38:47Z",
       "protocol_sha256": "832e1c036f529cf72399af2bbd3e433642a21063c9df4dc7f564f27ec2cb5a81",
-      "eval_sha256": "64221a9b132da0835e469792dc144b1cb9ee8408f281baaf2af1888d17d2411a",
+      "eval_sha256": "50aa406678546f6d0e44e30c2fc342e0ea0dc5373f811f2a5302a6da5a75412d",
       "speed_sha256": "50a74db069f706e369052ffc9ad839c9d1c0741cc71a427909d77035eaa28bce"
     },
     "gpt-6-luna-medium": {
@@ -273,7 +273,7 @@
       "web_search_enabled": false,
       "measured_at": "2026-12-25T14:37:44Z",
       "protocol_sha256": "26b32742a16aa0431868d315b05b802cbc42e9a72a96f3860b59afb2ae13d40c",
-      "eval_sha256": "50d847a3db042c5aad56c676b23fd73dfd9c975b38966b7c5b72ab8fd3a5a1ad",
+      "eval_sha256": "7647ebaa0791b7204c81271567d45cd91337829589e4aac62005666b8eb70579",
       "is_default": true,
       "speed_sha256": "44c92d88cb5041b8d5f92c27dda793923c0712764b0693b2297a7d091448e873"
     },
@@ -289,7 +289,7 @@
       "web_search_enabled": false,
       "measured_at": "2026-12-25T14:39:53Z",
       "protocol_sha256": "4348240469357cc5c931d14f881af06a4b3e6640c7cce7c7f09063c836c34ff0",
-      "eval_sha256": "9e7163d420bc4f65dae7273a13f4b45bea8b040f994695fbcdc4baa717c6e959",
+      "eval_sha256": "63d29e071ffb395d968ebd80a6ea8a6689520e4b6effe44ea632bad7304cb7b5",
       "speed_sha256": "3b45fa225056c221dba3266e75044e4af03d6cce1d351ecbc9a6ef5d6107851a"
     },
     "gpt-6.1-terra-high": {
@@ -304,7 +304,7 @@
       "web_search_enabled": false,
       "measured_at": "2026-12-25T14:43:26Z",
       "protocol_sha256": "6165754852a7e36f5569692630abaf32f2a6bbb91f86612b768c9d44efb1c411",
-      "eval_sha256": "cfd7bf4b1cc7f4f34a56c9d5d42ebac19f427f35eda6b034778e4c947677d37e",
+      "eval_sha256": "a631af90274c9f94c91403f896b2a32c8c8dde91ce70813d3b90c588dc3768d8",
       "speed_sha256": "937e820393684dbd936be0bea8f10ef685b887244f41c90f60ee0caeab82b7cb"
     },
     "gpt-6.1-terra-low": {
@@ -319,7 +319,7 @@
       "web_search_enabled": false,
       "measured_at": "2026-12-25T14:36:38Z",
       "protocol_sha256": "832e1c036f529cf72399af2bbd3e433642a21063c9df4dc7f564f27ec2cb5a81",
-      "eval_sha256": "7604fee2b8bdaa6a0d68097fcab9441e7aace5bf3f0565432822d123ab2ccd73",
+      "eval_sha256": "1f25a7dcb175df88661f398f4c60bfb366eb5b92d468194c63bf37c2ed65e823",
       "is_default": true,
       "speed_sha256": "5c259475394f915dfa92aa4e51cb13c14d9229b4b40571f55ac61b91c120f518"
     },
@@ -335,7 +335,7 @@
       "web_search_enabled": false,
       "measured_at": "2026-12-25T14:40:48Z",
       "protocol_sha256": "26b32742a16aa0431868d315b05b802cbc42e9a72a96f3860b59afb2ae13d40c",
-      "eval_sha256": "fedaeef49a8bef3880ae1fc9d0bba806553722584eb81dc20c1d1e471e19e127",
+      "eval_sha256": "bf73a93ccf6bbfb751b29015124e8633e4c227acebc2d0bc132e807efab53b08",
       "speed_sha256": "be4948cdf1042c037a694c090bf0d5c3f92e0d51e4292cb193c00e0bd90d83df"
     },
     "gpt-6.2-sol-high": {
@@ -350,7 +350,7 @@
       "web_search_enabled": false,
       "measured_at": "2026-12-25T14:44:29Z",
       "protocol_sha256": "6165754852a7e36f5569692630abaf32f2a6bbb91f86612b768c9d44efb1c411",
-      "eval_sha256": "254e78ac062d05d7e7c0fb719e09e6713abba3ccc737b7c43e836826b1c67162",
+      "eval_sha256": "f538e5821a155fa2786a01fd1929cdc15e8b7de506e5d2afc810ed055c72a488",
       "speed_sha256": "f350f5b74c4a1d37dc18d3570e95ff7ae335a82d5a27d1d28b590aacf597dad9"
     },
     "gpt-6.2-sol-low": {
@@ -365,7 +365,7 @@
       "web_search_enabled": false,
       "measured_at": "2026-12-25T14:37:17Z",
       "protocol_sha256": "832e1c036f529cf72399af2bbd3e433642a21063c9df4dc7f564f27ec2cb5a81",
-      "eval_sha256": "54566e161bcbb7dbbf73ef6136b73f2e663d7d3fc10c0cfd1e3d570b399d3d86",
+      "eval_sha256": "517b9764e825438dfc0326af97f58ecc14fbf7bc6b32843463747d5872d6775f",
       "is_default": true,
       "speed_sha256": "7087074a87ca8ec58085322d3305edc12d49407e26ebe44e53939211a549c41e"
     },
@@ -381,7 +381,7 @@
       "web_search_enabled": false,
       "measured_at": "2026-12-25T14:42:27Z",
       "protocol_sha256": "26b32742a16aa0431868d315b05b802cbc42e9a72a96f3860b59afb2ae13d40c",
-      "eval_sha256": "ca3b90e6ca9ab529a50e80ff03ef2024ecef401b6cd9d4feb222bab588337e88",
+      "eval_sha256": "ac851891ab940111c440e829350ceb3df23a6d9c04554dee2fa27fc2abcccdd5",
       "speed_sha256": "f0cd0b65e082a5574189d6b3fbfad78d39b0c995f5d69607b59d44a93abfeabb"
     },
     "gpt-6.2-sol-xhigh": {
@@ -396,7 +396,7 @@
       "web_search_enabled": false,
       "measured_at": "2026-12-25T14:47:15Z",
       "protocol_sha256": "f674ea3da9d7f331b8d88a72699de0dbafc81e0f7903a7c837130b15ef791062",
-      "eval_sha256": "6932bef3cb5ad2f92bf3dce40b2f5a5fdb8b9e78c9acdc07d8edb5929de35124",
+      "eval_sha256": "6e0b32bed09acd817587c8b6276ecf53820e7cdb91f58ef6a824c4144e76b929",
       "speed_sha256": "e8eae1f97ff72259900fedd3bbdabe1fa5579e76388099980a25e51cbe293100"
     },
     "gpt-6.3-astra-high": {
@@ -411,7 +411,7 @@
       "web_search_enabled": false,
       "measured_at": "2026-12-25T14:45:46Z",
       "protocol_sha256": "6165754852a7e36f5569692630abaf32f2a6bbb91f86612b768c9d44efb1c411",
-      "eval_sha256": "ed74f8582a4fa64f6bce21ff0e6c431ba18d1b9c21146621cf1fa29ca25451fd",
+      "eval_sha256": "855fed2d1e7ea261c4b43b0bd2dab00a1d036d8cd6199e908331296e371a6fa3",
       "speed_sha256": "0d4945fc5cb0465ab0aa8d6105cb383afdf1e7977558aebfe9e18b05ff142831"
     },
     "gpt-6.3-astra-low": {
@@ -426,7 +426,7 @@
       "web_search_enabled": false,
       "measured_at": "2026-12-25T14:41:14Z",
       "protocol_sha256": "832e1c036f529cf72399af2bbd3e433642a21063c9df4dc7f564f27ec2cb5a81",
-      "eval_sha256": "5586eaada72704048da58f8517e5b85199c03f4d38d56eebae249fa9645a67d8",
+      "eval_sha256": "2e2ec9e538eee181e8968275ed7df1be4e154bceae8c607a280daf78f2d68b28",
       "speed_sha256": "660217a9cf7d327e5a071cba82245424c7c4777c946e765cd892787906322e82"
     },
     "gpt-6.3-astra-medium": {
@@ -441,7 +441,7 @@
       "web_search_enabled": false,
       "measured_at": "2026-12-25T14:48:26Z",
       "protocol_sha256": "26b32742a16aa0431868d315b05b802cbc42e9a72a96f3860b59afb2ae13d40c",
-      "eval_sha256": "f4553ec7055da475dd98f31df9f9ed919f4d0b8639f985846fbd06b151fa6935",
+      "eval_sha256": "c1c92efbf5fbcee72610b115e50288eb24aef9ab0e2a1c65117eec729f079fab",
       "is_default": true,
       "speed_sha256": "544b5ae4cbfe1083ddbaf057b30e6d1a4a89f198a93554dbcb9cfdb2d5fce460"
     }
