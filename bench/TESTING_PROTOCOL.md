@@ -84,7 +84,13 @@ Run Stages 1-3 for every solo `"ready"` release (plus Stage 4 for shared-use con
     - `usable_throughput(c) = median_total_tps(c) * mean_w`
   - **Peak usable throughput (`35%` weight)**: highest `usable_throughput(c)` across all completed levels (ties broken to fewer agents); that same level's pooled arithmetic mean `ttft_ms` supplies the **loaded wait (`10%` weight)** input.
   - **Productive agent capacity (`10%` weight)**: independently, let `n = max_c effective_agents(c)` across all completed levels (no hard cap at 16). Score `0.0` for `n <= 1.0`, `20.0 * log2(n)` for `1.0 < n <= 16.0`, and `100.0 - 320.0 / n` for `n > 16.0` (continuous at `n = 16`, where both equal `80.0`).
-  - Preserve all measured raw levels in the artifact (never omit them). Do not compute a score when sweeps are unmeasured; mark safety-limited sweeps as best observed rather than confirmed peak.
+  - **Frozen Speed Score v1 reference curves (0 to 100, higher is better)**:
+    - Single-agent TTFT (`15%`): `100 / (1 + ttft_s)` (half-credit at `1.0s`)
+    - Loaded TTFT at peak usable level (`10%`): `100 / (1 + loaded_ttft_s)` (half-credit at `1.0s`)
+    - Single-agent decode throughput (`30%`): `100 * solo_tps / (solo_tps + 50)` (half-credit at `50 tok/s`)
+    - Peak usable total throughput (`35%`): `100 * usable_tps / (usable_tps + 100)` (half-credit at `100 tok/s`)
+    - Productive agent capacity (`10%`): curve above.
+  - Preserve all measured raw levels in the artifact (never omit them). Do not compute a score when sweeps are unmeasured; mark safety-limited sweeps as best observed rather than confirmed peak (no confirmed composite or capacity score).
 
 ---
 
