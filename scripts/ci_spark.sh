@@ -4,7 +4,8 @@
 #   Gate 0: Automatic diff scope classification (muse-only / deepseek-only / shared / gate-scripts / non-engine)
 #   Gate 1: Registry/protocol validation + full workspace Rust unit tests (cargo test --workspace)
 #   Gate 2: Live HTTP/SSE engine contract suite (bench/test_engine_contract.py)
-#   Gate 3: Fast cross-model regression check (5/5 exact AR parity + code_python decode speed within 3% of v1.json)
+#   Gate 3: Fast cross-model regression check (5/5 exact AR parity + decode speed of the PR head against its merge base)
+#           The speed part reads a file that scripts/spark_speed.py measured before this run (--speed-file)
 #   Gate 4: Optional SparkModelBench Protocol 4 lanes (--sparkmodelbench)
 #
 # Exit status: 0 every required gate ran and passed; 1 INCOMPLETE, a required gate is missing or
@@ -12,15 +13,16 @@
 # Scope and verdict rules live in scripts/ci_gate.py.
 #
 # Usage:
-#   ./scripts/ci_spark.sh --url http://127.0.0.1:18080 --profile muse1
-#   ./scripts/ci_spark.sh --url http://127.0.0.1:18080 --profile deep4-switch --sparkmodelbench
+#   ./scripts/ci_spark.sh --url http://127.0.0.1:18080 --profile muse1 --speed-file /tmp/fuego_speed.json
+#   ./scripts/ci_spark.sh --url http://127.0.0.1:18080 --profile deep4-switch --speed-file /tmp/fuego_speed.json --sparkmodelbench
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 URL=""
 PROFILE=""
+SPEED_FILE=""
 BASE_REF="origin/main"
-MAX_DROP_PCT="3.0"
+MAX_DROP_PCT="2.0"
 ALLOW_DIRTY=0
 RUN_CARGO=1
 RUN_REGRESSION=1
@@ -37,6 +39,7 @@ while [[ $# -gt 0 ]]; do
         --url) URL="$2"; shift 2 ;;
         --profile) PROFILE="$2"; shift 2 ;;
         --base) BASE_REF="$2"; shift 2 ;;
+        --speed-file) SPEED_FILE="$2"; shift 2 ;;
         --max-drop-pct) MAX_DROP_PCT="$2"; shift 2 ;;
         --allow-dirty) ALLOW_DIRTY=1; shift ;;
         --skip-cargo) RUN_CARGO=0; shift ;;
@@ -56,6 +59,12 @@ if [[ "$RUN_SMB" -eq 1 && -z "$URL" ]]; then
     echo "ERROR: --sparkmodelbench requires --url http://<host>:<port>" >&2
     exit 2
 fi
+
+if [[ -n "$SPEED_FILE" && ! -f "$SPEED_FILE" ]]; then
+    echo "ERROR: --speed-file $SPEED_FILE not found; measure it with scripts/spark_speed.py" >&2
+    exit 2
+fi
+SPEED_FILE="${SPEED_FILE:+$(realpath "$SPEED_FILE")}"
 
 cd "$REPO"
 NVCC="/usr/local/cuda/bin/nvcc" # the path crates/kernels/build.rs uses, often not in PATH
@@ -120,13 +129,11 @@ if [[ -n "$URL" ]]; then
     record contract "$CONTRACT_RESULT" "$CONTRACT_COUNT"
 
     if [[ "$RUN_REGRESSION" -eq 1 ]]; then
-        echo "=== [CI Gate 3: Fast Exact AR Parity (5/5) & Decode Speed Regression Check] ==="
-        if ! python3 - "$URL" "$MODEL_ID" "$PROFILE" "$MAX_DROP_PCT" "$REPO/bench/results/v1.json" > "$WORK/regression.tsv" <<'PY'
-import json, statistics, sys, time, urllib.request
-from pathlib import Path
+        echo "=== [CI Gate 3: Fast Exact AR Parity (5/5) & Decode Speed Against the Merge Base] ==="
+        if ! python3 - "$URL" "$MODEL_ID" > "$WORK/regression.tsv" <<'PY'
+import json, sys, urllib.request
 
-url, model, profile, max_drop_pct_s, v1_path = sys.argv[1:6]
-max_drop_pct = float(max_drop_pct_s)
+url, model = sys.argv[1:3]
 
 def post(payload, timeout=180):
     req = urllib.request.Request(
@@ -134,12 +141,10 @@ def post(payload, timeout=180):
         data=json.dumps(payload).encode("utf-8"),
         headers={"Content-Type": "application/json"},
     )
-    t0 = time.monotonic()
     with urllib.request.urlopen(req, timeout=timeout) as r:
-        data = json.loads(r.read().decode("utf-8"))
-    return data, (time.monotonic() - t0) * 1000.0
+        return json.loads(r.read().decode("utf-8"))
 
-# 1. 5/5 Exact Speculative vs Plain AR Greedy Parity
+# 5/5 Exact Speculative vs Plain AR Greedy Parity
 parity_prompts = [
     "Write a concise Python function to check if a number is prime.",
     "Explain in three sentences how TCP congestion control works.",
@@ -156,47 +161,22 @@ for p in parity_prompts:
         "temperature": 0.0,
         "reasoning_effort": "none",
     }
-    r_spec, _ = post({**base, "use_spec": True})
-    r_ar, _ = post({**base, "use_spec": False})
+    r_spec = post({**base, "use_spec": True})
+    r_ar = post({**base, "use_spec": False})
     c_spec = (r_spec["choices"][0]["message"].get("content") or "")
     c_ar = (r_ar["choices"][0]["message"].get("content") or "")
     if c_spec == c_ar and len(c_spec) > 0:
         matched += 1
 print("parity", "passed" if matched == 5 else "failed", f"{matched}/5 exact AR", sep="\t", flush=True)
-
-# 2. Quick 3-rep code_python 256-token decode speed check vs v1.json baseline
-code_prompt = "Write a complete, well-commented Python 3 LRU cache class using a doubly linked list and dictionary, with get and put methods."
-tps_runs = []
-for _ in range(3):
-    r, ms = post({
-        "model": model,
-        "messages": [{"role": "user", "content": code_prompt}],
-        "max_tokens": 256,
-        "temperature": 0.0,
-        "reasoning_effort": "none",
-        "use_spec": True,
-    })
-    tm = r.get("timings") or {}
-    tps = float(tm.get("tok_per_sec") or 0.0)
-    if tps <= 0.0:
-        ct = int((r.get("usage") or {}).get("completion_tokens") or 0)
-        tps = 1000.0 * ct / max(ms, 1.0)
-    tps_runs.append(tps)
-med_tps = round(statistics.median(tps_runs), 2)
-
-v1 = json.loads(Path(v1_path).read_text(encoding="utf-8"))
-base_tps = float(v1["speed"][profile]["decode"]["code_python"])
-delta_pct = 100.0 * (med_tps - base_tps) / base_tps
-speed_msg = f"{med_tps:.2f} tok/s vs {profile} baseline {base_tps:.2f} ({delta_pct:+.1f}%)"
-if delta_pct < -max_drop_pct:
-    print("speed", "failed", f"{speed_msg} exceeds -{max_drop_pct:.1f}% limit", sep="\t")
-else:
-    print("speed", "passed", speed_msg, sep="\t")
 PY
         then
-            for gate in parity speed; do
-                grep -q "^$gate" "$WORK/regression.tsv" || record "$gate" failed "check stopped with an error, see log"
-            done
+            grep -q "^parity" "$WORK/regression.tsv" || record parity failed "check stopped with an error, see log"
+        fi
+        if [[ -z "$SPEED_FILE" ]]; then
+            echo "WARN: no --speed-file; the speed of this build is not proven." >&2
+        elif ! python3 scripts/spark_speed.py compare --file "$SPEED_FILE" --max-drop-pct "$MAX_DROP_PCT" \
+            --scope "$SCOPE_JSON" --commit "$GIT_SHA" --profile "$PROFILE" >> "$WORK/regression.tsv"; then
+            record speed failed "check stopped with an error, see log"
         fi
         tee -a "$GATES" < "$WORK/regression.tsv"
     fi

@@ -11,7 +11,7 @@ import urllib.request
 from pathlib import Path
 
 V1_PATH = Path(__file__).resolve().parents[1] / "bench/results/v1.json"
-DEFAULT_MAX_DROP_PCT = 3.0
+DEFAULT_MAX_DROP_PCT = 2.0
 
 # server.rs is not Muse-only: ds_server.rs uses its request types, tool parser and overflow response.
 MUSE_ONLY = {
@@ -27,7 +27,9 @@ DEEPSEEK_ONLY = {
 GATE_FILES = {
     "scripts/ci_spark.sh",
     "scripts/ci_gate.py",
+    "scripts/spark_speed.py",
     "scripts/test_ci_gate.py",
+    "bench/ds1214_head_to_head.py",
     "bench/test_engine_contract.py",
     "bench/results/validate.py",
     "bench/results/test_validate.py",
@@ -79,7 +81,8 @@ def diff_scope(base):
     files = [f for f in git("diff", "-z", "--no-renames", "--name-only", f"{base_commit}...HEAD").split("\0") if f]
     if not files:
         raise GateError(f"no committed changes between {base!r} and HEAD; pass --base <ref> to name what this run must prove")
-    return {**classify(files), "base": base, "base_commit": base_commit}
+    merge_base = git("merge-base", base_commit, "HEAD").strip()
+    return {**classify(files), "base": base, "base_commit": base_commit, "merge_base": merge_base}
 
 
 def model_family(model_id):
@@ -137,7 +140,8 @@ def preflight(url, profile, skip_regression, max_drop_pct):
 
 
 def verdict(required, gates, served, dirty):
-    """Decide the run from {gate: (status, detail)}; status is 'passed' or 'failed', absent means not run."""
+    """Decide the run from {gate: (status, detail)}; status is 'passed', 'failed' or
+    'inconclusive', absent means not run."""
 
     def problem(gate):
         status, detail = gates.get(gate, ("not run", ""))
@@ -151,7 +155,7 @@ def verdict(required, gates, served, dirty):
         missing.append(f"{'/'.join(LIVE_GATES)}: not run against {target}")
     elif target:
         needed += LIVE_GATES
-    needed += [g for g, (status, _) in gates.items() if status == "failed" and g not in needed]
+    needed += [g for g, (status, _) in gates.items() if status != "passed" and g not in needed]
     missing = [p for p in map(problem, needed) if p] + missing
     if dirty:
         missing.append(f"clean commit: {dirty} uncommitted files")

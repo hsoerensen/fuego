@@ -1,0 +1,278 @@
+#!/usr/bin/env python3
+"""Compare the single-stream decode speed of two builds on the same Spark: merge base against PR head.
+
+  run      1 Spark: build both commits, start their servers in the order base, head, head, base, measure each.
+  measure  Append one session of a server you started yourself (2 or 4 Sparks) to a measurement file.
+  compare  Decide from a measurement file. scripts/ci_spark.sh --speed-file does the same for its speed gate.
+
+Tokens per second is rounds per second times tokens per round. Tokens per round depends on the exact
+numerics: the same prompt after another cached prefix can need 80 rounds instead of 60. Therefore each
+session clears the prefix cache and sends the workloads in one fixed order, and compare limits the loss of
+both tokens per second and rounds per second.
+"""
+import argparse
+import hashlib
+import json
+import math
+import statistics
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT / "bench"), str(ROOT / "scripts")]
+from ci_gate import DEFAULT_MAX_DROP_PCT, GateError, check_server, get_json, git, load_profiles  # noqa: E402
+from ds1214_head_to_head import WORKLOADS, sse_chat  # noqa: E402
+
+ORDER = ("base", "head", "head", "base")
+ROUNDS = 2
+MIN_PAIRS = 2
+MAX_SPAN_S = 2 * 3600
+METRICS = {"tok/s": "decode_tps", "rounds/s": "rounds_per_s"}
+
+
+def server_pid():
+    """The one process that uses the GPU. Any other one makes the measurement worthless."""
+    r = subprocess.run(
+        ["nvidia-smi", "--query-compute-apps=pid", "--format=csv,noheader"], stdout=subprocess.PIPE, text=True, check=True
+    )
+    pids = r.stdout.split()
+    if len(pids) != 1:
+        raise GateError(f"{len(pids)} processes use the GPU; the measured server must be the only one")
+    return int(pids[0])
+
+
+def measure(url, build, commit):
+    pid = server_pid()
+    health = get_json(url, "/health")
+    model = get_json(url, "/v1/models")["data"][0]["id"]
+    session = {
+        "build": build,
+        "commit": commit,
+        "started": time.time(),
+        "machine": hashlib.sha256(Path("/etc/machine-id").read_bytes()).hexdigest()[:12],
+        "binary_sha256": hashlib.sha256(Path(f"/proc/{pid}/exe").read_bytes()).hexdigest(),
+        "model": health.get("model"),
+        "tp_size": health.get("tp_size"),
+        "samples": [],
+    }
+    # A plain AR request drops the prefix cache. Otherwise its values, and with them the tokens per round,
+    # would depend on what this server did before.
+    sse_chat(url, model, [{"role": "user", "content": "Say hello."}], 1, extra={"reasoning_effort": "none", "use_spec": False})
+    # The last workload is the warmup: each measured request then follows the same request as in later rounds.
+    for i, (name, prompt, max_tokens) in enumerate([WORKLOADS[-1]] + WORKLOADS * ROUNDS):
+        r = sse_chat(url, model, [{"role": "user", "content": prompt}], max_tokens, extra={"reasoning_effort": "none"})
+        if server_pid() != pid:
+            raise GateError("the server changed during the measurement")
+        if i == 0:
+            continue
+        rounds = r["timings"].get("rounds") or 0
+        sample = {
+            "workload": name,
+            "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
+            "prompt_tokens": r["prompt_tokens"],
+            "completion_tokens": r["completion_tokens"],
+            "cached_prefix_tokens": r["timings"].get("cached_prefix_tokens"),
+            "rounds": rounds,
+            "decode_tps": r["decode_tps"],
+            "rounds_per_s": round(1e3 * rounds / max(r["total_ms"] - r["ttft_ms"], 1e-3), 4),
+        }
+        session["samples"].append(sample)
+        print(f"  [{build} {name:12s}] {sample['decode_tps']:6.2f} tok/s | {rounds} rounds at {sample['rounds_per_s']:.3f}/s", flush=True)
+    return pid, session
+
+
+def save(path, sessions):
+    Path(path).write_text(json.dumps({"sessions": sessions}, indent=1) + "\n", encoding="utf-8")
+
+
+def load(path):
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))["sessions"]
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        raise GateError(f"cannot read measurement file {path}: {e!r}") from None
+
+
+def problem(sessions, max_drop_pct, expected=None, same_binary_ok=True):
+    """Why these sessions prove nothing, or None."""
+    builds = [s["build"] for s in sessions]
+    pairs = [set(builds[i : i + 2]) for i in range(0, len(builds), 2)]
+    if len(pairs) < MIN_PAIRS or any(p != {"base", "head"} for p in pairs):
+        return f"needs sessions in the order {', '.join(ORDER)}; got {', '.join(builds) or 'none'}"
+    started = [s["started"] for s in sessions]
+    if started != sorted(started) or started[-1] - started[0] > MAX_SPAN_S:
+        return "sessions are not in time order within two hours"
+    for key in ("machine", "model", "tp_size"):
+        if len({s[key] for s in sessions}) != 1:
+            return f"sessions differ in {key}"
+    binaries = {}
+    for build in ("base", "head"):
+        mine = [s for s in sessions if s["build"] == build]
+        if len({(s["commit"], s["binary_sha256"]) for s in mine}) != 1:
+            return f"the {build} sessions are not all of one build"
+        binaries[build] = mine[0]["binary_sha256"]
+        if expected and mine[0]["commit"] != expected[build]:
+            return f"{build} was measured at {mine[0]['commit'][:12]}, this run needs {expected[build][:12]}"
+    if not same_binary_ok and binaries["base"] == binaries["head"]:
+        return "both builds are the same binary although engine code changed"
+
+    names = [w[0] for w in WORKLOADS]
+    for s in sessions:
+        if [x["workload"] for x in s["samples"]] != names * ROUNDS:
+            return "a session does not hold every workload"
+    for name in names:
+        samples = [x for s in sessions for x in s["samples"] if x["workload"] == name]
+        for key in ("prompt_sha256", "prompt_tokens", "completion_tokens", "cached_prefix_tokens"):
+            seen = {x[key] for x in samples}
+            if len(seen) != 1 or None in seen:
+                return f"{name}: requests differ in {key}: {', '.join(sorted(map(str, seen)))}"
+        if any(not (math.isfinite(x[f]) and x[f] > 0) for x in samples for f in METRICS.values()):
+            return f"{name}: a request has no usable timing"
+        for build in ("base", "head"):
+            for label, field in METRICS.items():
+                pct = spread(sessions, build, name, field)
+                if pct > max_drop_pct:
+                    return f"{name}: {build} {label} varies by {pct:.1f}%, more than the {max_drop_pct:g}% limit"
+    return None
+
+
+def values(sessions, build, name, field):
+    return [x[field] for s in sessions if s["build"] == build for x in s["samples"] if x["workload"] == name]
+
+
+def spread(sessions, build, name, field):
+    v = values(sessions, build, name, field)
+    return 100.0 * (max(v) - min(v)) / statistics.median(v)
+
+
+def changes(sessions):
+    """{(workload, metric): (base median, head median, change in %)}"""
+    out = {}
+    for name, _, _ in WORKLOADS:
+        for label, field in METRICS.items():
+            b, h = (statistics.median(values(sessions, build, name, field)) for build in ("base", "head"))
+            out[name, label] = (b, h, 100.0 * (h - b) / b)
+    return out
+
+
+def compare(sessions, max_drop_pct, expected=None, same_binary_ok=True):
+    """Return (status, detail); status is 'passed', 'failed' or 'inconclusive'."""
+    why = problem(sessions, max_drop_pct, expected, same_binary_ok)
+    if why:
+        return "inconclusive", why
+    delta = changes(sessions)
+
+    def show(key):
+        b, h, pct = delta[key]
+        return f"{key[0]} {b:.2f} -> {h:.2f} {key[1]} ({pct:+.1f}%)"
+
+    slow = [k for k, (_, _, pct) in delta.items() if pct < -max_drop_pct]
+    if slow:
+        return "failed", f"{'; '.join(map(show, slow))}; limit -{max_drop_pct:g}%"
+    worst = min(delta, key=lambda k: delta[k][2])
+    return "passed", f"head against base, {len(WORKLOADS)} workloads, worst: {show(worst)}; limit -{max_drop_pct:g}%"
+
+
+def print_table(sessions):
+    for (name, label), (b, h, pct) in changes(sessions).items():
+        s = [spread(sessions, build, name, METRICS[label]) for build in ("base", "head")]
+        rounds = [statistics.median(values(sessions, build, name, "rounds")) for build in ("base", "head")]
+        print(f"  {name:12s} {label:8s} base {b:8.3f} (spread {s[0]:.2f}%)  head {h:8.3f} (spread {s[1]:.2f}%)  {pct:+.2f}%  rounds {rounds[0]:g} -> {rounds[1]:g}")
+
+
+def build_at(commit, directory):
+    if (directory / ".git").exists():
+        git("-C", str(directory), "checkout", "-q", "--detach", commit)
+    else:
+        git("worktree", "add", "-q", "--detach", str(directory), commit)
+    subprocess.run(["cargo", "build", "--locked", "--release", "-p", "fuego"], cwd=directory, check=True)
+    return directory / "target/release/fuego"
+
+
+def run(base, port, out, serve_args):
+    head_commit = git("rev-parse", "HEAD").strip()
+    commits = {"base": git("merge-base", base, "HEAD").strip(), "head": head_commit}
+    # Both builds come from clean checkouts under target/, which git ignores.
+    binaries = {b: build_at(c, ROOT / f"target/speed-{b}") for b, c in commits.items()}
+    url = f"http://127.0.0.1:{port}"
+    sessions = []
+    for build in ORDER:
+        print(f"=== {build} {commits[build][:12]} ===", flush=True)
+        log = Path(f"{out}.{build}.log")
+        with log.open("w", encoding="utf-8") as f:
+            server = subprocess.Popen(
+                [binaries[build], "serve", *serve_args, "--http-bind", f"127.0.0.1:{port}"],
+                stdout=f, stderr=subprocess.STDOUT,
+            )
+        try:
+            deadline = time.monotonic() + 300
+            while True:
+                if server.poll() is not None or time.monotonic() > deadline:
+                    raise GateError(f"the {build} server did not start, see {log}")
+                try:
+                    get_json(url, "/health")
+                    break
+                except GateError:
+                    time.sleep(1)
+            pid, session = measure(url, build, commits[build])
+            if pid != server.pid:
+                raise GateError("another process serves the model")
+            sessions.append(session)
+        finally:
+            server.kill()
+            server.wait()
+        save(out, sessions)
+    return sessions
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("run")
+    p.add_argument("--base", default="origin/main")
+    p.add_argument("--port", type=int, default=18080)
+    p.add_argument("--out", required=True)
+    p.add_argument("--max-drop-pct", type=float, default=DEFAULT_MAX_DROP_PCT)
+    p.add_argument("serve_args", nargs="+", metavar="-- SERVE_ARGS", help="arguments of 'fuego serve' without --http-bind")
+    p = sub.add_parser("measure")
+    p.add_argument("--url", required=True)
+    p.add_argument("--build", choices=("base", "head"), required=True)
+    p.add_argument("--commit", required=True, help="the commit this server was built from")
+    p.add_argument("--out", required=True)
+    p = sub.add_parser("compare")
+    p.add_argument("--file", required=True)
+    p.add_argument("--max-drop-pct", type=float, default=DEFAULT_MAX_DROP_PCT)
+    p.add_argument("--scope", help="gate mode: the JSON of 'ci_gate.py scope'; prints one line for the gate list")
+    p.add_argument("--commit", help="gate mode: the PR head")
+    p.add_argument("--profile", help="gate mode: the profile of the running server")
+    a = ap.parse_args()
+    try:
+        if a.cmd == "measure":
+            sessions = load(a.out) if Path(a.out).exists() else []
+            commit = git("rev-parse", "--verify", "--end-of-options", f"{a.commit}^{{commit}}").strip()
+            sessions.append(measure(a.url, a.build, commit)[1])
+            save(a.out, sessions)
+            return 0
+        if a.cmd == "compare" and a.scope:
+            scope = json.loads(a.scope)
+            sessions = load(a.file)
+            for s in sessions:
+                check_server(a.profile, load_profiles(), s)
+            expected = {"base": scope["merge_base"], "head": a.commit}
+            status, detail = compare(sessions, a.max_drop_pct, expected, scope["scope"] in ("gate-scripts", "non-engine"))
+            print("speed", status, detail, sep="\t")
+            return 0
+        sessions = run(a.base, a.port, a.out, a.serve_args) if a.cmd == "run" else load(a.file)
+        status, detail = compare(sessions, a.max_drop_pct)
+        if status != "inconclusive":
+            print_table(sessions)
+        print(f"{status}: {detail}")
+        return 0 if status == "passed" else 1
+    except (GateError, OSError, subprocess.CalledProcessError, KeyError, TypeError, RuntimeError) as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

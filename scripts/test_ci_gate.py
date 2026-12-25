@@ -10,10 +10,12 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import ci_gate  # noqa: E402
+import spark_speed  # noqa: E402
 
 PASSED = {g: ("passed", "") for g in ci_gate.HOST_GATES + ci_gate.LIVE_GATES}
 BOTH = ["muse", "deepseek"]
@@ -112,6 +114,107 @@ class TestProfile(unittest.TestCase):
                 ci_gate.check_server(profile, profiles, health)
 
 
+def sessions(commits=None, slow=1.0, order=spark_speed.ORDER):
+    """A clean measurement: 1% spread; head runs `slow` times as fast as base."""
+    commits = commits or {"base": "b" * 40, "head": "a" * 40}
+    out = []
+    for i, build in enumerate(order):
+        samples = []
+        for rnd in range(spark_speed.ROUNDS):
+            speed = (slow if build == "head" else 1.0) * (1 + 0.01 * rnd)
+            for name, _, _ in spark_speed.WORKLOADS:
+                samples.append({
+                    "workload": name, "prompt_sha256": name, "prompt_tokens": 95, "completion_tokens": 256,
+                    "cached_prefix_tokens": 68, "rounds": 44, "decode_tps": 50.0 * speed, "rounds_per_s": 9.4 * speed,
+                })
+        out.append({
+            "build": build, "commit": commits[build], "started": 1000.0 + 100 * i, "machine": "m",
+            "binary_sha256": build, "model": "muse-glimmer-1.5-30b-nvfp4", "tp_size": 1, "samples": samples,
+        })
+    return out
+
+
+class TestSpeed(unittest.TestCase):
+    def check(self, status, text, data, **kw):
+        got = spark_speed.compare(data, ci_gate.DEFAULT_MAX_DROP_PCT, **kw)
+        self.assertEqual(got[0], status, got)
+        self.assertIn(text, got[1])
+
+    def test_limit(self):
+        self.check("passed", "worst: code_python", sessions())
+        self.check("passed", "(-1.9%)", sessions(slow=0.981))
+        self.check("failed", "(-2.1%)", sessions(slow=0.979))
+
+    def test_accepted_tokens_cannot_hide_slow_rounds(self):
+        data = sessions(slow=0.9)
+        for s in data:
+            for x in s["samples"]:
+                x["decode_tps"] = 50.0
+        self.check("failed", "rounds/s (-10.0%)", data)
+
+    def test_fewer_accepted_tokens_fail(self):
+        data = sessions(slow=0.9)
+        for s in data:
+            for x in s["samples"]:
+                x["rounds_per_s"] = 9.4
+        self.check("failed", "tok/s (-10.0%)", data)
+
+    def test_session_order(self):
+        for order in ([], ["base"] * 4, ["base", "head"], ["base", "base", "head", "head"], ["base", "head", "head"]):
+            self.check("inconclusive", "needs sessions in the order", sessions(order=order))
+        data = sessions()
+        data[3]["started"] += 3 * 3600
+        self.check("inconclusive", "within two hours", data)
+        self.check("inconclusive", "time order", sessions()[::-1])
+
+    def test_sessions_must_match(self):
+        for key in ("machine", "model", "tp_size", "commit", "binary_sha256"):
+            data = sessions()
+            data[1][key] = "other"
+            self.check("inconclusive", "", data)
+
+    def test_requests_must_match(self):
+        for key in ("prompt_sha256", "prompt_tokens", "completion_tokens", "cached_prefix_tokens"):
+            for value in (7, None):
+                data = sessions()
+                for s in data:
+                    if s["build"] == "head":
+                        for x in s["samples"]:
+                            x[key] = value
+                self.check("inconclusive", f"code_python: requests differ in {key}", data)
+        data = sessions()
+        data[2]["samples"].pop()
+        self.check("inconclusive", "every workload", data)
+
+    def test_spread(self):
+        for field, label in (("decode_tps", "tok/s"), ("rounds_per_s", "rounds/s")):
+            data = sessions()
+            data[0]["samples"][0][field] *= 0.95
+            self.check("inconclusive", f"code_python: base {label} varies by", data)
+            data[0]["samples"][0][field] = 0
+            self.check("inconclusive", "no usable timing", data)
+
+    def test_expected_builds(self):
+        want = {"base": "b" * 40, "head": "a" * 40}
+        self.check("passed", "", sessions(), expected=want)
+        for build in want:
+            self.check("inconclusive", f"{build} was measured at", sessions(), expected={**want, build: "c" * 40})
+        data = sessions()
+        for s in data:
+            s["binary_sha256"] = "same"
+        self.check("passed", "", data)
+        self.check("inconclusive", "same binary", data, same_binary_ok=False)
+
+    def test_only_the_server_may_use_the_gpu(self):
+        for out, ok in (("12\n", True), ("12\n13\n", False), ("", False)):
+            done = subprocess.CompletedProcess([], 0, stdout=out)
+            with mock.patch.object(spark_speed.subprocess, "run", return_value=done):
+                if ok:
+                    self.assertEqual(spark_speed.server_pid(), 12)
+                else:
+                    self.assertRaises(ci_gate.GateError, spark_speed.server_pid)
+
+
 class FakeServer(BaseHTTPRequestHandler):
     def reply(self, body):
         self.send_response(200)
@@ -124,7 +227,7 @@ class FakeServer(BaseHTTPRequestHandler):
 
     def do_POST(self):
         self.rfile.read(int(self.headers["Content-Length"]))
-        self.reply({"choices": [{"message": {"content": "x"}}], "timings": {"tok_per_sec": self.server.tps}})
+        self.reply({"choices": [{"message": {"content": "x"}}], "timings": {}})
 
     def log_message(self, *args):
         pass
@@ -141,7 +244,7 @@ class TestScript(unittest.TestCase):
         self.bin = self.tmp / "bin"
         self.bin.mkdir()
         # A PATH with only these tools, so that a host's own cargo or GPU cannot change a result.
-        for tool in ("bash", "git", "dirname", "wc", "tr", "uname", "head", "grep", "date", "mktemp", "rm", "cat", "sed", "tee"):
+        for tool in ("bash", "git", "dirname", "wc", "tr", "uname", "head", "grep", "date", "mktemp", "rm", "cat", "sed", "tee", "realpath"):
             (self.bin / tool).symlink_to(shutil.which(tool))
         self.tool("python3", f'exec "{sys.executable}" "$@"')
         self.tool("cargo", "exit 0")
@@ -151,8 +254,8 @@ class TestScript(unittest.TestCase):
         nvcc = "/usr/local/cuda/bin/nvcc"
         self.assertEqual(script.count(nvcc), 1)
         self.write("scripts/ci_spark.sh", script.replace(nvcc, str(self.bin / "nvcc")))
-        self.write("scripts/ci_gate.py", (ROOT / "scripts/ci_gate.py").read_text(encoding="utf-8"))
-        self.write("bench/results/v1.json", (ROOT / "bench/results/v1.json").read_text(encoding="utf-8"))
+        for name in ("scripts/ci_gate.py", "scripts/spark_speed.py", "bench/ds1214_head_to_head.py", "bench/results/v1.json"):
+            self.write(name, (ROOT / name).read_text(encoding="utf-8"))
         self.write("bench/results/validate.py", "")
         for test in ("bench/results/test_validate.py", "scripts/test_ci_gate.py"):
             self.write(test, "import unittest\nclass T(unittest.TestCase):\n    def test(self): pass\n")
@@ -175,7 +278,8 @@ class TestScript(unittest.TestCase):
         path.write_text(text, encoding="utf-8")
 
     def git(self, *args):
-        subprocess.run(["git", *args], cwd=self.repo, env=GIT_ENV, check=True, stdout=subprocess.DEVNULL)
+        r = subprocess.run(["git", *args], cwd=self.repo, env=GIT_ENV, check=True, stdout=subprocess.PIPE, text=True)
+        return r.stdout.strip()
 
     def commit(self):
         self.git("add", "-A")
@@ -185,13 +289,19 @@ class TestScript(unittest.TestCase):
         self.write(name, text)
         self.commit()
 
-    def serve(self, tps=51.57):
+    def serve(self):
         server = ThreadingHTTPServer(("127.0.0.1", 0), FakeServer)
-        server.tps = tps
         threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         return ["--url", f"http://127.0.0.1:{server.server_port}"]
+
+    def speed(self, slow=1.0, **commits):
+        """Arguments with a measurement of main against HEAD."""
+        built = {"base": self.git("rev-parse", "main"), "head": self.git("rev-parse", "HEAD"), **commits}
+        path = self.tmp / "speed.json"
+        path.write_text(json.dumps({"sessions": sessions(built, slow)}), encoding="utf-8")
+        return ["--speed-file", str(path)]
 
     def run_gate(self, *args, base="main"):
         r = subprocess.run(
@@ -216,11 +326,32 @@ class TestScript(unittest.TestCase):
 
     def test_all_gates_pass(self):
         self.change()
-        code, out, receipt = self.run_gate(*self.serve(), "--profile", "muse1")
+        code, out, receipt = self.run_gate(*self.serve(), "--profile", "muse1", *self.speed())
         self.assertEqual((code, receipt["overall_status"]), (0, "PASSED"), out)
         self.assertEqual((receipt["verified_models"], receipt["pending_maintainer_models"]), (["muse"], ["deepseek"]))
         self.assertEqual(receipt["engine_contract_suite"], "passed (15/15)")
+        self.assertIn("passed (head against base, 5 workloads", receipt["decode_speed_check"])
         self.assertNotIn("max_drop_pct", receipt)
+
+    def test_speed_needs_a_measurement_of_these_builds(self):
+        self.change()
+        server = [*self.serve(), "--profile", "muse1"]
+        self.assert_refused("not found", *server, "--speed-file", str(self.tmp / "missing.json"))
+        self.assert_incomplete(["speed: not run"], *server)
+        head = self.git("rev-parse", "HEAD")[:12]
+        old = self.speed(head="c" * 40)
+        self.assert_incomplete([f"speed: inconclusive (head was measured at cccccccccccc, this run needs {head})"], *server, *old)
+        (self.tmp / "speed.json").write_text("{}", encoding="utf-8")
+        self.assert_incomplete(["speed: failed (check stopped with an error, see log)"], *server, *old)
+
+    def test_speed_base_is_the_merge_base(self):
+        self.change()
+        speed = self.speed()
+        self.git("switch", "-q", "main")
+        self.change("later.txt")
+        self.git("switch", "-q", "work")
+        code, out, _ = self.run_gate(*self.serve(), "--profile", "muse1", *speed)
+        self.assertEqual(code, 0, out)
 
     def test_no_cargo_no_server(self):
         self.change()
@@ -230,31 +361,33 @@ class TestScript(unittest.TestCase):
     def test_no_nvcc(self):
         self.change()
         (self.bin / "nvcc").unlink()
-        self.assert_incomplete(["cargo: not run"], *self.serve(), "--profile", "muse1")
+        self.assert_incomplete(["cargo: not run"], *self.serve(), "--profile", "muse1", *self.speed())
 
     def test_failures_are_all_reported(self):
         self.tool("cargo", "exit 1")
         self.change("bench/test_engine_contract.py", "print('CONTRACT CHECKS: 13/15 passed')\nraise SystemExit(1)\n")
+        slow = "; ".join(
+            f"{name} 50.25 -> 45.23 tok/s (-10.0%); {name} 9.45 -> 8.50 rounds/s (-10.0%)" for name, _, _ in spark_speed.WORKLOADS
+        )
         receipt = self.assert_incomplete(
-            ["cargo: failed (see log)", "contract: failed (13/15)",
-             "speed: failed (42.00 tok/s vs muse1 baseline 51.57 (-18.6%) exceeds -3.0% limit)"],
-            *self.serve(tps=42.0), "--profile", "muse1",
+            ["cargo: failed (see log)", "contract: failed (13/15)", f"speed: failed ({slow}; limit -2%)"],
+            *self.serve(), "--profile", "muse1", *self.speed(slow=0.9),
         )
         self.assertEqual(receipt["exact_ar_parity"], "passed (5/5 exact AR)")
 
     def test_contract_suite_without_summary(self):
         self.change("bench/test_engine_contract.py", "")
-        self.assert_incomplete(["contract: failed (suite stopped before its summary)"], *self.serve(), "--profile", "muse1")
+        self.assert_incomplete(["contract: failed (suite stopped before its summary)"], *self.serve(), "--profile", "muse1", *self.speed())
 
     def test_skip_flags(self):
         self.change()
         server = self.serve()
         self.assert_incomplete(["parity: not run", "speed: not run"], *server, "--skip-regression")
-        self.assert_incomplete(["cargo: not run"], *server, "--profile", "muse1", "--skip-cargo")
+        self.assert_incomplete(["cargo: not run"], *server, "--profile", "muse1", "--skip-cargo", *self.speed())
 
     def test_max_drop_pct_is_recorded(self):
         self.change()
-        code, out, receipt = self.run_gate(*self.serve(tps=42.0), "--profile", "muse1", "--max-drop-pct", "50")
+        code, out, receipt = self.run_gate(*self.serve(), "--profile", "muse1", *self.speed(slow=0.8), "--max-drop-pct", "50")
         self.assertEqual((code, receipt["max_drop_pct"]), (0, 50.0), out)
         self.assertIn("non-default `--max-drop-pct 50`", out)
 
@@ -270,7 +403,7 @@ class TestScript(unittest.TestCase):
         self.change()
         self.write("untracked.txt", "x")
         self.assert_refused("uncommitted")
-        self.assert_incomplete(["clean commit: 1 uncommitted files"], *self.serve(), "--profile", "muse1", "--allow-dirty")
+        self.assert_incomplete(["clean commit: 1 uncommitted files"], *self.serve(), "--profile", "muse1", "--allow-dirty", *self.speed())
 
     def test_base_ref(self):
         self.assert_refused("no committed changes")
