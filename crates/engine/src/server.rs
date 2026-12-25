@@ -70,6 +70,10 @@ pub struct ChatCompletionReq {
     pub max_tokens: usize,
     #[serde(default)]
     pub temperature: f32,
+    #[serde(default = "default_top_p")]
+    pub top_p: f32,
+    #[serde(default)]
+    pub seed: Option<u64>,
     #[serde(default = "default_true")]
     pub use_spec: bool,
     #[serde(default)]
@@ -95,6 +99,10 @@ pub struct CompletionReq {
     pub max_tokens: usize,
     #[serde(default)]
     pub temperature: f32,
+    #[serde(default = "default_top_p")]
+    pub top_p: f32,
+    #[serde(default)]
+    pub seed: Option<u64>,
     #[serde(default = "default_true")]
     pub use_spec: bool,
     #[serde(default)]
@@ -106,7 +114,10 @@ pub struct CompletionReq {
 }
 
 fn default_max_tokens() -> usize {
-    256
+    4096
+}
+fn default_top_p() -> f32 {
+    1.0
 }
 fn default_true() -> bool {
     true
@@ -1120,6 +1131,36 @@ pub fn parse_tool_calls(raw: &str, content: &str) -> Option<Vec<ToolCall>> {
                 r2 = &body[end..];
             } else {
                 break;
+            }
+        }
+    }
+    // Pattern 3: Bare or fenced JSON `{"name": "...", "arguments": ...}` (DeepSeek / generic tool prompt format)
+    if calls.is_empty() {
+        let trimmed = content.trim();
+        let json_candidate = if trimmed.starts_with("```") {
+            let after_fence = trimmed.find('\n').map(|i| &trimmed[i + 1..]).unwrap_or(trimmed);
+            after_fence.strip_suffix("```").unwrap_or(after_fence).trim()
+        } else {
+            trimmed
+        };
+        if json_candidate.starts_with('{') && json_candidate.ends_with('}') {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(json_candidate) {
+                if let Some(name) = v.get("name").and_then(|x| x.as_str()) {
+                    if !name.is_empty() && v.get("arguments").is_some() {
+                        let args = v
+                            .get("arguments")
+                            .map(|a| if a.is_string() { a.as_str().unwrap().to_string() } else { a.to_string() })
+                            .unwrap_or_else(|| "{}".to_string());
+                        calls.push(ToolCall {
+                            id: format!("call_{}", calls.len()),
+                            kind: "function".to_string(),
+                            function: ToolCallFn {
+                                name: name.to_string(),
+                                arguments: args,
+                            },
+                        });
+                    }
+                }
             }
         }
     }
@@ -2355,5 +2396,24 @@ mod tests {
     fn context_overflow_returns_http_400() {
         let resp = context_overflow_response(36864, 37000, 256);
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn default_max_tokens_is_usable_4096() {
+        assert_eq!(default_max_tokens(), 4096);
+    }
+
+    #[test]
+    fn parse_tool_calls_handles_bare_and_fenced_json() {
+        let bare = r#"{"name": "get_weather", "arguments": {"city": "Dorado"}}"#;
+        let parsed = parse_tool_calls(bare, bare).expect("bare tool call");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].function.name, "get_weather");
+        assert!(parsed[0].function.arguments.contains("Dorado"));
+
+        let fenced = "```json\n{\"name\": \"lookup\", \"arguments\": {\"id\": 7}}\n```";
+        let parsed2 = parse_tool_calls(fenced, fenced).expect("fenced tool call");
+        assert_eq!(parsed2.len(), 1);
+        assert_eq!(parsed2[0].function.name, "lookup");
     }
 }

@@ -6,6 +6,8 @@ Fuego is an opinionated, Blackwell-native (`sm_121a`) LLM inference engine writt
 
 Most inference stacks hand you fifty knobs and leave you to guess which model, quantization, drafter, and transport actually work well together. Fuego takes the opposite stance: we benchmark the hardware, pick the best stack for your Spark count, and tell you what to run, with full proof published live at [enfuego.dev](https://enfuego.dev).
 
+Our rule is simple: **fastest real value from the models, not chasing synthetic numbers.** We tune defaults so models feel fast, stay coherent, avoid repetition loops, and handle real work reliably out of the box.
+
 - **You have 1 Spark:** run this.
 - **You have 2 Sparks:** run this.
 - **You have 4 Sparks:** run this.

@@ -291,6 +291,96 @@ def run_suite(url: str, skip_batch: bool = False):
     cached_t = int((r2["timings"] or {}).get("cached_prefix_tokens") or 0)
     check("multiturn_prefix_cache_reused", cached_t > 200 and bool(r2["content"].strip()), f"cached_prefix_tokens={cached_t}")
 
+    # 7. Real-world usability: temperature + top_p sampling works cleanly and produces coherent text
+    st_s1, samp1 = http_json(
+        url,
+        "/v1/chat/completions",
+        {
+            "model": model_id,
+            "messages": [{"role": "user", "content": "Give one short creative sentence about a lighthouse."}],
+            "max_tokens": 48,
+            "temperature": 0.6,
+            "top_p": 0.95,
+            "seed": 101,
+            "reasoning_effort": "none",
+        },
+    )
+    st_s2, samp2 = http_json(
+        url,
+        "/v1/chat/completions",
+        {
+            "model": model_id,
+            "messages": [{"role": "user", "content": "Give one short creative sentence about a lighthouse."}],
+            "max_tokens": 48,
+            "temperature": 0.6,
+            "top_p": 0.95,
+            "seed": 202,
+            "reasoning_effort": "none",
+        },
+    )
+    s1_txt = ((samp1.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+    s2_txt = ((samp2.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+    check(
+        "sampling_temp_top_p",
+        st_s1 == 200 and st_s2 == 200 and len(s1_txt.strip()) > 10 and len(s2_txt.strip()) > 10,
+        f"s1={s1_txt[:60]!r} s2={s2_txt[:60]!r}",
+    )
+
+    # 8. Real-world usability: OpenAI tool_calls response parsing
+    st_tc, tc_resp = http_json(
+        url,
+        "/v1/chat/completions",
+        {
+            "model": model_id,
+            "messages": [{"role": "user", "content": "Call the get_weather tool for city 'Dorado' right now."}],
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "description": "Get current weather for a city.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}},
+                        "required": ["city"],
+                    },
+                },
+            }],
+            "max_tokens": 128,
+            "temperature": 0.0,
+            "reasoning_effort": "none",
+        },
+    )
+    tc_ch = (tc_resp.get("choices") or [{}])[0]
+    tc_list = (tc_ch.get("message") or {}).get("tool_calls") or []
+    tc_ok = (
+        st_tc == 200
+        and len(tc_list) >= 1
+        and (tc_list[0].get("function") or {}).get("name") == "get_weather"
+        and "dorado" in str((tc_list[0].get("function") or {}).get("arguments", "")).lower()
+    )
+    check("tool_calls_parsed", tc_ok, f"finish={tc_ch.get('finish_reason')} tc={tc_list!r} content={(tc_ch.get('message') or {}).get('content')!r}")
+
+    # 9. Real-world usability: 8K long-context needle retrieval accuracy
+    filler = (
+        "Log line: Distributed storage telemetry recorded nominal voltage, stable thermal headroom, "
+        "and balanced queue depth across rack switches during routine background maintenance.\n"
+    )
+    haystack = (filler * 160) + "IMPORTANT RECORD: The secret calibration passkey is FUEGO-NEEDLE-7492.\n" + (filler * 160)
+    st_n, n_resp = http_json(
+        url,
+        "/v1/chat/completions",
+        {
+            "model": model_id,
+            "messages": [{"role": "user", "content": haystack + "\nWhat is the exact secret calibration passkey mentioned above? Reply with only the passkey."}],
+            "max_tokens": 32,
+            "temperature": 0.0,
+            "reasoning_effort": "none",
+        },
+    )
+    n_txt = (((n_resp.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
+    n_pt = (n_resp.get("usage") or {}).get("prompt_tokens", 0)
+    check("long_context_8k_needle", st_n == 200 and n_pt > 6000 and "FUEGO-NEEDLE-7492" in n_txt, f"pt={n_pt} reply={n_txt!r}")
+
     if failures:
         print(f"\nCONTRACT SUITE FAILED ({len(failures)} failures)", file=sys.stderr)
         sys.exit(1)

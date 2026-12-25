@@ -5667,6 +5667,175 @@ impl DeepSeekV41Runner {
         self.greedy_head_at(t - 1)
     }
 
+    fn extract_local_topk(logits: &[f32], vocab_start: usize, k: usize) -> Vec<(u32, f32)> {
+        let mut top: Vec<(u32, f32)> = Vec::with_capacity(k + 1);
+        let mut min_val = f32::NEG_INFINITY;
+        let mut min_idx = 0usize;
+        for (i, &v) in logits.iter().enumerate() {
+            if top.len() < k {
+                top.push(((vocab_start + i) as u32, v));
+                if top.len() == k {
+                    min_idx = 0;
+                    min_val = top[0].1;
+                    for (j, item) in top.iter().enumerate().skip(1) {
+                        if item.1 < min_val {
+                            min_val = item.1;
+                            min_idx = j;
+                        }
+                    }
+                }
+            } else if v > min_val {
+                top[min_idx] = ((vocab_start + i) as u32, v);
+                min_idx = 0;
+                min_val = top[0].1;
+                for (j, item) in top.iter().enumerate().skip(1) {
+                    if item.1 < min_val {
+                        min_val = item.1;
+                        min_idx = j;
+                    }
+                }
+            }
+        }
+        top.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        while top.len() < k {
+            top.push((0, f32::NEG_INFINITY));
+        }
+        top
+    }
+
+    /// Compute global top-K candidates (`tp_size * k` pairs) at `pos_idx` for temperature/top-p sampling.
+    pub fn topk_head_at(&mut self, pos_idx: usize, k: usize) -> Result<Vec<(u32, f32)>, String> {
+        let fnorm = self.final_norm.as_ref().ok_or("final_norm not loaded")?;
+        let head = self.head_w.as_ref().ok_or("head_w not loaded")?;
+        let h_dim = self.cfg.hidden_size;
+        let vl = self.layout.vocab_local;
+        let stream = self.stream;
+        unsafe {
+            let x_ptr = (self.scratch.x_norm.ptr as *const u8).add(pos_idx * h_dim * 2) as *const c_void;
+            fuego_launch_ds_rmsnorm(x_ptr, fnorm.ptr, self.scratch.sub_out.ptr, 1, h_dim as i32, self.cfg.rms_norm_eps, stream);
+            if let Some((ref w4, ref s4)) = self.head_fp4 {
+                run_mxfp4_wnat_linear_f32(
+                    w4.ptr, s4.ptr, self.scratch.sub_out.ptr, self.scratch.logits_local.ptr as *mut f32,
+                    vl, h_dim, 1, stream,
+                );
+            } else if let Some((ref w8, ref s8)) = self.head_fp8_wnat {
+                fuego_launch_ds_fp8_wnat_gemm_smallt(
+                    w8.ptr, s8.ptr as *const u8, self.scratch.sub_out.ptr, self.scratch.logits_local.ptr,
+                    vl as i32, h_dim as i32, 1, 0, 0, 1, 0, stream,
+                );
+            } else {
+                fuego_launch_ds_bf16_linear(
+                    head.ptr,
+                    self.scratch.sub_out.ptr,
+                    self.scratch.logits_local.ptr as *mut f32,
+                    std::ptr::null_mut(),
+                    vl as i32,
+                    h_dim as i32,
+                    1,
+                    1.0,
+                    stream,
+                );
+            }
+            spark_cuda_stream_sync(stream);
+        }
+        let mut host_logits = vec![0.0f32; vl];
+        unsafe {
+            spark_cuda_memcpy_d2h(
+                host_logits.as_mut_ptr() as *mut c_void,
+                self.scratch.logits_local.ptr,
+                vl * 4,
+            );
+        }
+        let local_top = Self::extract_local_topk(&host_logits, self.layout.vocab_start, k);
+        if self.layout.tp_size > 1 {
+            let rdma = self.rdma.as_mut().expect("TP > 1 requires RdmaGroup");
+            Ok(rdma.allgather_topk_batch_f32(&local_top, 3))
+        } else {
+            Ok(local_top)
+        }
+    }
+
+    /// Run full backbone on `tokens` (`T <= 16`) at `start_pos` and return global top-K candidates
+    /// per position for exact lossless speculative rejection sampling (ONE RDMA round-trip).
+    pub fn verify_block_topk(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        k: usize,
+    ) -> Result<Vec<Vec<(u32, f32)>>, String> {
+        let t = tokens.len();
+        let _ = self.forward_tokens_gpu(tokens, start_pos)?;
+        let fnorm = self.final_norm.as_ref().ok_or("final_norm not loaded")?;
+        let head = self.head_w.as_ref().ok_or("head_w not loaded")?;
+        let h_dim = self.cfg.hidden_size;
+        let vl = self.layout.vocab_local;
+        let stream = self.stream;
+        unsafe {
+            fuego_launch_ds_rmsnorm(
+                self.scratch.x_norm.ptr,
+                fnorm.ptr,
+                self.scratch.sub_out.ptr,
+                t as i32,
+                h_dim as i32,
+                self.cfg.rms_norm_eps,
+                stream,
+            );
+            if let Some((ref w4, ref s4)) = self.head_fp4 {
+                run_mxfp4_wnat_linear_f32(
+                    w4.ptr, s4.ptr, self.scratch.sub_out.ptr, self.scratch.logits_local.ptr as *mut f32,
+                    vl, h_dim, t, stream,
+                );
+            } else if let Some((ref w8, ref s8)) = self.head_fp8_wnat {
+                fuego_launch_ds_fp8_wnat_gemm_smallt(
+                    w8.ptr, s8.ptr as *const u8, self.scratch.sub_out.ptr, self.scratch.logits_local.ptr,
+                    vl as i32, h_dim as i32, t as i32, 0, 0, 1, 0, stream,
+                );
+            } else {
+                fuego_launch_ds_bf16_linear(
+                    head.ptr,
+                    self.scratch.sub_out.ptr,
+                    self.scratch.logits_local.ptr as *mut f32,
+                    std::ptr::null_mut(),
+                    vl as i32,
+                    h_dim as i32,
+                    t as i32,
+                    1.0,
+                    stream,
+                );
+            }
+            spark_cuda_stream_sync(stream);
+        }
+        let mut host_logits = vec![0.0f32; t * vl];
+        unsafe {
+            spark_cuda_memcpy_d2h(
+                host_logits.as_mut_ptr() as *mut c_void,
+                self.scratch.logits_local.ptr,
+                t * vl * 4,
+            );
+        }
+        let mut local_flat = Vec::with_capacity(t * k);
+        for pos in 0..t {
+            let row = &host_logits[pos * vl..(pos + 1) * vl];
+            local_flat.extend_from_slice(&Self::extract_local_topk(row, self.layout.vocab_start, k));
+        }
+        let gathered = if self.layout.tp_size > 1 {
+            let rdma = self.rdma.as_mut().expect("TP > 1 requires RdmaGroup");
+            rdma.allgather_topk_batch_f32(&local_flat, 3)
+        } else {
+            local_flat
+        };
+        let world = self.layout.tp_size.max(1);
+        let mut per_pos: Vec<Vec<(u32, f32)>> = (0..t).map(|_| Vec::with_capacity(world * k)).collect();
+        for r in 0..world {
+            let r_base = r * t * k;
+            for pos in 0..t {
+                let p_base = r_base + pos * k;
+                per_pos[pos].extend_from_slice(&gathered[p_base..p_base + k]);
+            }
+        }
+        Ok(per_pos)
+    }
+
     /// Run full backbone on `tokens` (`T <= 8`) at `start_pos` and return exact greedy predictions
     /// for all `T` positions using ONE batched `lm_head` + ONE batched `argmax` + ONE RDMA round-trip!
     pub fn verify_block_greedy(&mut self, tokens: &[u32], start_pos: usize) -> Result<Vec<(u32, f32)>, String> {

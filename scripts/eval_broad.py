@@ -47,22 +47,27 @@ def detect_model(base_url: str) -> str:
         return data["data"][0]["id"]
 
 
-def post_chat(base_url: str, model: str, messages, max_tokens: int = 512,
-              temperature: float = 0.0, use_spec: bool = True, reasoning_effort: str = "none"):
-    body = json.dumps({
+def post_chat(base_url: str, model: str, messages, max_tokens: int = 4096,
+              temperature: float = 0.0, top_p: float = 1.0, use_spec: bool = True,
+              reasoning_effort: str = "none", seed: int | None = None):
+    payload = {
         "model": model,
         "messages": messages,
         "max_tokens": max_tokens,
         "temperature": temperature,
+        "top_p": top_p,
         "use_spec": use_spec,
         "reasoning_effort": reasoning_effort,
-    }).encode("utf-8")
+    }
+    if seed is not None:
+        payload["seed"] = seed
+    body = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
         f"{base_url.rstrip('/')}/v1/chat/completions",
         data=body,
         headers={"Content-Type": "application/json"},
     )
-    with urllib.request.urlopen(req, timeout=180) as r:
+    with urllib.request.urlopen(req, timeout=600) as r:
         return json.loads(r.read().decode("utf-8"))
 
 
@@ -71,12 +76,16 @@ def extract_choice(text: str, valid_letters: str) -> str:
     m = re.findall(pat_box, text)
     if m:
         return m[-1]
-    pat_ans = rf"(?:final\s+answer|answer)\s*(?:is|:)\s*\(?([{valid_letters}])\)?\b"
+    pat_ans = rf"(?:final\s+(?:answer|choice)|answer|choice)\s*(?:is|:)\s*\*?\*?\(?([{valid_letters}])\)?\*?\*?\b"
     m = re.findall(pat_ans, text, re.I)
     if m:
         return m[-1].upper()
-    m = re.findall(rf"\b([{valid_letters}])\b", text)
-    return m[-1] if m else ""
+    lines = [ln.strip() for ln in text.strip().splitlines() if ln.strip()]
+    if lines:
+        m_last = re.fullmatch(rf"\*?\*?\(?([{valid_letters}])\)?\.?\*?\*?", lines[-1])
+        if m_last:
+            return m_last.group(1).upper()
+    return ""
 
 
 def check_relation(count: int, target: int, relation: str) -> bool:
@@ -383,6 +392,8 @@ def enforce_protocol(protocol: dict, args):
         raise RuntimeError(f"reasoning_effort {args.reasoning_effort!r} != protocol {dec['reasoning_effort']!r}")
     if args.temperature != dec["temperature"]:
         raise RuntimeError(f"temperature {args.temperature} != protocol {dec['temperature']}")
+    if abs(args.top_p - float(dec.get("top_p", 1.0))) > 1e-6:
+        raise RuntimeError(f"top_p {args.top_p} != protocol {dec.get('top_p', 1.0)}")
     # 4. Enforce full suite counts when all suites are required
     for s_key, flag_val in [
         ("mmlu_pro", args.mmlu_pro),
@@ -404,8 +415,9 @@ def main():
     ap.add_argument("--mmlu-pro", type=int, default=0)
     ap.add_argument("--ifeval", type=int, default=0)
     ap.add_argument("--livecodebench", type=int, default=0)
-    ap.add_argument("--max-tokens", type=int, default=512)
+    ap.add_argument("--max-tokens", type=int, default=4096)
     ap.add_argument("--temperature", type=float, default=0.0)
+    ap.add_argument("--top-p", type=float, default=1.0)
     ap.add_argument("--reasoning-effort", default="none")
     ap.add_argument("--topology", default=None)
     ap.add_argument("--weights-revision", default=None)
@@ -435,32 +447,66 @@ def main():
     mode_name = ""
     scores = {}
     digests = {}
+    truncated_count = {}
+    rsn_stats = {"requests": 0, "reported": 0, "nonzero": 0, "total_tokens": 0, "max_tokens": 0}
+    tok_stats = {"requests": 0, "reported": 0, "input_tokens": 0, "output_tokens": 0, "max_input_tokens": 0}
+
+    def record_telemetry(resp: dict, suite_key: str):
+        nonlocal mode_name
+        mode_name = resp.get("timings", {}).get("mode", mode_name)
+        ch0 = (resp.get("choices") or [{}])[0]
+        if ch0.get("finish_reason") == "length":
+            truncated_count[suite_key] = truncated_count.get(suite_key, 0) + 1
+        u = resp.get("usage") or {}
+        rsn_stats["requests"] += 1
+        tok_stats["requests"] += 1
+        ctd = u.get("completion_tokens_details") or {}
+        rt = ctd.get("reasoning_tokens") if isinstance(ctd, dict) and "reasoning_tokens" in ctd else u.get("reasoning_tokens")
+        if rt is not None:
+            rt = int(rt)
+            rsn_stats["reported"] += 1
+            rsn_stats["total_tokens"] += rt
+            if rt > 0:
+                rsn_stats["nonzero"] += 1
+            if rt > rsn_stats["max_tokens"]:
+                rsn_stats["max_tokens"] = rt
+        if "prompt_tokens" in u and "completion_tokens" in u:
+            pt = int(u["prompt_tokens"])
+            ct = int(u["completion_tokens"])
+            tok_stats["reported"] += 1
+            tok_stats["input_tokens"] += pt
+            tok_stats["output_tokens"] += ct
+            if pt > tok_stats["max_input_tokens"]:
+                tok_stats["max_input_tokens"] = pt
 
     if args.gpqa > 0:
         path = f"{args.evaldata}/gpqa_v1_60.jsonl"
         rows = [json.loads(l) for _, l in zip(range(args.gpqa), open(path, encoding="utf-8"))]
         digests["gpqa"] = verify_task_ids_digest("gpqa", rows, protocol)
+        truncated_count["gpqa"] = 0
         ok = 0
         for i, r in enumerate(rows):
             msgs = [
                 {"role": "system", "content": "Solve concisely and end with your final choice as \\boxed{A}, \\boxed{B}, \\boxed{C}, or \\boxed{D}."},
                 {"role": "user", "content": r["problem"]},
             ]
-            resp = post_chat(args.url, model, msgs, max_tokens=max_tok_map["gpqa"], temperature=args.temperature, reasoning_effort=args.reasoning_effort)
-            mode_name = resp.get("timings", {}).get("mode", mode_name)
+            seed = (1000 + i) if args.temperature > 0.0 else None
+            resp = post_chat(args.url, model, msgs, max_tokens=max_tok_map["gpqa"], temperature=args.temperature, top_p=args.top_p, reasoning_effort=args.reasoning_effort, seed=seed)
+            record_telemetry(resp, "gpqa")
             ans = resp["choices"][0]["message"].get("content") or ""
             gold = extract_choice(r["solution"], "ABCD")
             pred = extract_choice(ans, "ABCD")
             if pred == gold and gold:
                 ok += 1
             if (i + 1) % 15 == 0 or i == 0:
-                print(f"[{args.label}] GPQA {i+1}/{len(rows)}: acc={ok}/{i+1}", flush=True)
+                print(f"[{args.label}] GPQA {i+1}/{len(rows)}: acc={ok}/{i+1} trunc={truncated_count['gpqa']}", flush=True)
         scores["gpqa"] = [ok, len(rows)]
 
     if args.mmlu_pro > 0:
         path = f"{args.evaldata}/mmlu_pro_v1_60.jsonl"
         rows = [json.loads(l) for _, l in zip(range(args.mmlu_pro), open(path, encoding="utf-8"))]
         digests["mmlu_pro"] = verify_task_ids_digest("mmlu_pro", rows, protocol)
+        truncated_count["mmlu_pro"] = 0
         letters = "ABCDEFGHIJ"
         ok = 0
         for i, r in enumerate(rows):
@@ -469,26 +515,29 @@ def main():
                 {"role": "system", "content": "Choose the single correct option letter. End with \\boxed{LETTER}."},
                 {"role": "user", "content": f"{r['question']}\n\n{opts}"},
             ]
-            resp = post_chat(args.url, model, msgs, max_tokens=max_tok_map["mmlu_pro"], temperature=args.temperature, reasoning_effort=args.reasoning_effort)
-            mode_name = resp.get("timings", {}).get("mode", mode_name)
+            seed = (2000 + i) if args.temperature > 0.0 else None
+            resp = post_chat(args.url, model, msgs, max_tokens=max_tok_map["mmlu_pro"], temperature=args.temperature, top_p=args.top_p, reasoning_effort=args.reasoning_effort, seed=seed)
+            record_telemetry(resp, "mmlu_pro")
             ans = resp["choices"][0]["message"].get("content") or ""
             gold = str(r["answer"]).strip().upper()
             pred = extract_choice(ans, letters[: len(r["options"])])
             if pred == gold and gold:
                 ok += 1
             if (i + 1) % 15 == 0 or i == 0:
-                print(f"[{args.label}] MMLU-Pro {i+1}/{len(rows)}: acc={ok}/{i+1}", flush=True)
+                print(f"[{args.label}] MMLU-Pro {i+1}/{len(rows)}: acc={ok}/{i+1} trunc={truncated_count['mmlu_pro']}", flush=True)
         scores["mmlu_pro"] = [ok, len(rows)]
 
     if args.ifeval > 0:
         path = f"{args.evaldata}/ifeval_v1_60.jsonl"
         rows = [json.loads(l) for _, l in zip(range(args.ifeval), open(path, encoding="utf-8"))]
         digests["ifeval"] = verify_task_ids_digest("ifeval", rows, protocol)
+        truncated_count["ifeval"] = 0
         ok = 0
         for i, r in enumerate(rows):
             msgs = [{"role": "user", "content": r["prompt"]}]
-            resp = post_chat(args.url, model, msgs, max_tokens=max_tok_map["ifeval"], temperature=args.temperature, reasoning_effort=args.reasoning_effort)
-            mode_name = resp.get("timings", {}).get("mode", mode_name)
+            seed = (3000 + i) if args.temperature > 0.0 else None
+            resp = post_chat(args.url, model, msgs, max_tokens=max_tok_map["ifeval"], temperature=args.temperature, top_p=args.top_p, reasoning_effort=args.reasoning_effort, seed=seed)
+            record_telemetry(resp, "ifeval")
             ans = resp["choices"][0]["message"].get("content") or ""
             all_ok = True
             for iid, kw in zip(r["instruction_id_list"], r["kwargs"]):
@@ -498,13 +547,14 @@ def main():
             if all_ok:
                 ok += 1
             if (i + 1) % 15 == 0 or i == 0:
-                print(f"[{args.label}] IFEval {i+1}/{len(rows)}: strict_prompt={ok}/{i+1}", flush=True)
+                print(f"[{args.label}] IFEval {i+1}/{len(rows)}: strict_prompt={ok}/{i+1} trunc={truncated_count['ifeval']}", flush=True)
         scores["ifeval"] = [ok, len(rows)]
 
     if args.livecodebench > 0:
         path = f"{args.evaldata}/livecodebench_v1_60.jsonl"
         rows = [json.loads(l) for _, l in zip(range(args.livecodebench), open(path, encoding="utf-8"))]
         digests["livecodebench"] = verify_task_ids_digest("livecodebench", rows, protocol)
+        truncated_count["livecodebench"] = 0
         ok = 0
         for i, r in enumerate(rows):
             starter = (r.get("starter_code") or "").strip()
@@ -515,17 +565,30 @@ def main():
                 sys_msg = "Write a complete, standalone Python 3 solution reading from stdin and writing to stdout. Output ONLY the code inside a ```python``` block."
                 user_msg = r["question_content"]
             msgs = [{"role": "system", "content": sys_msg}, {"role": "user", "content": user_msg}]
-            resp = post_chat(args.url, model, msgs, max_tokens=max_tok_map["livecodebench"], temperature=args.temperature, reasoning_effort=args.reasoning_effort)
-            mode_name = resp.get("timings", {}).get("mode", mode_name)
+            seed = (4000 + i) if args.temperature > 0.0 else None
+            resp = post_chat(args.url, model, msgs, max_tokens=max_tok_map["livecodebench"], temperature=args.temperature, top_p=args.top_p, reasoning_effort=args.reasoning_effort, seed=seed)
+            record_telemetry(resp, "livecodebench")
             ans = resp["choices"][0]["message"].get("content") or ""
             code = extract_python_block(ans)
             if check_livecodebench(r, code):
                 ok += 1
             if (i + 1) % 15 == 0 or i == 0:
-                print(f"[{args.label}] LiveCodeBench {i+1}/{len(rows)}: pass@1={ok}/{i+1}", flush=True)
+                print(f"[{args.label}] LiveCodeBench {i+1}/{len(rows)}: pass@1={ok}/{i+1} trunc={truncated_count['livecodebench']}", flush=True)
         scores["livecodebench"] = [ok, len(rows)]
 
-    summary = {"label": args.label, "model": model, "mode": mode_name, "scores": scores, "task_ids_sha256": digests}
+    summary = {
+        "label": args.label,
+        "model": model,
+        "mode": mode_name,
+        "reasoning_effort": args.reasoning_effort,
+        "scores": scores,
+        "truncated_count": truncated_count,
+        "reasoning_usage": rsn_stats,
+        "token_usage": tok_stats,
+        "task_ids_sha256": digests,
+    }
+    if protocol_sha256:
+        summary["protocol_sha256"] = protocol_sha256
     if args.topology:
         summary["topology"] = args.topology
     if args.merge_diagnostic:

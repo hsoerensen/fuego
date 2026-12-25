@@ -6,7 +6,7 @@
 //! - Official DS1214 chat template + optional `<think>` mode + OpenAI `tools` prompt injection
 //! - DSpark 3-layer block-diffusion speculative decode with raw-logit confidence gating + copy-window
 
-use crate::server::{ChatCompletionReq, ChatMessage, CompletionReq, StreamItem, Timings};
+use crate::server::{parse_tool_calls, ChatCompletionReq, ChatMessage, CompletionReq, StreamItem, Timings, ToolCall};
 use axum::extract::State;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -34,9 +34,126 @@ const DS_MODEL_ID: &str = "deepseek-v4.1-flash";
 struct DsJob {
     prompt_ids: Vec<u32>,
     max_tokens: usize,
+    temperature: f32,
+    top_p: f32,
+    seed: u64,
     use_spec: bool,
     stream_tx: Option<tokio::sync::mpsc::UnboundedSender<StreamItem>>,
     reply_tx: Option<tokio::sync::oneshot::Sender<DsGenOut>>,
+}
+
+/// Deterministic xorshift64* PRNG synchronized identically across all TP ranks.
+#[derive(Clone, Debug)]
+struct SampleRng(u64);
+
+impl SampleRng {
+    fn new(seed: u64) -> Self {
+        Self(if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed })
+    }
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+    fn next_f64(&mut self) -> f64 {
+        ((self.next_u64() >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+    }
+}
+
+fn build_nucleus_probs(cands: &[(u32, f32)], temperature: f32, top_p: f32) -> Vec<(u32, f64)> {
+    let mut sorted: Vec<(u32, f32)> = cands.iter().copied().filter(|&(_, v)| v.is_finite()).collect();
+    if sorted.is_empty() {
+        return vec![(DS_EOS, 1.0)];
+    }
+    sorted.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let temp = (temperature.max(1e-4)) as f64;
+    let max_l = sorted[0].1 as f64;
+    let mut weights: Vec<(u32, f64)> = Vec::with_capacity(sorted.len());
+    let mut sum_w = 0.0f64;
+    for (id, l) in sorted {
+        let w = ((l as f64 - max_l) / temp).exp();
+        sum_w += w;
+        weights.push((id, w));
+    }
+    if sum_w <= 0.0 {
+        return vec![(weights[0].0, 1.0)];
+    }
+    let tp = (top_p.clamp(1e-4, 1.0)) as f64;
+    let mut kept: Vec<(u32, f64)> = Vec::with_capacity(weights.len());
+    let mut cum = 0.0f64;
+    for (id, w) in weights {
+        let p = w / sum_w;
+        kept.push((id, p));
+        cum += p;
+        if cum >= tp {
+            break;
+        }
+    }
+    let norm: f64 = kept.iter().map(|&(_, p)| p).sum();
+    if norm > 0.0 {
+        for item in &mut kept {
+            item.1 /= norm;
+        }
+    }
+    kept
+}
+
+fn sample_from_candidates(cands: &[(u32, f32)], temperature: f32, top_p: f32, rng: &mut SampleRng) -> u32 {
+    let probs = build_nucleus_probs(cands, temperature, top_p);
+    let u = rng.next_f64();
+    let mut acc = 0.0f64;
+    for &(id, p) in &probs {
+        acc += p;
+        if u < acc {
+            return id;
+        }
+    }
+    probs.last().map(|&(id, _)| id).unwrap_or(DS_EOS)
+}
+
+/// Exact lossless speculative rejection sampling for a deterministic draft token `draft_tok`
+/// against target nucleus distribution `p(·)` (Leviathan et al.):
+/// - Accept `draft_tok` with probability `p(draft_tok)`.
+/// - Otherwise sample from the exact residual `p(x | x != draft_tok)`.
+/// Marginal output distribution equals `p(x)` identically.
+fn verify_sampled_candidate(
+    cands: &[(u32, f32)],
+    draft_tok: u32,
+    temperature: f32,
+    top_p: f32,
+    rng: &mut SampleRng,
+) -> Result<(), u32> {
+    let probs = build_nucleus_probs(cands, temperature, top_p);
+    let p_draft = probs
+        .iter()
+        .find(|&&(id, _)| id == draft_tok)
+        .map(|&(_, p)| p)
+        .unwrap_or(0.0);
+    let u1 = rng.next_f64();
+    if u1 < p_draft {
+        return Ok(());
+    }
+    let rem = 1.0 - p_draft;
+    if rem <= 1e-12 {
+        return Ok(());
+    }
+    let u2 = rng.next_f64() * rem;
+    let mut acc = 0.0f64;
+    let mut last_other = probs[0].0;
+    for &(id, p) in &probs {
+        if id == draft_tok {
+            continue;
+        }
+        last_other = id;
+        acc += p;
+        if u2 < acc {
+            return Err(id);
+        }
+    }
+    Err(last_other)
 }
 
 struct DsGenOut {
@@ -180,9 +297,12 @@ struct Usage {
 #[derive(Serialize)]
 struct ChatChoiceMsg {
     role: String,
-    content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    content: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_calls: Option<Vec<ToolCall>>,
 }
 
 #[derive(Serialize)]
@@ -309,7 +429,7 @@ fn rdma_bcast_bytes(grp: &mut RdmaGroup, data: &mut [u8], slot: usize) {
     }
 }
 
-/// Broadcast `(prompt_len, max_tokens, use_spec, reuse_len)` + `prompt_ids` from rank 0 to ranks 1..3.
+/// Broadcast `(prompt_len, max_tokens, use_spec, reuse_len, temperature, top_p, seed)` + `prompt_ids` from rank 0 to ranks 1..3.
 fn sync_job_header(
     rdma: &mut RdmaGroup,
     rank: usize,
@@ -317,13 +437,19 @@ fn sync_job_header(
     max_tokens: &mut usize,
     use_spec: &mut bool,
     reuse_len: &mut usize,
+    temperature: &mut f32,
+    top_p: &mut f32,
+    seed: &mut u64,
 ) -> bool {
-    let mut hdr = [0u8; 16];
+    let mut hdr = [0u8; 32];
     if rank == 0 {
         hdr[0..4].copy_from_slice(&(prompt_ids.len() as u32).to_le_bytes());
         hdr[4..8].copy_from_slice(&(*max_tokens as u32).to_le_bytes());
         hdr[8..12].copy_from_slice(&(if *use_spec { 1u32 } else { 0u32 }).to_le_bytes());
         hdr[12..16].copy_from_slice(&(*reuse_len as u32).to_le_bytes());
+        hdr[16..20].copy_from_slice(&temperature.to_bits().to_le_bytes());
+        hdr[20..24].copy_from_slice(&top_p.to_bits().to_le_bytes());
+        hdr[24..32].copy_from_slice(&seed.to_le_bytes());
     }
     rdma_bcast_bytes(rdma, &mut hdr, 4);
     let _ = rdma.allreduce_argmax_f32(0, 0.0, 6);
@@ -334,6 +460,9 @@ fn sync_job_header(
     *max_tokens = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
     *use_spec = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) != 0;
     *reuse_len = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]) as usize;
+    *temperature = f32::from_bits(u32::from_le_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]));
+    *top_p = f32::from_bits(u32::from_le_bytes([hdr[20], hdr[21], hdr[22], hdr[23]]));
+    *seed = u64::from_le_bytes([hdr[24], hdr[25], hdr[26], hdr[27], hdr[28], hdr[29], hdr[30], hdr[31]]);
 
     let mut pbytes = vec![0u8; plen * 4];
     if rank == 0 {
@@ -484,9 +613,12 @@ fn run_ds1214_worker_loop(
 
     loop {
         let mut prompt_ids: Vec<u32> = Vec::new();
-        let mut max_tokens: usize = 256;
+        let mut max_tokens: usize = 4096;
         let mut use_spec: bool = true;
         let mut reuse_len: usize = 0;
+        let mut temperature: f32 = 0.0;
+        let mut top_p: f32 = 1.0;
+        let mut seed: u64 = 0;
         let mut restore_snap: bool = false;
         let mut stream_tx = None;
         let mut reply_tx = None;
@@ -508,9 +640,9 @@ fn run_ds1214_worker_loop(
                         .and_then(|s| s.parse().ok())
                         .unwrap_or(1500);
                     let mut burst: Vec<DsJob> = Vec::new();
-                    if job.prompt_ids.len() + job.max_tokens <= BATCH_MAX_SEQ - 32 && job.max_tokens > 1 {
+                    if job.temperature <= 1e-4 && job.prompt_ids.len() + job.max_tokens <= BATCH_MAX_SEQ - 32 && job.max_tokens > 1 {
                         while let Some(dj) = deferred_jobs.front() {
-                            if burst.len() + 1 < MAX_BATCH && dj.prompt_ids.len() + dj.max_tokens <= BATCH_MAX_SEQ - 32 {
+                            if burst.len() + 1 < MAX_BATCH && dj.temperature <= 1e-4 && dj.prompt_ids.len() + dj.max_tokens <= BATCH_MAX_SEQ - 32 {
                                 burst.push(deferred_jobs.pop_front().unwrap());
                             } else {
                                 break;
@@ -518,7 +650,7 @@ fn run_ds1214_worker_loop(
                         }
                         if burst.is_empty() && coal_us > 0 {
                             if let Ok(j2) = job_rx.as_ref().unwrap().recv_timeout(std::time::Duration::from_micros(coal_us)) {
-                                if j2.prompt_ids.len() + j2.max_tokens <= BATCH_MAX_SEQ - 32 {
+                                if j2.temperature <= 1e-4 && j2.prompt_ids.len() + j2.max_tokens <= BATCH_MAX_SEQ - 32 {
                                     burst.push(j2);
                                 } else {
                                     deferred_jobs.push_back(j2);
@@ -534,7 +666,7 @@ fn run_ds1214_worker_loop(
                                 }
                                 match job_rx.as_ref().unwrap().recv_timeout(rem) {
                                     Ok(jn) => {
-                                        if jn.prompt_ids.len() + jn.max_tokens <= BATCH_MAX_SEQ - 32 {
+                                        if jn.temperature <= 1e-4 && jn.prompt_ids.len() + jn.max_tokens <= BATCH_MAX_SEQ - 32 {
                                             burst.push(jn);
                                         } else {
                                             deferred_jobs.push_back(jn);
@@ -564,6 +696,9 @@ fn run_ds1214_worker_loop(
                             prompt_ids.push(DS_BOS);
                         }
                         max_tokens = job.max_tokens.max(1);
+                        temperature = job.temperature;
+                        top_p = job.top_p;
+                        seed = job.seed;
                         use_spec = job.use_spec && dspark.is_some();
                         let (rl, rsnap) = if use_spec {
                             compute_even_prefix_reuse(
@@ -585,7 +720,7 @@ fn run_ds1214_worker_loop(
                 Err(_) => {
                     if let Some(ref mut grp) = runner.rdma {
                         let mut empty = Vec::new();
-                        let _ = sync_job_header(grp, 0, &mut empty, &mut max_tokens, &mut use_spec, &mut reuse_len);
+                        let _ = sync_job_header(grp, 0, &mut empty, &mut max_tokens, &mut use_spec, &mut reuse_len, &mut temperature, &mut top_p, &mut seed);
                     }
                     break;
                 }
@@ -597,10 +732,12 @@ fn run_ds1214_worker_loop(
             reuse_len |= 1usize << 30;
         }
         if let Some(ref mut grp) = runner.rdma {
-            if !sync_job_header(grp, rank, &mut prompt_ids, &mut max_tokens, &mut use_spec, &mut reuse_len) {
+            if !sync_job_header(grp, rank, &mut prompt_ids, &mut max_tokens, &mut use_spec, &mut reuse_len, &mut temperature, &mut top_p, &mut seed) {
                 break;
             }
         }
+        let mut rng = SampleRng::new(seed);
+        let is_sampled = temperature > 1e-4;
         let direct_batch = (reuse_len & (1usize << 29)) != 0;
         restore_snap = (reuse_len & (1usize << 30)) != 0;
         reuse_len &= !((1usize << 30) | (1usize << 29));
@@ -675,7 +812,12 @@ fn run_ds1214_worker_loop(
             }
             off = end;
         }
-        first_tok = runner.greedy_head_last_token(last_chunk_len).expect("prefill head failed").0;
+        first_tok = if is_sampled {
+            let cands = runner.topk_head_at(last_chunk_len - 1, 32).expect("prefill topk head failed");
+            sample_from_candidates(&cands, temperature, top_p, &mut rng)
+        } else {
+            runner.greedy_head_last_token(last_chunk_len).expect("prefill head failed").0
+        };
         // Snapshot prompt-end window_kv (~10.5 MB GPU D2D, ~0.04 ms) so multi-turn prefix cache
         // stays 100% bit-exact even after Turn 1 generates hundreds of tokens and wraps the 256-slot ring!
         if prompt_ids.len() >= 64 {
@@ -701,11 +843,11 @@ fn run_ds1214_worker_loop(
         }
 
         // Check if additional concurrent requests arrived during User 0's prefill -> Continuous Multi-User Batching!
-        if rank == 0 && first_tok != DS_EOS && max_tokens > 1 && prompt_ids.len() + max_tokens <= BATCH_MAX_SEQ - 32 {
+        if rank == 0 && !is_sampled && first_tok != DS_EOS && max_tokens > 1 && prompt_ids.len() + max_tokens <= BATCH_MAX_SEQ - 32 {
             while pending_batch.len() + 1 < MAX_BATCH {
                 match job_rx.as_ref().unwrap().try_recv() {
                     Ok(j) => {
-                        if j.prompt_ids.len() + j.max_tokens <= BATCH_MAX_SEQ - 32 {
+                        if j.temperature <= 1e-4 && j.prompt_ids.len() + j.max_tokens <= BATCH_MAX_SEQ - 32 {
                             pending_batch.push(j);
                         } else {
                             deferred_jobs.push_back(j);
@@ -1657,7 +1799,36 @@ fn run_ds1214_worker_loop(
                     let draft_slice = &blk[1..];
 
                     let tv0 = Instant::now();
-                    let preds = runner.verify_block_greedy(&blk, kv_len).expect("verify failed");
+                    let (n_match, next_tok) = if is_sampled {
+                        let topk = runner.verify_block_topk(&blk, kv_len, 32).expect("verify topk failed");
+                        let mut nm = 0usize;
+                        let mut resampled: Option<u32> = None;
+                        for i in 0..draft_slice.len() {
+                            match verify_sampled_candidate(&topk[i], draft_slice[i], temperature, top_p, &mut rng) {
+                                Ok(()) => nm += 1,
+                                Err(tok) => {
+                                    resampled = Some(tok);
+                                    break;
+                                }
+                            }
+                        }
+                        let nt = match resampled {
+                            Some(tok) => tok,
+                            None => sample_from_candidates(&topk[nm], temperature, top_p, &mut rng),
+                        };
+                        (nm, nt)
+                    } else {
+                        let preds = runner.verify_block_greedy(&blk, kv_len).expect("verify failed");
+                        let mut nm = 0usize;
+                        for i in 0..draft_slice.len() {
+                            if draft_slice[i] == preds[i].0 {
+                                nm += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        (nm, preds[nm].0)
+                    };
                     let this_ver_ms = tv0.elapsed().as_secs_f64() * 1e3;
                     verify_ms += this_ver_ms;
                     if runner.profile_enabled && rank == 0 && matches!(rounds, 3 | 12) {
@@ -1665,15 +1836,6 @@ fn run_ds1214_worker_loop(
                         runner.reset_profile();
                     } else if runner.profile_enabled {
                         runner.reset_profile();
-                    }
-
-                    let mut n_match = 0usize;
-                    for i in 0..draft_slice.len() {
-                        if draft_slice[i] == preds[i].0 {
-                            n_match += 1;
-                        } else {
-                            break;
-                        }
                     }
                     if rank == 0 && rounds < 6 && std::env::var("FUEGO_LOG_ERO").map(|v| v == "1").unwrap_or(false) {
                         println!("[ERO r={}] k_ver={} blk={} match={} ver={:.1}ms confs={:?}", rounds, k_ver, blk.len(), n_match, this_ver_ms, confs);
@@ -1696,7 +1858,6 @@ fn run_ds1214_worker_loop(
                             }
                         }
                     }
-                    let next_tok = preds[n_match].0;
                     if !hit_eos {
                         if next_tok == DS_EOS {
                             finish_reason = "stop".to_string();
@@ -1742,7 +1903,12 @@ fn run_ds1214_worker_loop(
                 while out_ids.len() < max_tokens && kv_len + 2 < runner.max_seq {
                     let tv0 = Instant::now();
                     let _ = runner.forward_tokens_gpu(&[cur_tok], kv_len).expect("ar step failed");
-                    let (nt, _) = runner.greedy_head_last_token(1).expect("ar head failed");
+                    let nt = if is_sampled {
+                        let cands = runner.topk_head_at(0, 32).expect("ar topk head failed");
+                        sample_from_candidates(&cands, temperature, top_p, &mut rng)
+                    } else {
+                        runner.greedy_head_last_token(1).expect("ar head failed").0
+                    };
                     verify_ms += tv0.elapsed().as_secs_f64() * 1e3;
                     kv_len += 1;
                     rounds += 1;
@@ -1859,11 +2025,22 @@ async fn handle_chat(State(st): State<DsAppState>, Json(req): Json<ChatCompletio
             .as_millis()
     );
 
+    let req_seed = req.seed.unwrap_or_else(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as u64
+    });
+    let has_tools = req.tools.as_ref().map(|t| !t.is_empty()).unwrap_or(false);
+
     if req.stream {
         let (stx, srx) = tokio::sync::mpsc::unbounded_channel::<StreamItem>();
         let job = DsJob {
             prompt_ids,
             max_tokens: effective_max_tokens,
+            temperature: req.temperature,
+            top_p: req.top_p,
+            seed: req_seed,
             use_spec: req.use_spec,
             stream_tx: Some(stx),
             reply_tx: None,
@@ -1938,6 +2115,9 @@ async fn handle_chat(State(st): State<DsAppState>, Json(req): Json<ChatCompletio
     let job = DsJob {
         prompt_ids,
         max_tokens: effective_max_tokens,
+        temperature: req.temperature,
+        top_p: req.top_p,
+        seed: req_seed,
         use_spec: req.use_spec,
         stream_tx: None,
         reply_tx: Some(rtx),
@@ -1948,6 +2128,16 @@ async fn handle_chat(State(st): State<DsAppState>, Json(req): Json<ChatCompletio
         parse_ds_tokens(&out.token_ids, enable_thinking, |ids| {
             st.tokenizer.decode(ids, true).unwrap_or_default()
         });
+    let tool_calls = if has_tools {
+        parse_tool_calls(&text, &text)
+    } else {
+        None
+    };
+    let (msg_content, finish_reason) = if tool_calls.is_some() {
+        (None, "tool_calls".to_string())
+    } else {
+        (Some(text), out.finish_reason)
+    };
     let usage = Usage {
         prompt_tokens: out.timings.prompt_tokens,
         completion_tokens: visible_tokens,
@@ -1962,10 +2152,11 @@ async fn handle_chat(State(st): State<DsAppState>, Json(req): Json<ChatCompletio
             index: 0,
             message: ChatChoiceMsg {
                 role: "assistant".to_string(),
-                content: text,
+                content: msg_content,
                 reasoning_content,
+                tool_calls,
             },
-            finish_reason: out.finish_reason,
+            finish_reason,
         }],
         usage,
         timings: out.timings,
@@ -1990,11 +2181,21 @@ async fn handle_completions(State(st): State<DsAppState>, Json(req): Json<Comple
             .as_millis()
     );
 
+    let cmpl_seed = req.seed.unwrap_or_else(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as u64
+    });
+
     if req.stream {
         let (stx, srx) = tokio::sync::mpsc::unbounded_channel::<StreamItem>();
         let job = DsJob {
             prompt_ids,
             max_tokens: req.max_tokens,
+            temperature: req.temperature,
+            top_p: req.top_p,
+            seed: cmpl_seed,
             use_spec: req.use_spec,
             stream_tx: Some(stx),
             reply_tx: None,
@@ -2067,6 +2268,9 @@ async fn handle_completions(State(st): State<DsAppState>, Json(req): Json<Comple
     let job = DsJob {
         prompt_ids,
         max_tokens: req.max_tokens,
+        temperature: req.temperature,
+        top_p: req.top_p,
+        seed: cmpl_seed,
         use_spec: req.use_spec,
         stream_tx: None,
         reply_tx: Some(rtx),
@@ -2274,5 +2478,37 @@ mod tests {
         assert_eq!(vis, "Answer: ");
         assert_eq!(vis_n, 1);
         assert_eq!(rsn_n, 3);
+    }
+
+    #[test]
+    fn ds_lossless_speculative_sampling_matches_exact_target_distribution() {
+        let cands = vec![(10u32, 2.0f32), (20u32, 1.4f32), (30u32, 0.8f32), (40u32, -5.0f32)];
+        let temp = 0.6f32;
+        let top_p = 0.95f32;
+        let exact = build_nucleus_probs(&cands, temp, top_p);
+        // Token 40 should be pruned by top_p=0.95
+        assert!(exact.iter().all(|&(id, _)| id != 40));
+
+        let mut rng = SampleRng::new(123456789);
+        let mut counts = std::collections::HashMap::new();
+        let n = 60_000usize;
+        // Propose draft_tok = 20 every time; lossless rejection sampling must still match exact p(x)!
+        for _ in 0..n {
+            let emitted = match verify_sampled_candidate(&cands, 20, temp, top_p, &mut rng) {
+                Ok(()) => 20,
+                Err(tok) => tok,
+            };
+            *counts.entry(emitted).or_insert(0usize) += 1;
+        }
+        for &(id, p_exp) in &exact {
+            let p_obs = *counts.get(&id).unwrap_or(&0) as f64 / n as f64;
+            assert!(
+                (p_obs - p_exp).abs() < 0.01,
+                "tok {}: observed {:.4} != expected {:.4}",
+                id,
+                p_obs,
+                p_exp
+            );
+        }
     }
 }

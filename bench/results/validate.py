@@ -38,6 +38,15 @@ def pinned_protocol_sha_for_effort(effort: str) -> str:
     return hashlib.sha256(p.read_bytes()).hexdigest()
 
 
+def allowed_protocol_shas_for_effort(effort: str) -> set[str]:
+    shas = {pinned_protocol_sha_for_effort(effort)}
+    fname11 = "quality_v1_1_protocol.json" if effort == "none" else f"quality_v1_1_protocol_{effort}.json"
+    p11 = ROOT / "bench/results" / fname11
+    if p11.is_file():
+        shas.add(hashlib.sha256(p11.read_bytes()).hexdigest())
+    return shas
+
+
 def req(cond, msg):
     if not cond:
         raise ValueError(msg)
@@ -253,7 +262,7 @@ def validate():
             req(sp_entry["source"]["revision"] == q_entry["source"]["revision"], f"ready profile {key}: speed and quality revisions must match")
             req("index_v1" in q_entry, f"ready profile {key}: requires index_v1 FIRE Score v1")
             if pinned_proto_sha:
-                req(q_entry["index_v1"]["protocol_sha256"] == pinned_proto_sha, f"ready profile {key}: protocol_sha256 mismatch")
+                req(q_entry["index_v1"]["protocol_sha256"] in allowed_protocol_shas_for_effort("none"), f"ready profile {key}: protocol_sha256 mismatch")
             for suite_k in ("mmlu_pro", "gpqa", "livecodebench", "ifeval"):
                 sv = q_entry["scores"].get(suite_k)
                 req(isinstance(sv, list) and len(sv) == 2 and sv[1] == 60, f"ready profile {key}: missing 60-item FIRE suite {suite_k}")
@@ -265,6 +274,11 @@ def validate():
             ev_art = json.loads((ROOT / ev_art_rel).read_text(encoding="utf-8"))
             req(ev_art.get("parity_matched") == 5 and ev_art.get("parity_total") == 5,
                 f"ready profile {key}: eval artifact must record parity_matched=5, parity_total=5")
+            if "truncated_count" in ev_art:
+                tc = ev_art["truncated_count"]
+                req(isinstance(tc, dict) and set(tc) == set(FIRE_SUITES), f"ready profile {key}: bad truncated_count keys")
+                for sk in FIRE_SUITES:
+                    req(type(tc[sk]) is int and 0 <= tc[sk] <= 60, f"ready profile {key}: invalid truncated_count.{sk}")
             sp_art_rel = sp_entry["source"].get("artifact")
             req(bool(sp_art_rel), f"ready profile {key}: requires speed artifact")
             sp_art = json.loads((ROOT / sp_art_rel).read_text(encoding="utf-8"))
@@ -297,7 +311,7 @@ def validate():
                 check_source(q["source"], {"eval"}, f"variants.{slug}.quality")
                 req(sp["source"].get("revision") == q["source"].get("revision"), f"variants.{slug}: speed/quality revision mismatch")
                 req(q.get("exact_match_ar") is True, f"variants.{slug}: requires exact_match_ar=true")
-                req(q.get("index_v1", {}).get("protocol_sha256") == expected_proto, f"variants.{slug}: protocol_sha256 mismatch for effort {eff}")
+                req(q.get("index_v1", {}).get("protocol_sha256") in allowed_protocol_shas_for_effort(eff), f"variants.{slug}: protocol_sha256 mismatch for effort {eff}")
 
     print(f"OK: {REPORT.relative_to(ROOT)} validated ({len(speed)} speed, {len(quality)} quality, ready={[k for k,v in status.items() if v=='ready']})")
 
