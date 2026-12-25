@@ -24,7 +24,7 @@ python3 -m unittest bench/results/test_validate.py -v
 
 1. Fork `swenor-consulting/fuego` and open a PR against `main`.
 2. Confirm the public GitHub Actions check (`Registry, Protocol & Harness Checks` on `ubuntu-latest`) passes green.
-3. For any Rust, CUDA, or server change, run `./scripts/ci_spark.sh --url http://127.0.0.1:18080` against your clean PR commit on your own DGX Spark (add `--sparkmodelbench` for kernel, sampling, or serving changes) and paste the generated **Spark CI Proof** block into the PR description.
+3. For any Rust, CUDA, or server change, run `./scripts/ci_spark.sh --url http://127.0.0.1:18080 --profile muse1` (the profile of the server you started) against your clean PR commit on your own DGX Spark (add `--sparkmodelbench` for kernel, sampling, or serving changes) and paste the generated **Spark CI Proof** block into the PR description.
 4. A pasted proof block is your claim, not independent verification. The maintainer reads the diff and runs their own checks on their Sparks; that run is the gate before merging to `main`.
 
 ### 2. Rust Unit Tests & Release Build (on DGX Spark)
@@ -44,17 +44,21 @@ Start a Fuego server (see [README.md](README.md) for 1, 2, or 4 Spark commands),
 python3 bench/test_engine_contract.py --url http://127.0.0.1:18080
 ```
 
-This checks 13 live HTTP/SSE invariants including SSE/non-stream parity, reasoning-off zero thinking tokens, mid-thought truncation isolation, HTTP 400 overflow, C=4 batched greedy correctness, multi-turn prefix cache reuse, forced-prefix `temperature` + `top_p` sampling past token 1, deterministic seed repeatability, `tool_calls` parsing, and 8K long-context needle retrieval.
+This checks live HTTP/SSE invariants and prints how many checks ran and passed, including SSE/non-stream parity, reasoning-off zero thinking tokens, mid-thought truncation isolation, HTTP 400 overflow, C=4 batched greedy correctness, multi-turn prefix cache reuse, forced-prefix `temperature` + `top_p` sampling past token 1, deterministic seed repeatability, `tool_calls` parsing, and 8K long-context needle retrieval.
 
 ### 4. Spark Hardware + SparkModelBench CI Gate
 
 Running `ci_spark.sh` on a pull request executes that pull request’s code as your user, including `validate.py`, tests and `build.rs`. Read the diff first and use an account without credentials.
 
 ```bash
-./scripts/ci_spark.sh --url http://127.0.0.1:18080
+./scripts/ci_spark.sh --url http://127.0.0.1:18080 --profile muse1
 # Or include Enntity/sparkmodelbench Protocol 4 lanes:
-./scripts/ci_spark.sh --url http://127.0.0.1:18080 --sparkmodelbench
+./scripts/ci_spark.sh --url http://127.0.0.1:18080 --profile muse1 --sparkmodelbench
 ```
+
+`--profile` must match the running server (`muse1`, `muse2`, `muse4`, `deep4-switch` or `deep4-ring`). The diff is taken against `origin/main`; pass `--base <ref>` for another base. The script refuses uncommitted files.
+
+It exits 0 only when every gate your diff needs ran and passed. Otherwise it prints `INCOMPLETE` with the missing or failed gates, writes them to the receipt and exits 1. It exits 2 when the run cannot start. Skipping a required gate, or `--allow-dirty`, always gives `INCOMPLETE`. A DeepSeek proof you cannot produce is listed as pending and does not make a Muse run incomplete.
 
 ## Repo Rules & Standards
 

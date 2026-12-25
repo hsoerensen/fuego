@@ -47,6 +47,9 @@ jobs:
           python3 bench/results/validate.py
           python3 -m unittest bench/results/test_validate.py -v
 
+      - name: Test the Spark gate's scope and verdict rules
+        run: python3 -m unittest scripts/test_ci_gate.py
+
       - name: Verify pinned quality_v1_2 harness_sha256 matches scripts/eval_broad.py
         run: |
           python3 - <<'PY'

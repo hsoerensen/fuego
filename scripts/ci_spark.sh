@@ -1,11 +1,15 @@
 #!/usr/bin/env bash
 # Fuego Hardware, Cross-Model Regression & SparkModelBench CI Gate
 # Runs on NVIDIA DGX Spark (GB10, sm_121a) and emits a copy-pasteable PR Proof block:
-#   Gate 0: Automatic diff scope classification (muse-only / deepseek-only / shared / non-engine)
+#   Gate 0: Automatic diff scope classification (muse-only / deepseek-only / shared / gate-scripts / non-engine)
 #   Gate 1: Registry/protocol validation + full workspace Rust unit tests (cargo test --workspace)
-#   Gate 2: Live 13-check HTTP/SSE engine contract suite (bench/test_engine_contract.py)
+#   Gate 2: Live HTTP/SSE engine contract suite (bench/test_engine_contract.py)
 #   Gate 3: Fast cross-model regression check (5/5 exact AR parity + code_python decode speed within 3% of v1.json)
 #   Gate 4: Optional SparkModelBench Protocol 4 lanes (--sparkmodelbench)
+#
+# Exit status: 0 every required gate ran and passed; 1 INCOMPLETE, a required gate is missing or
+# failed (the receipt lists it); 2 the run could not start (arguments, dirty tree, base ref, server).
+# Scope and verdict rules live in scripts/ci_gate.py.
 #
 # Usage:
 #   ./scripts/ci_spark.sh --url http://127.0.0.1:18080 --profile muse1
@@ -17,6 +21,7 @@ URL=""
 PROFILE=""
 BASE_REF="origin/main"
 MAX_DROP_PCT="3.0"
+ALLOW_DIRTY=0
 RUN_CARGO=1
 RUN_REGRESSION=1
 RUN_SMB=0
@@ -33,6 +38,7 @@ while [[ $# -gt 0 ]]; do
         --profile) PROFILE="$2"; shift 2 ;;
         --base) BASE_REF="$2"; shift 2 ;;
         --max-drop-pct) MAX_DROP_PCT="$2"; shift 2 ;;
+        --allow-dirty) ALLOW_DIRTY=1; shift ;;
         --skip-cargo) RUN_CARGO=0; shift ;;
         --skip-regression) RUN_REGRESSION=0; shift ;;
         --sparkmodelbench) RUN_SMB=1; shift ;;
@@ -46,101 +52,76 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+if [[ "$RUN_SMB" -eq 1 && -z "$URL" ]]; then
+    echo "ERROR: --sparkmodelbench requires --url http://<host>:<port>" >&2
+    exit 2
+fi
+
 cd "$REPO"
+NVCC="/usr/local/cuda/bin/nvcc" # the path crates/kernels/build.rs uses, often not in PATH
 GIT_SHA="$(git rev-parse HEAD)"
-GIT_DIRTY="$(git status --porcelain | wc -l | tr -d ' ')"
+GIT_DIRTY="$(git status --porcelain --untracked-files=normal | wc -l | tr -d ' ')"
 ARCH="$(uname -m)"
 GPU_INFO="$(nvidia-smi --query-gpu=name,driver_version --format=csv,noheader 2>/dev/null | head -n 1 || echo 'none')"
-NVCC_VER="$(nvcc --version 2>/dev/null | grep -oE 'release [0-9]+\.[0-9]+' | head -n 1 || echo 'none')"
+NVCC_VER="$("$NVCC" --version 2>/dev/null | grep -oE 'release [0-9]+\.[0-9]+' | head -n 1 || echo 'none')"
 TIMESTAMP_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
-CARGO_STATUS="skipped"
-CONTRACT_STATUS="skipped"
-PARITY_STATUS="skipped"
-SPEED_STATUS="skipped"
-SMB_STATUS="skipped"
-MODEL_ID=""
-VERIFIED_FAMILY=""
+if [[ "$GIT_DIRTY" -ne 0 && "$ALLOW_DIRTY" -eq 0 ]]; then
+    echo "ERROR: $GIT_DIRTY uncommitted files; commit them, or pass --allow-dirty for an INCOMPLETE trial run" >&2
+    exit 2
+fi
+
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+GATES="$WORK/gates.tsv"
+: > "$GATES"
+# record GATE passed|failed DETAIL: a gate without a record counts as not run.
+record() { printf '%s\t%s\t%s\n' "$1" "$2" "$3" >> "$GATES"; }
 
 echo "=== [CI Gate 0: Diff Scope & Required Cross-Model Proofs] ==="
-SCOPE_JSON="$(python3 - "$BASE_REF" <<'PY'
-import json, subprocess, sys
-base = sys.argv[1]
-files = []
-for cmd in (["git", "diff", "--name-only", f"{base}...HEAD"], ["git", "diff", "--name-only", "HEAD~1...HEAD"]):
-    try:
-        out = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, text=True).strip()
-        files = [ln.strip() for ln in out.splitlines() if ln.strip()]
-        break
-    except Exception:
-        continue
-
-muse_only = {
-    "crates/model/src/muse.rs",
-    "crates/model/src/dflash2.rs",
-    "crates/engine/src/server.rs",
-    "crates/engine/src/saguaro.rs",
-}
-ds_only = {
-    "crates/model/src/deepseek_v41.rs",
-    "crates/model/src/engram.rs",
-    "crates/engine/src/ds_server.rs",
-}
-touches_muse = False
-touches_ds = False
-touches_shared = False
-for f in files:
-    if f in muse_only:
-        touches_muse = True
-    elif f in ds_only:
-        touches_ds = True
-    elif f.startswith(("crates/kernels/", "crates/rdma/", "crates/spec/", "crates/model/", "crates/engine/")) or f in ("Cargo.toml", "Cargo.lock"):
-        touches_shared = True
-
-if touches_shared or (touches_muse and touches_ds):
-    scope = "shared"
-    required = ["muse", "deepseek"]
-elif touches_muse:
-    scope = "muse-only"
-    required = ["muse"]
-elif touches_ds:
-    scope = "deepseek-only"
-    required = ["deepseek"]
-else:
-    scope = "non-engine"
-    required = []
-
-print(json.dumps({"scope": scope, "required_models": required, "changed_files": len(files)}))
-PY
-)"
+SCOPE_JSON="$(python3 scripts/ci_gate.py scope --base "$BASE_REF")"
 echo "Scope: $SCOPE_JSON"
+PREFLIGHT=(--url "$URL" --profile "$PROFILE" --max-drop-pct "$MAX_DROP_PCT")
+if [[ "$RUN_REGRESSION" -eq 0 ]]; then PREFLIGHT+=(--skip-regression); fi
+MODEL_ID="$(python3 scripts/ci_gate.py preflight "${PREFLIGHT[@]}")"
+rm -f "$PROOF_OUT"
 
 echo "=== [CI Gate 1: Unit Tests & Registry Validation] ==="
-python3 bench/results/validate.py
-python3 -m unittest bench/results/test_validate.py -v
+if python3 bench/results/validate.py \
+    && python3 -m unittest bench/results/test_validate.py -v \
+    && python3 -m unittest scripts/test_ci_gate.py; then
+    record registry passed ""
+else
+    record registry failed "see log"
+fi
 if [[ "$RUN_CARGO" -eq 1 ]]; then
-    if command -v cargo >/dev/null 2>&1 && command -v nvcc >/dev/null 2>&1; then
-        cargo test --workspace
-        CARGO_STATUS="passed (workspace)"
+    if ! command -v cargo >/dev/null 2>&1; then
+        echo "WARN: cargo not found in PATH; Rust unit tests did not run." >&2
+    elif [[ ! -x "$NVCC" ]]; then
+        echo "WARN: $NVCC not found; Rust unit tests did not run." >&2
+    elif cargo test --locked --workspace; then
+        record cargo passed "workspace"
     else
-        echo "WARN: cargo or nvcc not found on this host; skipping Rust unit tests (pass --skip-cargo to silence)."
+        record cargo failed "see log"
     fi
 fi
 
 if [[ -n "$URL" ]]; then
-    echo "=== [CI Gate 2: Live 13-Check Engine Contract Suite ($URL)] ==="
-    MODEL_ID="$(python3 -c "import json,urllib.request; print(json.loads(urllib.request.urlopen('$URL/v1/models',timeout=10).read())['data'][0]['id'])")"
-    if [[ "$MODEL_ID" == *"deepseek"* ]]; then
-        VERIFIED_FAMILY="deepseek"
-    elif [[ "$MODEL_ID" == *"muse"* ]]; then
-        VERIFIED_FAMILY="muse"
+    echo "=== [CI Gate 2: Live Engine Contract Suite ($URL)] ==="
+    CONTRACT_RESULT=passed
+    python3 bench/test_engine_contract.py --url "$URL" | tee "$WORK/contract.log" || CONTRACT_RESULT=failed
+    CONTRACT_COUNT="$(sed -n 's/^CONTRACT CHECKS: \([0-9]*\/[0-9]*\) passed$/\1/p' "$WORK/contract.log")"
+    if [[ -z "$CONTRACT_COUNT" ]]; then
+        CONTRACT_RESULT=failed
+        CONTRACT_COUNT="suite stopped before its summary"
+    elif [[ "${CONTRACT_COUNT%/*}" != "${CONTRACT_COUNT#*/}" || "$CONTRACT_COUNT" == 0/* ]]; then
+        CONTRACT_RESULT=failed
     fi
-    python3 "$REPO/bench/test_engine_contract.py" --url "$URL"
-    CONTRACT_STATUS="passed (13/13)"
+    record contract "$CONTRACT_RESULT" "$CONTRACT_COUNT"
 
     if [[ "$RUN_REGRESSION" -eq 1 ]]; then
         echo "=== [CI Gate 3: Fast Exact AR Parity (5/5) & Decode Speed Regression Check] ==="
-        REG_OUT="$(python3 - "$URL" "$MODEL_ID" "$PROFILE" "$MAX_DROP_PCT" "$REPO/bench/results/v1.json" <<'PY'
+        if ! python3 - "$URL" "$MODEL_ID" "$PROFILE" "$MAX_DROP_PCT" "$REPO/bench/results/v1.json" > "$WORK/regression.tsv" <<'PY'
 import json, statistics, sys, time, urllib.request
 from pathlib import Path
 
@@ -181,8 +162,7 @@ for p in parity_prompts:
     c_ar = (r_ar["choices"][0]["message"].get("content") or "")
     if c_spec == c_ar and len(c_spec) > 0:
         matched += 1
-if matched != 5:
-    raise SystemExit(f"PARITY REGRESSION: {matched}/5 exact AR matches")
+print("parity", "passed" if matched == 5 else "failed", f"{matched}/5 exact AR", sep="\t", flush=True)
 
 # 2. Quick 3-rep code_python 256-token decode speed check vs v1.json baseline
 code_prompt = "Write a complete, well-commented Python 3 LRU cache class using a doubly linked list and dictionary, with get and put methods."
@@ -204,34 +184,28 @@ for _ in range(3):
     tps_runs.append(tps)
 med_tps = round(statistics.median(tps_runs), 2)
 
-speed_msg = f"{med_tps:.2f} tok/s (no baseline profile specified)"
-if profile:
-    v1 = json.loads(Path(v1_path).read_text(encoding="utf-8"))
-    base_tps = (((v1.get("speed") or {}).get(profile) or {}).get("decode") or {}).get("code_python")
-    if base_tps:
-        delta_pct = 100.0 * (med_tps - float(base_tps)) / float(base_tps)
-        speed_msg = f"{med_tps:.2f} tok/s vs {profile} baseline {float(base_tps):.2f} ({delta_pct:+.1f}%)"
-        if delta_pct < -max_drop_pct:
-            raise SystemExit(f"SPEED REGRESSION: {speed_msg} exceeds -{max_drop_pct:.1f}% limit")
-
-print(json.dumps({"parity": f"passed ({matched}/5 exact AR)", "speed": speed_msg}))
+v1 = json.loads(Path(v1_path).read_text(encoding="utf-8"))
+base_tps = float(v1["speed"][profile]["decode"]["code_python"])
+delta_pct = 100.0 * (med_tps - base_tps) / base_tps
+speed_msg = f"{med_tps:.2f} tok/s vs {profile} baseline {base_tps:.2f} ({delta_pct:+.1f}%)"
+if delta_pct < -max_drop_pct:
+    print("speed", "failed", f"{speed_msg} exceeds -{max_drop_pct:.1f}% limit", sep="\t")
+else:
+    print("speed", "passed", speed_msg, sep="\t")
 PY
-)"
-        PARITY_STATUS="$(python3 -c "import json,sys; print(json.loads(sys.argv[1])['parity'])" "$REG_OUT")"
-        SPEED_STATUS="$(python3 -c "import json,sys; print(json.loads(sys.argv[1])['speed'])" "$REG_OUT")"
-        echo "Parity: $PARITY_STATUS"
-        echo "Speed:  $SPEED_STATUS"
+        then
+            for gate in parity speed; do
+                grep -q "^$gate" "$WORK/regression.tsv" || record "$gate" failed "check stopped with an error, see log"
+            done
+        fi
+        tee -a "$GATES" < "$WORK/regression.tsv"
     fi
 fi
 
 if [[ "$RUN_SMB" -eq 1 ]]; then
-    if [[ -z "$URL" ]]; then
-        echo "ERROR: --sparkmodelbench requires --url http://<host>:<port>" >&2
-        exit 2
-    fi
     echo "=== [CI Gate 4: SparkModelBench Protocol 4 ($SMB_LANES)] ==="
     if [[ ! -d "$SMB_DIR/.git" ]]; then
-        git clone --depth 1 --recurse-submodules https://github.com/Enntity/sparkmodelbench.git "$SMB_DIR"
+        git clone --depth 1 --recurse-submodules https://github.com/Enntity/sparkmodelbench.git "$SMB_DIR" || true
     else
         git -C "$SMB_DIR" pull --ff-only || true
         git -C "$SMB_DIR" submodule update --init --recursive || true
@@ -248,65 +222,20 @@ META
     fi
     rm -rf "$SMB_OUT"
     # shellcheck disable=SC2086
-    python3 "$SMB_DIR/run.py" \
+    if python3 "$SMB_DIR/run.py" \
         --base-url "$URL" \
         --model "$MODEL_ID" \
         --metadata "$SMB_METADATA" \
         --lanes $SMB_LANES \
         --effort "$SMB_EFFORT" \
-        --out "$SMB_OUT"
-    SMB_STATUS="passed ($SMB_LANES)"
-    echo "SparkModelBench run saved to $SMB_OUT"
+        --out "$SMB_OUT"; then
+        record sparkmodelbench passed "$SMB_LANES"
+        echo "SparkModelBench run saved to $SMB_OUT"
+    else
+        record sparkmodelbench failed "$SMB_LANES"
+    fi
 fi
 
-python3 - "$PROOF_OUT" "$GIT_SHA" "$GIT_DIRTY" "$ARCH" "$GPU_INFO" "$NVCC_VER" "$TIMESTAMP_UTC" "$MODEL_ID" "$PROFILE" "$VERIFIED_FAMILY" "$SCOPE_JSON" "$CARGO_STATUS" "$CONTRACT_STATUS" "$PARITY_STATUS" "$SPEED_STATUS" "$SMB_STATUS" <<'PY'
-import hashlib, json, sys
-(
-    out_path, sha, dirty, arch, gpu, nvcc, ts, model, profile,
-    verified_fam, scope_raw, cargo_st, contract_st, parity_st, speed_st, smb_st,
-) = sys.argv[1:]
-scope_info = json.loads(scope_raw)
-required = scope_info["required_models"]
-verified = [verified_fam] if verified_fam else []
-pending = [m for m in required if m not in verified]
-receipt = {
-    "commit": sha,
-    "dirty_files": int(dirty),
-    "measured_at_utc": ts,
-    "diff_scope": scope_info["scope"],
-    "required_models": required,
-    "verified_models": verified,
-    "pending_maintainer_models": pending,
-    "arch": arch,
-    "gpu": gpu,
-    "cuda": nvcc,
-    "model": model or None,
-    "profile": profile or None,
-    "registry_and_validator": "passed",
-    "cargo_test": cargo_st,
-    "engine_contract_suite": contract_st,
-    "exact_ar_parity": parity_st,
-    "decode_speed_check": speed_st,
-    "sparkmodelbench": smb_st,
-}
-raw = json.dumps(receipt, indent=2) + "\n"
-with open(out_path, "w", encoding="utf-8") as f:
-    f.write(raw)
-digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
-print("\n=== COPY-PASTE SPARK CI PROOF FOR PR ===")
-print(f"- Commit: `{sha}` (dirty files: `{dirty}`)")
-print(f"- Diff Scope: `{scope_info['scope']}` (required models: `{', '.join(required) or 'none'}`)")
-print(f"- Verified Model(s): `{', '.join(verified) or 'none'}` | Pending Maintainer Check: `{', '.join(pending) or 'none'}`")
-print(f"- Hardware: `{arch}` / `{gpu}` / CUDA `{nvcc}`")
-print(f"- Timestamp (UTC): `{ts}`")
-print(f"- Registry & Validator: `passed`")
-print(f"- Rust Workspace Tests (`cargo test --workspace`): `{cargo_st}`")
-print(f"- Live Contract Suite (`bench/test_engine_contract.py`): `{contract_st}` (model: `{model or 'n/a'}`)")
-print(f"- Exact AR Parity: `{parity_st}`")
-print(f"- Decode Speed Check: `{speed_st}`")
-print(f"- SparkModelBench Protocol 4: `{smb_st}`")
-print(f"- Receipt: `{out_path}` (sha256 prefix `{digest}`)")
-print("========================================")
-PY
-
-echo "=== [ALL FUEGO CI GATES PASSED] ==="
+python3 scripts/ci_gate.py report --out "$PROOF_OUT" --gates "$GATES" --scope "$SCOPE_JSON" \
+    --commit "$GIT_SHA" --dirty "$GIT_DIRTY" --arch "$ARCH" --gpu "$GPU_INFO" --cuda "$NVCC_VER" \
+    --timestamp "$TIMESTAMP_UTC" --model "$MODEL_ID" --profile "$PROFILE" --max-drop-pct "$MAX_DROP_PCT"

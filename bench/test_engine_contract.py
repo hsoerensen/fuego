@@ -89,8 +89,10 @@ def http_sse(url: str, path: str, payload: dict, timeout: float = 180.0):
 
 def run_suite(url: str, skip_batch: bool = False):
     failures = []
+    ran = []
 
     def check(name: str, cond: bool, detail: str = ""):
+        ran.append(name)
         if cond:
             print(f"PASS: {name}", flush=True)
         else:
@@ -446,6 +448,7 @@ def run_suite(url: str, skip_batch: bool = False):
         f"status={st_lp} pt={lp_pt} n_lp={len(lp_vals)} mean_nll={mean_nll:.3f}",
     )
 
+    print(f"\nCONTRACT CHECKS: {len(ran) - len(failures)}/{len(ran)} passed", flush=True)
     if failures:
         print(f"\nCONTRACT SUITE FAILED ({len(failures)} failures)", file=sys.stderr)
         sys.exit(1)
