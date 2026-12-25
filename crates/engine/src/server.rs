@@ -87,12 +87,6 @@ pub struct ChatCompletionReq {
     pub priority: Option<String>,
     #[serde(default)]
     pub scheduler: Option<String>,
-    #[serde(default)]
-    pub echo: bool,
-    #[serde(default)]
-    pub logprobs: Option<usize>,
-    #[serde(default)]
-    pub prompt_logprobs: Option<usize>,
 }
 
 #[derive(Deserialize, Debug)]

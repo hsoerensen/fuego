@@ -289,7 +289,12 @@ def run_suite(url: str, skip_batch: bool = False):
         },
     )
     cached_t = int((r2["timings"] or {}).get("cached_prefix_tokens") or 0)
-    check("multiturn_prefix_cache_reused", cached_t > 200 and bool(r2["content"].strip()), f"cached_prefix_tokens={cached_t}")
+    cached_u = ((r2["usage"] or {}).get("prompt_tokens_details") or {}).get("cached_tokens")
+    check(
+        "multiturn_prefix_cache_reused",
+        cached_t > 200 and cached_u == cached_t and bool(r2["content"].strip()),
+        f"cached_prefix_tokens={cached_t} usage_cached_tokens={cached_u}",
+    )
 
     # 7. Real-world usability: temperature + top_p sampling works BEYOND token 1 (forced identical prefix, distinct seeds diverge past prefix, identical seed repeats)
     samp_prompt = "Begin your reply with the exact words 'The old lighthouse stood' and continue with two imaginative sentences."
@@ -400,6 +405,46 @@ def run_suite(url: str, skip_batch: bool = False):
     n_txt = (((n_resp.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
     n_pt = (n_resp.get("usage") or {}).get("prompt_tokens", 0)
     check("long_context_8k_needle", st_n == 200 and n_pt > 6000 and "FUEGO-NEEDLE-7492" in n_txt, f"pt={n_pt} reply={n_txt!r}")
+
+    # 10. SparkModelBench Fidelity compatibility: /v1/completions echo=true, logprobs=1 returns exact teacher-forced prompt logprobs
+    lp_prompt = (
+        "The quick brown fox jumps over the lazy dog. "
+        "In distributed computing, remote direct memory access allows low-latency transfers between nodes."
+    )
+    st_lp, lp_resp = http_json(
+        url,
+        "/v1/completions",
+        {
+            "model": model_id,
+            "prompt": lp_prompt,
+            "max_tokens": 1,
+            "temperature": 0.0,
+            "echo": True,
+            "logprobs": 1,
+        },
+    )
+    lp_ch = (lp_resp.get("choices") or [{}])[0]
+    lp_obj = lp_ch.get("logprobs") or {}
+    lp_vals = lp_obj.get("token_logprobs") or []
+    lp_toks = lp_obj.get("tokens") or []
+    lp_pt = (lp_resp.get("usage") or {}).get("prompt_tokens", 0)
+    non_first = [v for v in lp_vals[1:] if isinstance(v, (int, float))]
+    mean_nll = (-sum(non_first) / len(non_first)) if non_first else 999.0
+    lp_ok = (
+        st_lp == 200
+        and lp_pt >= 15
+        and len(lp_vals) == lp_pt
+        and len(lp_toks) == lp_pt
+        and lp_vals[0] is None
+        and len(non_first) == lp_pt - 1
+        and all(v <= 1e-6 for v in non_first)
+        and 0.05 <= mean_nll <= 10.0
+    )
+    check(
+        "prompt_logprobs_echo_nll",
+        lp_ok,
+        f"status={st_lp} pt={lp_pt} n_lp={len(lp_vals)} mean_nll={mean_nll:.3f}",
+    )
 
     if failures:
         print(f"\nCONTRACT SUITE FAILED ({len(failures)} failures)", file=sys.stderr)
