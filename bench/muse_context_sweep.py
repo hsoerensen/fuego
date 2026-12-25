@@ -187,6 +187,8 @@ def main():
                 "decode_tps": res["decode_tps"],
                 "total_ms": res["total_ms"],
             }
+            if "reasoning_tokens" in res:
+                rec["reasoning_tokens"] = res["reasoning_tokens"]
             fresh_trials.append(rec)
             print(
                 f"[{args.setup} ctx={sz} fresh r{rep}] ptok={rec['prompt_tokens']} cached={rec['cached_prefix_tokens']} "
@@ -216,6 +218,8 @@ def main():
                 "decode_tps": fres["decode_tps"],
                 "total_ms": fres["total_ms"],
             }
+            if "reasoning_tokens" in fres:
+                frec["reasoning_tokens"] = fres["reasoning_tokens"]
             followup_trials.append(frec)
             print(
                 f"[{args.setup} ctx={sz} fup   r{rep}] ptok={frec['prompt_tokens']} cached={frec['cached_prefix_tokens']} "
