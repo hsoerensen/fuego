@@ -1,0 +1,50 @@
+{
+  "label": "deep4-switch-final_4551-fire-v1",
+  "model": "deepseek-v4.1-flash",
+  "mode": "ds1214-tp4-switch-dspark",
+  "scores": {
+    "gpqa": [
+      32,
+      60
+    ],
+    "mmlu_pro": [
+      40,
+      60
+    ],
+    "ifeval": [
+      47,
+      60
+    ],
+    "livecodebench": [
+      20,
+      60
+    ],
+    "gsm8k": [
+      39,
+      40
+    ],
+    "humaneval": [
+      17,
+      20
+    ]
+  },
+  "task_ids_sha256": {
+    "gpqa": "d572f7b362f38d327facbfc450323d7d5c0dde9d7f35338bb6929e8330cac611",
+    "mmlu_pro": "3319489cb323aa94893996637ff04e59da0d92fced7f28792a7d2ff32b038884",
+    "ifeval": "46c84837737bdd42ffb8de169f464dff8e5a1e9db10e1899430a1709eeabd613",
+    "livecodebench": "3dad33ce830fb3944414d6bb65c09feaf54632002760db05a06e0776153ac651"
+  },
+  "topology": "switch",
+  "gsm8k_correct": 39,
+  "gsm8k_total": 40,
+  "humaneval_pass": 17,
+  "humaneval_total": 20,
+  "exact_match_ar": true,
+  "parity_matched": 5,
+  "parity_total": 5,
+  "index_v1": {
+    "protocol_sha256": "4348240469357cc5c931d14f881af06a4b3e6640c7cce7c7f09063c836c34ff0",
+    "weights_revision": "1589ebaad349c28fa53ee02584ff0b48c1728522",
+    "quantization": "FP8+MXFP4"
+  }
+}

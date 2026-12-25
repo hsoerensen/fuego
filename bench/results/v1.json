@@ -4,7 +4,7 @@
     "muse1": "ready",
     "muse2": "ready",
     "muse4": "ready",
-    "deep4-switch": "tuning",
+    "deep4-switch": "ready",
     "deep4-ring": "tuning"
   },
   "references": {
@@ -187,59 +187,60 @@
       "topology": "switch",
       "source": {
         "kind": "sse",
-        "sha256": "53a8d183bcdafd490e45d3433b96e6b8882d6dc214c07bc8dce25ee796c433c3",
+        "sha256": "d129fa9033e148b040b7582c138709124203e7633cabaf61426e5ea6f664ffc9",
+        "revision": "45510756994960ec662d333601bf6f87a982733e",
         "artifact": "bench/results/runs/deep4-switch/speed.json",
-        "measured_at": "2026-12-24T14:58:00Z"
+        "measured_at": "2026-12-25T09:07:26Z"
       },
       "decode": {
-        "code_python": 110.6,
-        "code_rust": 118.77,
-        "chat_tech": 70.92,
-        "json_struct": 130.02,
-        "agentic_edit": 80.07
+        "code_python": 111.63,
+        "code_rust": 108.14,
+        "chat_tech": 78.27,
+        "json_struct": 136.29,
+        "agentic_edit": 95.16
       },
       "prefill": {
         "512": {
-          "tokens": 562,
-          "tps": 2068.0
+          "tokens": 568,
+          "tps": 2082.9
         },
         "1024": {
-          "tokens": 1091,
-          "tps": 3162.7
+          "tokens": 1097,
+          "tps": 3204.6
         },
         "2048": {
-          "tokens": 2147,
-          "tps": 4359.0
+          "tokens": 2153,
+          "tps": 4406.8
         },
         "4096": {
-          "tokens": 4259,
-          "tps": 5251.5
+          "tokens": 4265,
+          "tps": 5463.4
         }
       },
       "concurrency": {
         "1": {
-          "aggregate": 124.16,
-          "ttft_ms": 93.5
+          "aggregate": 128.29,
+          "ttft_ms": 94.6
         },
         "4": {
-          "aggregate": 123.37,
-          "ttft_ms": 156.7
+          "aggregate": 128.9,
+          "ttft_ms": 158.0
         },
         "8": {
-          "aggregate": 179.79,
-          "ttft_ms": 211.1
+          "aggregate": 177.78,
+          "ttft_ms": 208.2
         },
         "12": {
-          "aggregate": 215.87,
-          "ttft_ms": 265.4
+          "aggregate": 214.96,
+          "ttft_ms": 235.0
         },
         "16": {
-          "aggregate": 251.81,
+          "aggregate": 255.26,
           "ttft_ms": 280.7
         }
       },
-      "prefix_ms": 118.09,
-      "prefix_gain": 2.83
+      "prefix_ms": 119.51,
+      "prefix_gain": 2.85
     },
     "deep4-ring": {
       "model": "deep",
@@ -434,6 +435,50 @@
         "weights_revision": "10be8b0abc62ea899ac715f7d9ad29517b203604",
         "quantization": "NVFP4"
       }
+    },
+    "deep4-switch": {
+      "model": "deep",
+      "sparks": 4,
+      "topology": "switch",
+      "source": {
+        "kind": "eval",
+        "sha256": "7759968c5d43f05657f49ea578a1590e4ea60d0124a3e5550b6b9f1233fb2ce4",
+        "revision": "45510756994960ec662d333601bf6f87a982733e",
+        "artifact": "bench/results/runs/deep4-switch/eval.json",
+        "measured_at": "2026-12-25T09:07:26Z"
+      },
+      "exact_match_ar": true,
+      "scores": {
+        "gpqa": [
+          32,
+          60
+        ],
+        "mmlu_pro": [
+          40,
+          60
+        ],
+        "ifeval": [
+          47,
+          60
+        ],
+        "livecodebench": [
+          20,
+          60
+        ],
+        "gsm8k": [
+          39,
+          40
+        ],
+        "humaneval": [
+          17,
+          20
+        ]
+      },
+      "index_v1": {
+        "protocol_sha256": "4348240469357cc5c931d14f881af06a4b3e6640c7cce7c7f09063c836c34ff0",
+        "weights_revision": "1589ebaad349c28fa53ee02584ff0b48c1728522",
+        "quantization": "FP8+MXFP4"
+      }
     }
   },
   "concurrency_sweep": {
@@ -454,6 +499,12 @@
       "sha256": "c05764b64306c67ceebc5642fec8fe5766aece9c6910f9e589c51177719b3600",
       "revision": "949a7f0131be04e5971aac006130ddaf66b24d58",
       "measured_at": "2026-12-25T06:01:58Z"
+    },
+    "deep4-switch": {
+      "artifact": "bench/results/runs/deep4-switch/concurrency_sweep.json",
+      "sha256": "790699848f0ba55335195a98e33c724e6e77396af9b9c63a94af37b6d050012d",
+      "revision": "45510756994960ec662d333601bf6f87a982733e",
+      "measured_at": "2026-12-25T09:07:26Z"
     }
   }
 }

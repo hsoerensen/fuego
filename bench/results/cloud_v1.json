@@ -16,6 +16,20 @@
       "protocol_sha256": "6b69ab3e20ab155fd5053ecfb0bcb14f78f575ddf56a667f514a9aa2aaa647c3",
       "eval_sha256": "b6859691cff9223213637cc378f5c927b174c658a85d1e42108c493c53eac2dd"
     },
+    "claude-fable-5-2-high": {
+      "status": "tuning",
+      "provider": "Anthropic",
+      "model_id": "claude-fable-5-2",
+      "model_version": "claude-fable-5-2",
+      "display_name": "Claude Fable 5.2",
+      "reasoning_effort": "high",
+      "access_path": "subscription-cli",
+      "tools_enabled": false,
+      "web_search_enabled": false,
+      "measured_at": "2026-12-25T09:06:57Z",
+      "protocol_sha256": "6165754852a7e36f5569692630abaf32f2a6bbb91f86612b768c9d44efb1c411",
+      "eval_sha256": "f560f7b30167594a40e528af9256bff65d40469fa305ab583d8753680e77ce3e"
+    },
     "claude-fable-5-2-low": {
       "status": "tuning",
       "provider": "Anthropic",

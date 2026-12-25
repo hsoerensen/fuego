@@ -1,0 +1,3000 @@
+{
+  "version": 1,
+  "setup": "deep4-switch",
+  "model": "deepseek-v4.1-flash",
+  "topology": "switch",
+  "engine_revision": "45510756994960ec662d333601bf6f87a982733e",
+  "output_budget": 256,
+  "reasoning_effort": "none",
+  "max_seq": 36864,
+  "max_concurrent_slots": 16,
+  "sizes": {
+    "1024": {
+      "stop_reason": "safety_limit",
+      "peak_concurrency": 32,
+      "peak_confirmed": false,
+      "levels": {
+        "1": {
+          "status": "ok",
+          "source": "context_sweep_anchor"
+        },
+        "2": {
+          "status": "ok",
+          "repeats": [
+            {
+              "repeat": 1,
+              "wall_ms": 5525.06,
+              "requests": [
+                {
+                  "slot": 0,
+                  "prompt_id": "ctx1024_c2_p1_r1_s0",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 677.81,
+                  "decode_tps": 57.65,
+                  "total_ms": 5101.24,
+                  "ok": true
+                },
+                {
+                  "slot": 1,
+                  "prompt_id": "ctx1024_c2_p1_r1_s1",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 344.04,
+                  "decode_tps": 49.22,
+                  "total_ms": 5524.56,
+                  "ok": true
+                }
+              ]
+            },
+            {
+              "repeat": 2,
+              "wall_ms": 5346.52,
+              "requests": [
+                {
+                  "slot": 0,
+                  "prompt_id": "ctx1024_c2_p1_r2_s0",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 678.45,
+                  "decode_tps": 63.28,
+                  "total_ms": 4708.12,
+                  "ok": true
+                },
+                {
+                  "slot": 1,
+                  "prompt_id": "ctx1024_c2_p1_r2_s1",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 344.89,
+                  "decode_tps": 50.99,
+                  "total_ms": 5346.34,
+                  "ok": true
+                }
+              ]
+            },
+            {
+              "repeat": 3,
+              "wall_ms": 5621.94,
+              "requests": [
+                {
+                  "slot": 0,
+                  "prompt_id": "ctx1024_c2_p1_r3_s0",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 346.7,
+                  "decode_tps": 48.34,
+                  "total_ms": 5621.61,
+                  "ok": true
+                },
+                {
+                  "slot": 1,
+                  "prompt_id": "ctx1024_c2_p1_r3_s1",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 683.41,
+                  "decode_tps": 64.02,
+                  "total_ms": 4666.62,
+                  "ok": true
+                }
+              ]
+            }
+          ]
+        },
+        "4": {
+          "status": "ok",
+          "repeats": [
+            {
+              "repeat": 1,
+              "wall_ms": 8372.94,
+              "requests": [
+                {
+                  "slot": 0,
+                  "prompt_id": "ctx1024_c4_p1_r1_s0",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 679.11,
+                  "decode_tps": 33.15,
+                  "total_ms": 8372.05,
+                  "ok": true
+                },
+                {
+                  "slot": 1,
+                  "prompt_id": "ctx1024_c4_p1_r1_s1",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 1017.53,
+                  "decode_tps": 37.13,
+                  "total_ms": 7885.32,
+                  "ok": true
+                },
+                {
+                  "slot": 2,
+                  "prompt_id": "ctx1024_c4_p1_r1_s2",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 343.86,
+                  "decode_tps": 34.06,
+                  "total_ms": 7831.45,
+                  "ok": true
+                },
+                {
+                  "slot": 3,
+                  "prompt_id": "ctx1024_c4_p1_r1_s3",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 1351.3,
+                  "decode_tps": 42.0,
+                  "total_ms": 7422.11,
+                  "ok": true
+                }
+              ]
+            },
+            {
+              "repeat": 2,
+              "wall_ms": 8015.78,
+              "requests": [
+                {
+                  "slot": 0,
+                  "prompt_id": "ctx1024_c4_p1_r2_s0",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 1352.16,
+                  "decode_tps": 39.37,
+                  "total_ms": 7829.96,
+                  "ok": true
+                },
+                {
+                  "slot": 1,
+                  "prompt_id": "ctx1024_c4_p1_r2_s1",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 682.11,
+                  "decode_tps": 38.73,
+                  "total_ms": 7266.62,
+                  "ok": true
+                },
+                {
+                  "slot": 2,
+                  "prompt_id": "ctx1024_c4_p1_r2_s2",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 1015.84,
+                  "decode_tps": 38.69,
+                  "total_ms": 7606.94,
+                  "ok": true
+                },
+                {
+                  "slot": 3,
+                  "prompt_id": "ctx1024_c4_p1_r2_s3",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 345.69,
+                  "decode_tps": 33.25,
+                  "total_ms": 8015.06,
+                  "ok": true
+                }
+              ]
+            },
+            {
+              "repeat": 3,
+              "wall_ms": 8311.89,
+              "requests": [
+                {
+                  "slot": 0,
+                  "prompt_id": "ctx1024_c4_p1_r3_s0",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 1351.41,
+                  "decode_tps": 40.57,
+                  "total_ms": 7637.32,
+                  "ok": true
+                },
+                {
+                  "slot": 1,
+                  "prompt_id": "ctx1024_c4_p1_r3_s1",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 681.35,
+                  "decode_tps": 34.63,
+                  "total_ms": 8045.56,
+                  "ok": true
+                },
+                {
+                  "slot": 2,
+                  "prompt_id": "ctx1024_c4_p1_r3_s2",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 343.14,
+                  "decode_tps": 32.0,
+                  "total_ms": 8311.3,
+                  "ok": true
+                },
+                {
+                  "slot": 3,
+                  "prompt_id": "ctx1024_c4_p1_r3_s3",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 1016.04,
+                  "decode_tps": 37.37,
+                  "total_ms": 7839.8,
+                  "ok": true
+                }
+              ]
+            }
+          ]
+        },
+        "8": {
+          "status": "ok",
+          "repeats": [
+            {
+              "repeat": 1,
+              "wall_ms": 12216.81,
+              "requests": [
+                {
+                  "slot": 0,
+                  "prompt_id": "ctx1024_c8_p1_r1_s0",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 2352.29,
+                  "decode_tps": 28.91,
+                  "total_ms": 11173.14,
+                  "ok": true
+                },
+                {
+                  "slot": 1,
+                  "prompt_id": "ctx1024_c8_p1_r1_s1",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 1680.36,
+                  "decode_tps": 24.84,
+                  "total_ms": 11945.33,
+                  "ok": true
+                },
+                {
+                  "slot": 2,
+                  "prompt_id": "ctx1024_c8_p1_r1_s2",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 1345.58,
+                  "decode_tps": 24.49,
+                  "total_ms": 11759.83,
+                  "ok": true
+                },
+                {
+                  "slot": 3,
+                  "prompt_id": "ctx1024_c8_p1_r1_s3",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 347.03,
+                  "decode_tps": 23.56,
+                  "total_ms": 11170.75,
+                  "ok": true
+                },
+                {
+                  "slot": 4,
+                  "prompt_id": "ctx1024_c8_p1_r1_s4",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 1016.24,
+                  "decode_tps": 23.33,
+                  "total_ms": 11945.39,
+                  "ok": true
+                },
+                {
+                  "slot": 5,
+                  "prompt_id": "ctx1024_c8_p1_r1_s5",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 2685.97,
+                  "decode_tps": 26.76,
+                  "total_ms": 12215.49,
+                  "ok": true
+                },
+                {
+                  "slot": 6,
+                  "prompt_id": "ctx1024_c8_p1_r1_s6",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 682.2,
+                  "decode_tps": 24.07,
+                  "total_ms": 11277.53,
+                  "ok": true
+                },
+                {
+                  "slot": 7,
+                  "prompt_id": "ctx1024_c8_p1_r1_s7",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 2015.26,
+                  "decode_tps": 25.68,
+                  "total_ms": 11946.13,
+                  "ok": true
+                }
+              ]
+            },
+            {
+              "repeat": 2,
+              "wall_ms": 12001.77,
+              "requests": [
+                {
+                  "slot": 0,
+                  "prompt_id": "ctx1024_c8_p1_r2_s0",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 2018.8,
+                  "decode_tps": 27.83,
+                  "total_ms": 11180.43,
+                  "ok": true
+                },
+                {
+                  "slot": 1,
+                  "prompt_id": "ctx1024_c8_p1_r2_s1",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 1346.9,
+                  "decode_tps": 26.7,
+                  "total_ms": 10899.23,
+                  "ok": true
+                },
+                {
+                  "slot": 2,
+                  "prompt_id": "ctx1024_c8_p1_r2_s2",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 678.08,
+                  "decode_tps": 22.52,
+                  "total_ms": 12000.69,
+                  "ok": true
+                },
+                {
+                  "slot": 3,
+                  "prompt_id": "ctx1024_c8_p1_r2_s3",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 2354.33,
+                  "decode_tps": 27.49,
+                  "total_ms": 11629.63,
+                  "ok": true
+                },
+                {
+                  "slot": 4,
+                  "prompt_id": "ctx1024_c8_p1_r2_s4",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 2688.6,
+                  "decode_tps": 31.46,
+                  "total_ms": 10794.31,
+                  "ok": true
+                },
+                {
+                  "slot": 5,
+                  "prompt_id": "ctx1024_c8_p1_r2_s5",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 1012.63,
+                  "decode_tps": 25.08,
+                  "total_ms": 11178.25,
+                  "ok": true
+                },
+                {
+                  "slot": 6,
+                  "prompt_id": "ctx1024_c8_p1_r2_s6",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 1682.95,
+                  "decode_tps": 25.9,
+                  "total_ms": 11527.79,
+                  "ok": true
+                },
+                {
+                  "slot": 7,
+                  "prompt_id": "ctx1024_c8_p1_r2_s7",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 346.38,
+                  "decode_tps": 23.93,
+                  "total_ms": 11001.12,
+                  "ok": true
+                }
+              ]
+            },
+            {
+              "repeat": 3,
+              "wall_ms": 12288.68,
+              "requests": [
+                {
+                  "slot": 0,
+                  "prompt_id": "ctx1024_c8_p1_r3_s0",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 675.12,
+                  "decode_tps": 23.36,
+                  "total_ms": 11591.9,
+                  "ok": true
+                },
+                {
+                  "slot": 1,
+                  "prompt_id": "ctx1024_c8_p1_r3_s1",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 2350.49,
+                  "decode_tps": 26.32,
+                  "total_ms": 12040.73,
+                  "ok": true
+                },
+                {
+                  "slot": 2,
+                  "prompt_id": "ctx1024_c8_p1_r3_s2",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 2685.37,
+                  "decode_tps": 33.27,
+                  "total_ms": 10350.71,
+                  "ok": true
+                },
+                {
+                  "slot": 3,
+                  "prompt_id": "ctx1024_c8_p1_r3_s3",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 1675.52,
+                  "decode_tps": 25.48,
+                  "total_ms": 11683.22,
+                  "ok": true
+                },
+                {
+                  "slot": 4,
+                  "prompt_id": "ctx1024_c8_p1_r3_s4",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 1010.08,
+                  "decode_tps": 22.76,
+                  "total_ms": 12213.59,
+                  "ok": true
+                },
+                {
+                  "slot": 5,
+                  "prompt_id": "ctx1024_c8_p1_r3_s5",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 341.96,
+                  "decode_tps": 21.35,
+                  "total_ms": 12288.48,
+                  "ok": true
+                },
+                {
+                  "slot": 6,
+                  "prompt_id": "ctx1024_c8_p1_r3_s6",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 2011.39,
+                  "decode_tps": 26.15,
+                  "total_ms": 11763.42,
+                  "ok": true
+                },
+                {
+                  "slot": 7,
+                  "prompt_id": "ctx1024_c8_p1_r3_s7",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 1342.93,
+                  "decode_tps": 25.12,
+                  "total_ms": 11494.03,
+                  "ok": true
+                }
+              ]
+            }
+          ]
+        },
+        "16": {
+          "status": "ok",
+          "repeats": [
+            {
+              "repeat": 1,
+              "wall_ms": 18034.96,
+              "requests": [
+                {
+                  "slot": 0,
+                  "prompt_id": "ctx1024_c16_p1_r1_s0",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 674.55,
+                  "decode_tps": 15.0,
+                  "total_ms": 17670.95,
+                  "ok": true
+                },
+                {
+                  "slot": 1,
+                  "prompt_id": "ctx1024_c16_p1_r1_s1",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 3692.35,
+                  "decode_tps": 17.87,
+                  "total_ms": 17964.65,
+                  "ok": true
+                },
+                {
+                  "slot": 2,
+                  "prompt_id": "ctx1024_c16_p1_r1_s2",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 1346.41,
+                  "decode_tps": 15.28,
+                  "total_ms": 18032.34,
+                  "ok": true
+                },
+                {
+                  "slot": 3,
+                  "prompt_id": "ctx1024_c16_p1_r1_s3",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 1684.24,
+                  "decode_tps": 18.57,
+                  "total_ms": 15413.57,
+                  "ok": true
+                },
+                {
+                  "slot": 4,
+                  "prompt_id": "ctx1024_c16_p1_r1_s4",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 4699.06,
+                  "decode_tps": 19.34,
+                  "total_ms": 17885.39,
+                  "ok": true
+                },
+                {
+                  "slot": 5,
+                  "prompt_id": "ctx1024_c16_p1_r1_s5",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 1012.35,
+                  "decode_tps": 16.43,
+                  "total_ms": 16532.37,
+                  "ok": true
+                },
+                {
+                  "slot": 6,
+                  "prompt_id": "ctx1024_c16_p1_r1_s6",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 2686.49,
+                  "decode_tps": 17.15,
+                  "total_ms": 17552.52,
+                  "ok": true
+                },
+                {
+                  "slot": 7,
+                  "prompt_id": "ctx1024_c16_p1_r1_s7",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 4366.26,
+                  "decode_tps": 20.3,
+                  "total_ms": 16927.42,
+                  "ok": true
+                },
+                {
+                  "slot": 8,
+                  "prompt_id": "ctx1024_c16_p1_r1_s8",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 2351.11,
+                  "decode_tps": 16.26,
+                  "total_ms": 18032.5,
+                  "ok": true
+                },
+                {
+                  "slot": 9,
+                  "prompt_id": "ctx1024_c16_p1_r1_s9",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 2017.82,
+                  "decode_tps": 20.13,
+                  "total_ms": 14687.01,
+                  "ok": true
+                },
+                {
+                  "slot": 10,
+                  "prompt_id": "ctx1024_c16_p1_r1_s10",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 4024.89,
+                  "decode_tps": 18.4,
+                  "total_ms": 17885.74,
+                  "ok": true
+                },
+                {
+                  "slot": 11,
+                  "prompt_id": "ctx1024_c16_p1_r1_s11",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 341.44,
+                  "decode_tps": 14.41,
+                  "total_ms": 18033.28,
+                  "ok": true
+                },
+                {
+                  "slot": 12,
+                  "prompt_id": "ctx1024_c16_p1_r1_s12",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 3019.35,
+                  "decode_tps": 18.16,
+                  "total_ms": 17059.82,
+                  "ok": true
+                },
+                {
+                  "slot": 13,
+                  "prompt_id": "ctx1024_c16_p1_r1_s13",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 5364.76,
+                  "decode_tps": 20.54,
+                  "total_ms": 17780.14,
+                  "ok": true
+                },
+                {
+                  "slot": 14,
+                  "prompt_id": "ctx1024_c16_p1_r1_s14",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 3356.43,
+                  "decode_tps": 18.43,
+                  "total_ms": 17189.94,
+                  "ok": true
+                },
+                {
+                  "slot": 15,
+                  "prompt_id": "ctx1024_c16_p1_r1_s15",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 5033.55,
+                  "decode_tps": 21.2,
+                  "total_ms": 17059.65,
+                  "ok": true
+                }
+              ]
+            },
+            {
+              "repeat": 2,
+              "wall_ms": 18606.66,
+              "requests": [
+                {
+                  "slot": 0,
+                  "prompt_id": "ctx1024_c16_p1_r2_s0",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 1684.34,
+                  "decode_tps": 16.72,
+                  "total_ms": 16937.18,
+                  "ok": true
+                },
+                {
+                  "slot": 1,
+                  "prompt_id": "ctx1024_c16_p1_r2_s1",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 3025.76,
+                  "decode_tps": 16.81,
+                  "total_ms": 18195.11,
+                  "ok": true
+                },
+                {
+                  "slot": 2,
+                  "prompt_id": "ctx1024_c16_p1_r2_s2",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 4026.8,
+                  "decode_tps": 18.42,
+                  "total_ms": 17867.85,
+                  "ok": true
+                },
+                {
+                  "slot": 3,
+                  "prompt_id": "ctx1024_c16_p1_r2_s3",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 2017.63,
+                  "decode_tps": 18.17,
+                  "total_ms": 16049.19,
+                  "ok": true
+                },
+                {
+                  "slot": 4,
+                  "prompt_id": "ctx1024_c16_p1_r2_s4",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 5028.18,
+                  "decode_tps": 19.86,
+                  "total_ms": 17869.25,
+                  "ok": true
+                },
+                {
+                  "slot": 5,
+                  "prompt_id": "ctx1024_c16_p1_r2_s5",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 2353.57,
+                  "decode_tps": 15.73,
+                  "total_ms": 18569.54,
+                  "ok": true
+                },
+                {
+                  "slot": 6,
+                  "prompt_id": "ctx1024_c16_p1_r2_s6",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 1014.59,
+                  "decode_tps": 15.04,
+                  "total_ms": 17965.0,
+                  "ok": true
+                },
+                {
+                  "slot": 7,
+                  "prompt_id": "ctx1024_c16_p1_r2_s7",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 4695.36,
+                  "decode_tps": 20.63,
+                  "total_ms": 17058.83,
+                  "ok": true
+                },
+                {
+                  "slot": 8,
+                  "prompt_id": "ctx1024_c16_p1_r2_s8",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 5362.18,
+                  "decode_tps": 22.03,
+                  "total_ms": 16935.37,
+                  "ok": true
+                },
+                {
+                  "slot": 9,
+                  "prompt_id": "ctx1024_c16_p1_r2_s9",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 2690.49,
+                  "decode_tps": 16.52,
+                  "total_ms": 18126.12,
+                  "ok": true
+                },
+                {
+                  "slot": 10,
+                  "prompt_id": "ctx1024_c16_p1_r2_s10",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 3696.25,
+                  "decode_tps": 18.59,
+                  "total_ms": 17410.43,
+                  "ok": true
+                },
+                {
+                  "slot": 11,
+                  "prompt_id": "ctx1024_c16_p1_r2_s11",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 1347.85,
+                  "decode_tps": 15.35,
+                  "total_ms": 17964.77,
+                  "ok": true
+                },
+                {
+                  "slot": 12,
+                  "prompt_id": "ctx1024_c16_p1_r2_s12",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 3360.69,
+                  "decode_tps": 20.1,
+                  "total_ms": 16049.19,
+                  "ok": true
+                },
+                {
+                  "slot": 13,
+                  "prompt_id": "ctx1024_c16_p1_r2_s13",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 4361.55,
+                  "decode_tps": 17.9,
+                  "total_ms": 18605.92,
+                  "ok": true
+                },
+                {
+                  "slot": 14,
+                  "prompt_id": "ctx1024_c16_p1_r2_s14",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 346.18,
+                  "decode_tps": 15.64,
+                  "total_ms": 16649.24,
+                  "ok": true
+                },
+                {
+                  "slot": 15,
+                  "prompt_id": "ctx1024_c16_p1_r2_s15",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 680.91,
+                  "decode_tps": 14.93,
+                  "total_ms": 17760.59,
+                  "ok": true
+                }
+              ]
+            },
+            {
+              "repeat": 3,
+              "wall_ms": 18317.58,
+              "requests": [
+                {
+                  "slot": 0,
+                  "prompt_id": "ctx1024_c16_p1_r3_s0",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 3377.18,
+                  "decode_tps": 17.24,
+                  "total_ms": 18171.81,
+                  "ok": true
+                },
+                {
+                  "slot": 1,
+                  "prompt_id": "ctx1024_c16_p1_r3_s1",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 680.52,
+                  "decode_tps": 14.46,
+                  "total_ms": 18317.0,
+                  "ok": true
+                },
+                {
+                  "slot": 2,
+                  "prompt_id": "ctx1024_c16_p1_r3_s2",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 1018.73,
+                  "decode_tps": 15.87,
+                  "total_ms": 17087.79,
+                  "ok": true
+                },
+                {
+                  "slot": 3,
+                  "prompt_id": "ctx1024_c16_p1_r3_s3",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 3039.86,
+                  "decode_tps": 17.99,
+                  "total_ms": 17216.55,
+                  "ok": true
+                },
+                {
+                  "slot": 4,
+                  "prompt_id": "ctx1024_c16_p1_r3_s4",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 2029.82,
+                  "decode_tps": 16.66,
+                  "total_ms": 17338.67,
+                  "ok": true
+                },
+                {
+                  "slot": 5,
+                  "prompt_id": "ctx1024_c16_p1_r3_s5",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 2702.22,
+                  "decode_tps": 16.54,
+                  "total_ms": 18122.0,
+                  "ok": true
+                },
+                {
+                  "slot": 6,
+                  "prompt_id": "ctx1024_c16_p1_r3_s6",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 3714.09,
+                  "decode_tps": 19.48,
+                  "total_ms": 16801.67,
+                  "ok": true
+                },
+                {
+                  "slot": 7,
+                  "prompt_id": "ctx1024_c16_p1_r3_s7",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 4387.58,
+                  "decode_tps": 20.08,
+                  "total_ms": 17086.17,
+                  "ok": true
+                },
+                {
+                  "slot": 8,
+                  "prompt_id": "ctx1024_c16_p1_r3_s8",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 5060.02,
+                  "decode_tps": 19.63,
+                  "total_ms": 18047.57,
+                  "ok": true
+                },
+                {
+                  "slot": 9,
+                  "prompt_id": "ctx1024_c16_p1_r3_s9",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 4725.7,
+                  "decode_tps": 20.63,
+                  "total_ms": 17087.23,
+                  "ok": true
+                },
+                {
+                  "slot": 10,
+                  "prompt_id": "ctx1024_c16_p1_r3_s10",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 5395.44,
+                  "decode_tps": 20.95,
+                  "total_ms": 17568.62,
+                  "ok": true
+                },
+                {
+                  "slot": 11,
+                  "prompt_id": "ctx1024_c16_p1_r3_s11",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 343.53,
+                  "decode_tps": 15.36,
+                  "total_ms": 16941.65,
+                  "ok": true
+                },
+                {
+                  "slot": 12,
+                  "prompt_id": "ctx1024_c16_p1_r3_s12",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 2364.31,
+                  "decode_tps": 16.54,
+                  "total_ms": 17778.77,
+                  "ok": true
+                },
+                {
+                  "slot": 13,
+                  "prompt_id": "ctx1024_c16_p1_r3_s13",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 1692.47,
+                  "decode_tps": 15.59,
+                  "total_ms": 18047.3,
+                  "ok": true
+                },
+                {
+                  "slot": 14,
+                  "prompt_id": "ctx1024_c16_p1_r3_s14",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 4051.28,
+                  "decode_tps": 19.37,
+                  "total_ms": 17216.14,
+                  "ok": true
+                },
+                {
+                  "slot": 15,
+                  "prompt_id": "ctx1024_c16_p1_r3_s15",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 1355.91,
+                  "decode_tps": 15.43,
+                  "total_ms": 17877.71,
+                  "ok": true
+                }
+              ]
+            }
+          ]
+        },
+        "24": {
+          "status": "ok",
+          "repeats": [
+            {
+              "repeat": 1,
+              "wall_ms": 29572.06,
+              "requests": [
+                {
+                  "slot": 0,
+                  "prompt_id": "ctx1024_c24_p1_r1_s0",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 3770.76,
+                  "decode_tps": 15.33,
+                  "total_ms": 20403.69,
+                  "ok": true
+                },
+                {
+                  "slot": 1,
+                  "prompt_id": "ctx1024_c24_p1_r1_s1",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 17069.28,
+                  "decode_tps": 21.27,
+                  "total_ms": 29058.11,
+                  "ok": true
+                },
+                {
+                  "slot": 2,
+                  "prompt_id": "ctx1024_c24_p1_r1_s2",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 4799.33,
+                  "decode_tps": 20.28,
+                  "total_ms": 17373.02,
+                  "ok": true
+                },
+                {
+                  "slot": 3,
+                  "prompt_id": "ctx1024_c24_p1_r1_s3",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 1034.04,
+                  "decode_tps": 14.56,
+                  "total_ms": 18550.18,
+                  "ok": true
+                },
+                {
+                  "slot": 4,
+                  "prompt_id": "ctx1024_c24_p1_r1_s4",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 3083.39,
+                  "decode_tps": 15.16,
+                  "total_ms": 19901.71,
+                  "ok": true
+                },
+                {
+                  "slot": 5,
+                  "prompt_id": "ctx1024_c24_p1_r1_s5",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 18895.67,
+                  "decode_tps": 23.89,
+                  "total_ms": 29570.71,
+                  "ok": true
+                },
+                {
+                  "slot": 6,
+                  "prompt_id": "ctx1024_c24_p1_r1_s6",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 18388.93,
+                  "decode_tps": 23.73,
+                  "total_ms": 29134.66,
+                  "ok": true
+                },
+                {
+                  "slot": 7,
+                  "prompt_id": "ctx1024_c24_p1_r1_s7",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 19746.14,
+                  "decode_tps": 26.97,
+                  "total_ms": 29202.44,
+                  "ok": true
+                },
+                {
+                  "slot": 8,
+                  "prompt_id": "ctx1024_c24_p1_r1_s8",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 349.04,
+                  "decode_tps": 13.63,
+                  "total_ms": 19055.31,
+                  "ok": true
+                },
+                {
+                  "slot": 9,
+                  "prompt_id": "ctx1024_c24_p1_r1_s9",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 20250.84,
+                  "decode_tps": 28.95,
+                  "total_ms": 29058.02,
+                  "ok": true
+                },
+                {
+                  "slot": 10,
+                  "prompt_id": "ctx1024_c24_p1_r1_s10",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 1369.7,
+                  "decode_tps": 12.61,
+                  "total_ms": 21588.42,
+                  "ok": true
+                },
+                {
+                  "slot": 11,
+                  "prompt_id": "ctx1024_c24_p1_r1_s11",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 4453.43,
+                  "decode_tps": 16.51,
+                  "total_ms": 19902.86,
+                  "ok": true
+                },
+                {
+                  "slot": 12,
+                  "prompt_id": "ctx1024_c24_p1_r1_s12",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 19410.67,
+                  "decode_tps": 27.58,
+                  "total_ms": 28657.6,
+                  "ok": true
+                },
+                {
+                  "slot": 13,
+                  "prompt_id": "ctx1024_c24_p1_r1_s13",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 2398.82,
+                  "decode_tps": 14.06,
+                  "total_ms": 20541.12,
+                  "ok": true
+                },
+                {
+                  "slot": 14,
+                  "prompt_id": "ctx1024_c24_p1_r1_s14",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 16382.39,
+                  "decode_tps": 19.73,
+                  "total_ms": 29308.42,
+                  "ok": true
+                },
+                {
+                  "slot": 15,
+                  "prompt_id": "ctx1024_c24_p1_r1_s15",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 3423.4,
+                  "decode_tps": 16.31,
+                  "total_ms": 19055.63,
+                  "ok": true
+                },
+                {
+                  "slot": 16,
+                  "prompt_id": "ctx1024_c24_p1_r1_s16",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 5478.31,
+                  "decode_tps": 16.21,
+                  "total_ms": 21211.65,
+                  "ok": true
+                },
+                {
+                  "slot": 17,
+                  "prompt_id": "ctx1024_c24_p1_r1_s17",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 5142.5,
+                  "decode_tps": 19.76,
+                  "total_ms": 18049.49,
+                  "ok": true
+                },
+                {
+                  "slot": 18,
+                  "prompt_id": "ctx1024_c24_p1_r1_s18",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 17725.75,
+                  "decode_tps": 24.05,
+                  "total_ms": 28327.69,
+                  "ok": true
+                },
+                {
+                  "slot": 19,
+                  "prompt_id": "ctx1024_c24_p1_r1_s19",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 1708.02,
+                  "decode_tps": 13.64,
+                  "total_ms": 20403.2,
+                  "ok": true
+                },
+                {
+                  "slot": 20,
+                  "prompt_id": "ctx1024_c24_p1_r1_s20",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 2060.22,
+                  "decode_tps": 18.24,
+                  "total_ms": 16038.36,
+                  "ok": true
+                },
+                {
+                  "slot": 21,
+                  "prompt_id": "ctx1024_c24_p1_r1_s21",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 2738.2,
+                  "decode_tps": 13.52,
+                  "total_ms": 21592.4,
+                  "ok": true
+                },
+                {
+                  "slot": 22,
+                  "prompt_id": "ctx1024_c24_p1_r1_s22",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 681.59,
+                  "decode_tps": 12.34,
+                  "total_ms": 21346.01,
+                  "ok": true
+                },
+                {
+                  "slot": 23,
+                  "prompt_id": "ctx1024_c24_p1_r1_s23",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 4114.57,
+                  "decode_tps": 20.26,
+                  "total_ms": 16701.31,
+                  "ok": true
+                }
+              ]
+            },
+            {
+              "repeat": 2,
+              "wall_ms": 30376.94,
+              "requests": [
+                {
+                  "slot": 0,
+                  "prompt_id": "ctx1024_c24_p1_r2_s0",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 2032.03,
+                  "decode_tps": 17.57,
+                  "total_ms": 16542.45,
+                  "ok": true
+                },
+                {
+                  "slot": 1,
+                  "prompt_id": "ctx1024_c24_p1_r2_s1",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 5483.1,
+                  "decode_tps": 16.7,
+                  "total_ms": 20754.96,
+                  "ok": true
+                },
+                {
+                  "slot": 2,
+                  "prompt_id": "ctx1024_c24_p1_r2_s2",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 4091.76,
+                  "decode_tps": 14.01,
+                  "total_ms": 22298.66,
+                  "ok": true
+                },
+                {
+                  "slot": 3,
+                  "prompt_id": "ctx1024_c24_p1_r2_s3",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 16895.26,
+                  "decode_tps": 22.39,
+                  "total_ms": 28285.45,
+                  "ok": true
+                },
+                {
+                  "slot": 4,
+                  "prompt_id": "ctx1024_c24_p1_r2_s4",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 17921.85,
+                  "decode_tps": 21.02,
+                  "total_ms": 30051.96,
+                  "ok": true
+                },
+                {
+                  "slot": 5,
+                  "prompt_id": "ctx1024_c24_p1_r2_s5",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 19792.99,
+                  "decode_tps": 26.29,
+                  "total_ms": 29490.95,
+                  "ok": true
+                },
+                {
+                  "slot": 6,
+                  "prompt_id": "ctx1024_c24_p1_r2_s6",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 1012.21,
+                  "decode_tps": 13.11,
+                  "total_ms": 20467.1,
+                  "ok": true
+                },
+                {
+                  "slot": 7,
+                  "prompt_id": "ctx1024_c24_p1_r2_s7",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 18796.7,
+                  "decode_tps": 23.11,
+                  "total_ms": 29829.58,
+                  "ok": true
+                },
+                {
+                  "slot": 8,
+                  "prompt_id": "ctx1024_c24_p1_r2_s8",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 3740.47,
+                  "decode_tps": 18.42,
+                  "total_ms": 17584.32,
+                  "ok": true
+                },
+                {
+                  "slot": 9,
+                  "prompt_id": "ctx1024_c24_p1_r2_s9",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 1692.69,
+                  "decode_tps": 13.96,
+                  "total_ms": 19965.33,
+                  "ok": true
+                },
+                {
+                  "slot": 10,
+                  "prompt_id": "ctx1024_c24_p1_r2_s10",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 19302.43,
+                  "decode_tps": 23.03,
+                  "total_ms": 30375.87,
+                  "ok": true
+                },
+                {
+                  "slot": 11,
+                  "prompt_id": "ctx1024_c24_p1_r2_s11",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 3402.67,
+                  "decode_tps": 14.59,
+                  "total_ms": 20885.43,
+                  "ok": true
+                },
+                {
+                  "slot": 12,
+                  "prompt_id": "ctx1024_c24_p1_r2_s12",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 18454.0,
+                  "decode_tps": 22.69,
+                  "total_ms": 29691.72,
+                  "ok": true
+                },
+                {
+                  "slot": 13,
+                  "prompt_id": "ctx1024_c24_p1_r2_s13",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 5141.85,
+                  "decode_tps": 15.94,
+                  "total_ms": 21144.29,
+                  "ok": true
+                },
+                {
+                  "slot": 14,
+                  "prompt_id": "ctx1024_c24_p1_r2_s14",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 3061.72,
+                  "decode_tps": 14.41,
+                  "total_ms": 20755.45,
+                  "ok": true
+                },
+                {
+                  "slot": 15,
+                  "prompt_id": "ctx1024_c24_p1_r2_s15",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 4446.39,
+                  "decode_tps": 18.69,
+                  "total_ms": 18088.48,
+                  "ok": true
+                },
+                {
+                  "slot": 16,
+                  "prompt_id": "ctx1024_c24_p1_r2_s16",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 2370.35,
+                  "decode_tps": 16.22,
+                  "total_ms": 18087.95,
+                  "ok": true
+                },
+                {
+                  "slot": 17,
+                  "prompt_id": "ctx1024_c24_p1_r2_s17",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 1342.72,
+                  "decode_tps": 13.23,
+                  "total_ms": 20611.28,
+                  "ok": true
+                },
+                {
+                  "slot": 18,
+                  "prompt_id": "ctx1024_c24_p1_r2_s18",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 680.72,
+                  "decode_tps": 12.25,
+                  "total_ms": 21497.2,
+                  "ok": true
+                },
+                {
+                  "slot": 19,
+                  "prompt_id": "ctx1024_c24_p1_r2_s19",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 2721.4,
+                  "decode_tps": 15.24,
+                  "total_ms": 19455.64,
+                  "ok": true
+                },
+                {
+                  "slot": 20,
+                  "prompt_id": "ctx1024_c24_p1_r2_s20",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 20302.86,
+                  "decode_tps": 27.43,
+                  "total_ms": 29600.19,
+                  "ok": true
+                },
+                {
+                  "slot": 21,
+                  "prompt_id": "ctx1024_c24_p1_r2_s21",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 4789.81,
+                  "decode_tps": 20.76,
+                  "total_ms": 17073.37,
+                  "ok": true
+                },
+                {
+                  "slot": 22,
+                  "prompt_id": "ctx1024_c24_p1_r2_s22",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 17424.52,
+                  "decode_tps": 20.79,
+                  "total_ms": 29692.34,
+                  "ok": true
+                },
+                {
+                  "slot": 23,
+                  "prompt_id": "ctx1024_c24_p1_r2_s23",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 344.09,
+                  "decode_tps": 13.7,
+                  "total_ms": 18959.96,
+                  "ok": true
+                }
+              ]
+            },
+            {
+              "repeat": 3,
+              "wall_ms": 31106.38,
+              "requests": [
+                {
+                  "slot": 0,
+                  "prompt_id": "ctx1024_c24_p1_r3_s0",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 2447.89,
+                  "decode_tps": 13.47,
+                  "total_ms": 21375.55,
+                  "ok": true
+                },
+                {
+                  "slot": 1,
+                  "prompt_id": "ctx1024_c24_p1_r3_s1",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 4542.74,
+                  "decode_tps": 17.49,
+                  "total_ms": 19122.53,
+                  "ok": true
+                },
+                {
+                  "slot": 2,
+                  "prompt_id": "ctx1024_c24_p1_r3_s2",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 2086.76,
+                  "decode_tps": 13.22,
+                  "total_ms": 21372.71,
+                  "ok": true
+                },
+                {
+                  "slot": 3,
+                  "prompt_id": "ctx1024_c24_p1_r3_s3",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 19458.69,
+                  "decode_tps": 24.89,
+                  "total_ms": 29705.51,
+                  "ok": true
+                },
+                {
+                  "slot": 4,
+                  "prompt_id": "ctx1024_c24_p1_r3_s4",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 17313.6,
+                  "decode_tps": 19.93,
+                  "total_ms": 30110.94,
+                  "ok": true
+                },
+                {
+                  "slot": 5,
+                  "prompt_id": "ctx1024_c24_p1_r3_s5",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 5220.45,
+                  "decode_tps": 15.41,
+                  "total_ms": 21768.5,
+                  "ok": true
+                },
+                {
+                  "slot": 6,
+                  "prompt_id": "ctx1024_c24_p1_r3_s6",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 18133.31,
+                  "decode_tps": 21.47,
+                  "total_ms": 30012.68,
+                  "ok": true
+                },
+                {
+                  "slot": 7,
+                  "prompt_id": "ctx1024_c24_p1_r3_s7",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 1403.8,
+                  "decode_tps": 12.95,
+                  "total_ms": 21090.98,
+                  "ok": true
+                },
+                {
+                  "slot": 8,
+                  "prompt_id": "ctx1024_c24_p1_r3_s8",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 16964.72,
+                  "decode_tps": 20.19,
+                  "total_ms": 29596.33,
+                  "ok": true
+                },
+                {
+                  "slot": 9,
+                  "prompt_id": "ctx1024_c24_p1_r3_s9",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 3122.16,
+                  "decode_tps": 13.68,
+                  "total_ms": 21767.14,
+                  "ok": true
+                },
+                {
+                  "slot": 10,
+                  "prompt_id": "ctx1024_c24_p1_r3_s10",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 1744.81,
+                  "decode_tps": 12.99,
+                  "total_ms": 21375.18,
+                  "ok": true
+                },
+                {
+                  "slot": 11,
+                  "prompt_id": "ctx1024_c24_p1_r3_s11",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 5580.52,
+                  "decode_tps": 17.74,
+                  "total_ms": 19957.38,
+                  "ok": true
+                },
+                {
+                  "slot": 12,
+                  "prompt_id": "ctx1024_c24_p1_r3_s12",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 361.2,
+                  "decode_tps": 14.63,
+                  "total_ms": 17796.29,
+                  "ok": true
+                },
+                {
+                  "slot": 13,
+                  "prompt_id": "ctx1024_c24_p1_r3_s13",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 20299.79,
+                  "decode_tps": 25.99,
+                  "total_ms": 30111.7,
+                  "ok": true
+                },
+                {
+                  "slot": 14,
+                  "prompt_id": "ctx1024_c24_p1_r3_s14",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 1055.33,
+                  "decode_tps": 16.37,
+                  "total_ms": 16628.02,
+                  "ok": true
+                },
+                {
+                  "slot": 15,
+                  "prompt_id": "ctx1024_c24_p1_r3_s15",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 19791.94,
+                  "decode_tps": 22.55,
+                  "total_ms": 31102.62,
+                  "ok": true
+                },
+                {
+                  "slot": 16,
+                  "prompt_id": "ctx1024_c24_p1_r3_s16",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 18629.75,
+                  "decode_tps": 21.75,
+                  "total_ms": 30352.78,
+                  "ok": true
+                },
+                {
+                  "slot": 17,
+                  "prompt_id": "ctx1024_c24_p1_r3_s17",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 4884.4,
+                  "decode_tps": 17.91,
+                  "total_ms": 19122.08,
+                  "ok": true
+                },
+                {
+                  "slot": 18,
+                  "prompt_id": "ctx1024_c24_p1_r3_s18",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 3485.45,
+                  "decode_tps": 17.22,
+                  "total_ms": 18290.7,
+                  "ok": true
+                },
+                {
+                  "slot": 19,
+                  "prompt_id": "ctx1024_c24_p1_r3_s19",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 2786.69,
+                  "decode_tps": 14.16,
+                  "total_ms": 20798.11,
+                  "ok": true
+                },
+                {
+                  "slot": 20,
+                  "prompt_id": "ctx1024_c24_p1_r3_s20",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 3831.29,
+                  "decode_tps": 15.82,
+                  "total_ms": 19955.15,
+                  "ok": true
+                },
+                {
+                  "slot": 21,
+                  "prompt_id": "ctx1024_c24_p1_r3_s21",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 699.94,
+                  "decode_tps": 16.01,
+                  "total_ms": 16628.91,
+                  "ok": true
+                },
+                {
+                  "slot": 22,
+                  "prompt_id": "ctx1024_c24_p1_r3_s22",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 4165.92,
+                  "decode_tps": 13.75,
+                  "total_ms": 22715.54,
+                  "ok": true
+                },
+                {
+                  "slot": 23,
+                  "prompt_id": "ctx1024_c24_p1_r3_s23",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 20643.54,
+                  "decode_tps": 24.89,
+                  "total_ms": 30887.09,
+                  "ok": true
+                }
+              ]
+            }
+          ]
+        },
+        "32": {
+          "status": "ok",
+          "repeats": [
+            {
+              "repeat": 1,
+              "wall_ms": 36136.4,
+              "requests": [
+                {
+                  "slot": 0,
+                  "prompt_id": "ctx1024_c32_p1_r1_s0",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 22459.88,
+                  "decode_tps": 18.96,
+                  "total_ms": 35907.35,
+                  "ok": true
+                },
+                {
+                  "slot": 1,
+                  "prompt_id": "ctx1024_c32_p1_r1_s1",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 2014.0,
+                  "decode_tps": 12.31,
+                  "total_ms": 22733.45,
+                  "ok": true
+                },
+                {
+                  "slot": 2,
+                  "prompt_id": "ctx1024_c32_p1_r1_s2",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 19460.53,
+                  "decode_tps": 16.23,
+                  "total_ms": 35168.73,
+                  "ok": true
+                },
+                {
+                  "slot": 3,
+                  "prompt_id": "ctx1024_c32_p1_r1_s3",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 18634.93,
+                  "decode_tps": 16.7,
+                  "total_ms": 33900.59,
+                  "ok": true
+                },
+                {
+                  "slot": 4,
+                  "prompt_id": "ctx1024_c32_p1_r1_s4",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 3010.46,
+                  "decode_tps": 14.76,
+                  "total_ms": 20287.02,
+                  "ok": true
+                },
+                {
+                  "slot": 5,
+                  "prompt_id": "ctx1024_c32_p1_r1_s5",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 18304.72,
+                  "decode_tps": 15.43,
+                  "total_ms": 34834.94,
+                  "ok": true
+                },
+                {
+                  "slot": 6,
+                  "prompt_id": "ctx1024_c32_p1_r1_s6",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 1351.44,
+                  "decode_tps": 14.62,
+                  "total_ms": 18795.61,
+                  "ok": true
+                },
+                {
+                  "slot": 7,
+                  "prompt_id": "ctx1024_c32_p1_r1_s7",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 1013.28,
+                  "decode_tps": 14.34,
+                  "total_ms": 18791.41,
+                  "ok": true
+                },
+                {
+                  "slot": 8,
+                  "prompt_id": "ctx1024_c32_p1_r1_s8",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 3343.95,
+                  "decode_tps": 16.5,
+                  "total_ms": 18793.96,
+                  "ok": true
+                },
+                {
+                  "slot": 9,
+                  "prompt_id": "ctx1024_c32_p1_r1_s9",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 21094.2,
+                  "decode_tps": 17.3,
+                  "total_ms": 35831.41,
+                  "ok": true
+                },
+                {
+                  "slot": 10,
+                  "prompt_id": "ctx1024_c32_p1_r1_s10",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 5342.18,
+                  "decode_tps": 25.16,
+                  "total_ms": 15476.59,
+                  "ok": true
+                },
+                {
+                  "slot": 11,
+                  "prompt_id": "ctx1024_c32_p1_r1_s11",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 23064.58,
+                  "decode_tps": 19.97,
+                  "total_ms": 35831.12,
+                  "ok": true
+                },
+                {
+                  "slot": 12,
+                  "prompt_id": "ctx1024_c32_p1_r1_s12",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 1682.61,
+                  "decode_tps": 13.36,
+                  "total_ms": 20766.42,
+                  "ok": true
+                },
+                {
+                  "slot": 13,
+                  "prompt_id": "ctx1024_c32_p1_r1_s13",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 680.37,
+                  "decode_tps": 14.75,
+                  "total_ms": 17965.25,
+                  "ok": true
+                },
+                {
+                  "slot": 14,
+                  "prompt_id": "ctx1024_c32_p1_r1_s14",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 4008.91,
+                  "decode_tps": 13.62,
+                  "total_ms": 22734.65,
+                  "ok": true
+                },
+                {
+                  "slot": 15,
+                  "prompt_id": "ctx1024_c32_p1_r1_s15",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 19126.93,
+                  "decode_tps": 16.11,
+                  "total_ms": 34952.76,
+                  "ok": true
+                },
+                {
+                  "slot": 16,
+                  "prompt_id": "ctx1024_c32_p1_r1_s16",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 4676.71,
+                  "decode_tps": 23.61,
+                  "total_ms": 15477.08,
+                  "ok": true
+                },
+                {
+                  "slot": 17,
+                  "prompt_id": "ctx1024_c32_p1_r1_s17",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 2678.08,
+                  "decode_tps": 17.78,
+                  "total_ms": 17017.94,
+                  "ok": true
+                },
+                {
+                  "slot": 18,
+                  "prompt_id": "ctx1024_c32_p1_r1_s18",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 348.65,
+                  "decode_tps": 13.82,
+                  "total_ms": 18794.14,
+                  "ok": true
+                },
+                {
+                  "slot": 19,
+                  "prompt_id": "ctx1024_c32_p1_r1_s19",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 24006.17,
+                  "decode_tps": 21.03,
+                  "total_ms": 36130.73,
+                  "ok": true
+                },
+                {
+                  "slot": 20,
+                  "prompt_id": "ctx1024_c32_p1_r1_s20",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 3675.61,
+                  "decode_tps": 13.83,
+                  "total_ms": 22120.07,
+                  "ok": true
+                },
+                {
+                  "slot": 21,
+                  "prompt_id": "ctx1024_c32_p1_r1_s21",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 5007.97,
+                  "decode_tps": 13.66,
+                  "total_ms": 23669.45,
+                  "ok": true
+                },
+                {
+                  "slot": 22,
+                  "prompt_id": "ctx1024_c32_p1_r1_s22",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 2346.04,
+                  "decode_tps": 16.33,
+                  "total_ms": 17965.9,
+                  "ok": true
+                },
+                {
+                  "slot": 23,
+                  "prompt_id": "ctx1024_c32_p1_r1_s23",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 15813.99,
+                  "decode_tps": 13.59,
+                  "total_ms": 34576.96,
+                  "ok": true
+                },
+                {
+                  "slot": 24,
+                  "prompt_id": "ctx1024_c32_p1_r1_s24",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 20617.78,
+                  "decode_tps": 18.44,
+                  "total_ms": 34444.8,
+                  "ok": true
+                },
+                {
+                  "slot": 25,
+                  "prompt_id": "ctx1024_c32_p1_r1_s25",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 19798.61,
+                  "decode_tps": 16.82,
+                  "total_ms": 34958.12,
+                  "ok": true
+                },
+                {
+                  "slot": 26,
+                  "prompt_id": "ctx1024_c32_p1_r1_s26",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 17350.17,
+                  "decode_tps": 15.54,
+                  "total_ms": 33763.22,
+                  "ok": true
+                },
+                {
+                  "slot": 27,
+                  "prompt_id": "ctx1024_c32_p1_r1_s27",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 21429.95,
+                  "decode_tps": 17.62,
+                  "total_ms": 35906.24,
+                  "ok": true
+                },
+                {
+                  "slot": 28,
+                  "prompt_id": "ctx1024_c32_p1_r1_s28",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 4343.79,
+                  "decode_tps": 15.53,
+                  "total_ms": 20765.81,
+                  "ok": true
+                },
+                {
+                  "slot": 29,
+                  "prompt_id": "ctx1024_c32_p1_r1_s29",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 23401.83,
+                  "decode_tps": 20.98,
+                  "total_ms": 35555.44,
+                  "ok": true
+                },
+                {
+                  "slot": 30,
+                  "prompt_id": "ctx1024_c32_p1_r1_s30",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 16150.55,
+                  "decode_tps": 16.37,
+                  "total_ms": 31731.17,
+                  "ok": true
+                },
+                {
+                  "slot": 31,
+                  "prompt_id": "ctx1024_c32_p1_r1_s31",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 20135.42,
+                  "decode_tps": 17.08,
+                  "total_ms": 35065.29,
+                  "ok": true
+                }
+              ]
+            },
+            {
+              "repeat": 2,
+              "wall_ms": 36838.93,
+              "requests": [
+                {
+                  "slot": 0,
+                  "prompt_id": "ctx1024_c32_p1_r2_s0",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 1685.24,
+                  "decode_tps": 16.19,
+                  "total_ms": 17439.18,
+                  "ok": true
+                },
+                {
+                  "slot": 1,
+                  "prompt_id": "ctx1024_c32_p1_r2_s1",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 21962.96,
+                  "decode_tps": 17.81,
+                  "total_ms": 36278.84,
+                  "ok": true
+                },
+                {
+                  "slot": 2,
+                  "prompt_id": "ctx1024_c32_p1_r2_s2",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 2015.44,
+                  "decode_tps": 15.29,
+                  "total_ms": 18696.76,
+                  "ok": true
+                },
+                {
+                  "slot": 3,
+                  "prompt_id": "ctx1024_c32_p1_r2_s3",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 3687.42,
+                  "decode_tps": 12.87,
+                  "total_ms": 23503.39,
+                  "ok": true
+                },
+                {
+                  "slot": 4,
+                  "prompt_id": "ctx1024_c32_p1_r2_s4",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 23078.39,
+                  "decode_tps": 20.1,
+                  "total_ms": 35767.06,
+                  "ok": true
+                },
+                {
+                  "slot": 5,
+                  "prompt_id": "ctx1024_c32_p1_r2_s5",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 19699.99,
+                  "decode_tps": 16.42,
+                  "total_ms": 35232.31,
+                  "ok": true
+                },
+                {
+                  "slot": 6,
+                  "prompt_id": "ctx1024_c32_p1_r2_s6",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 346.67,
+                  "decode_tps": 18.1,
+                  "total_ms": 14434.21,
+                  "ok": true
+                },
+                {
+                  "slot": 7,
+                  "prompt_id": "ctx1024_c32_p1_r2_s7",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 14770.74,
+                  "decode_tps": 16.09,
+                  "total_ms": 30623.04,
+                  "ok": true
+                },
+                {
+                  "slot": 8,
+                  "prompt_id": "ctx1024_c32_p1_r2_s8",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 21131.97,
+                  "decode_tps": 17.93,
+                  "total_ms": 35354.67,
+                  "ok": true
+                },
+                {
+                  "slot": 9,
+                  "prompt_id": "ctx1024_c32_p1_r2_s9",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 16520.57,
+                  "decode_tps": 13.63,
+                  "total_ms": 35233.03,
+                  "ok": true
+                },
+                {
+                  "slot": 10,
+                  "prompt_id": "ctx1024_c32_p1_r2_s10",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 21472.35,
+                  "decode_tps": 18.37,
+                  "total_ms": 35355.42,
+                  "ok": true
+                },
+                {
+                  "slot": 11,
+                  "prompt_id": "ctx1024_c32_p1_r2_s11",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 3022.53,
+                  "decode_tps": 16.27,
+                  "total_ms": 18698.15,
+                  "ok": true
+                },
+                {
+                  "slot": 12,
+                  "prompt_id": "ctx1024_c32_p1_r2_s12",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 2349.9,
+                  "decode_tps": 13.82,
+                  "total_ms": 20798.48,
+                  "ok": true
+                },
+                {
+                  "slot": 13,
+                  "prompt_id": "ctx1024_c32_p1_r2_s13",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 5358.68,
+                  "decode_tps": 12.94,
+                  "total_ms": 25062.48,
+                  "ok": true
+                },
+                {
+                  "slot": 14,
+                  "prompt_id": "ctx1024_c32_p1_r2_s14",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 19367.8,
+                  "decode_tps": 17.21,
+                  "total_ms": 34186.88,
+                  "ok": true
+                },
+                {
+                  "slot": 15,
+                  "prompt_id": "ctx1024_c32_p1_r2_s15",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 25399.07,
+                  "decode_tps": 22.91,
+                  "total_ms": 36528.31,
+                  "ok": true
+                },
+                {
+                  "slot": 16,
+                  "prompt_id": "ctx1024_c32_p1_r2_s16",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 3353.84,
+                  "decode_tps": 13.59,
+                  "total_ms": 22110.74,
+                  "ok": true
+                },
+                {
+                  "slot": 17,
+                  "prompt_id": "ctx1024_c32_p1_r2_s17",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 19033.16,
+                  "decode_tps": 17.15,
+                  "total_ms": 33902.51,
+                  "ok": true
+                },
+                {
+                  "slot": 18,
+                  "prompt_id": "ctx1024_c32_p1_r2_s18",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 1014.47,
+                  "decode_tps": 14.42,
+                  "total_ms": 18696.9,
+                  "ok": true
+                },
+                {
+                  "slot": 19,
+                  "prompt_id": "ctx1024_c32_p1_r2_s19",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 24325.65,
+                  "decode_tps": 20.38,
+                  "total_ms": 36837.0,
+                  "ok": true
+                },
+                {
+                  "slot": 20,
+                  "prompt_id": "ctx1024_c32_p1_r2_s20",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 2686.44,
+                  "decode_tps": 11.97,
+                  "total_ms": 23988.68,
+                  "ok": true
+                },
+                {
+                  "slot": 21,
+                  "prompt_id": "ctx1024_c32_p1_r2_s21",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 5023.29,
+                  "decode_tps": 14.39,
+                  "total_ms": 22740.29,
+                  "ok": true
+                },
+                {
+                  "slot": 22,
+                  "prompt_id": "ctx1024_c32_p1_r2_s22",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 4691.99,
+                  "decode_tps": 15.83,
+                  "total_ms": 20799.09,
+                  "ok": true
+                },
+                {
+                  "slot": 23,
+                  "prompt_id": "ctx1024_c32_p1_r2_s23",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 680.7,
+                  "decode_tps": 16.45,
+                  "total_ms": 16181.44,
+                  "ok": true
+                },
+                {
+                  "slot": 24,
+                  "prompt_id": "ctx1024_c32_p1_r2_s24",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 4021.07,
+                  "decode_tps": 17.37,
+                  "total_ms": 18699.55,
+                  "ok": true
+                },
+                {
+                  "slot": 25,
+                  "prompt_id": "ctx1024_c32_p1_r2_s25",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 20031.76,
+                  "decode_tps": 17.2,
+                  "total_ms": 34853.45,
+                  "ok": true
+                },
+                {
+                  "slot": 26,
+                  "prompt_id": "ctx1024_c32_p1_r2_s26",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 20366.05,
+                  "decode_tps": 16.89,
+                  "total_ms": 35465.62,
+                  "ok": true
+                },
+                {
+                  "slot": 27,
+                  "prompt_id": "ctx1024_c32_p1_r2_s27",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 23839.42,
+                  "decode_tps": 20.27,
+                  "total_ms": 36422.33,
+                  "ok": true
+                },
+                {
+                  "slot": 28,
+                  "prompt_id": "ctx1024_c32_p1_r2_s28",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 4358.93,
+                  "decode_tps": 14.77,
+                  "total_ms": 21626.09,
+                  "ok": true
+                },
+                {
+                  "slot": 29,
+                  "prompt_id": "ctx1024_c32_p1_r2_s29",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 22443.63,
+                  "decode_tps": 18.63,
+                  "total_ms": 36130.41,
+                  "ok": true
+                },
+                {
+                  "slot": 30,
+                  "prompt_id": "ctx1024_c32_p1_r2_s30",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 17774.06,
+                  "decode_tps": 14.93,
+                  "total_ms": 34852.23,
+                  "ok": true
+                },
+                {
+                  "slot": 31,
+                  "prompt_id": "ctx1024_c32_p1_r2_s31",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 1351.68,
+                  "decode_tps": 14.7,
+                  "total_ms": 18699.79,
+                  "ok": true
+                }
+              ]
+            },
+            {
+              "repeat": 3,
+              "wall_ms": 36286.31,
+              "requests": [
+                {
+                  "slot": 0,
+                  "prompt_id": "ctx1024_c32_p1_r3_s0",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 21761.35,
+                  "decode_tps": 18.26,
+                  "total_ms": 35727.72,
+                  "ok": true
+                },
+                {
+                  "slot": 1,
+                  "prompt_id": "ctx1024_c32_p1_r3_s1",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 4040.17,
+                  "decode_tps": 12.9,
+                  "total_ms": 23807.15,
+                  "ok": true
+                },
+                {
+                  "slot": 2,
+                  "prompt_id": "ctx1024_c32_p1_r3_s2",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 5048.74,
+                  "decode_tps": 17.73,
+                  "total_ms": 19433.13,
+                  "ok": true
+                },
+                {
+                  "slot": 3,
+                  "prompt_id": "ctx1024_c32_p1_r3_s3",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 2361.51,
+                  "decode_tps": 14.25,
+                  "total_ms": 20258.73,
+                  "ok": true
+                },
+                {
+                  "slot": 4,
+                  "prompt_id": "ctx1024_c32_p1_r3_s4",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 18940.84,
+                  "decode_tps": 16.27,
+                  "total_ms": 34615.91,
+                  "ok": true
+                },
+                {
+                  "slot": 5,
+                  "prompt_id": "ctx1024_c32_p1_r3_s5",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 2024.35,
+                  "decode_tps": 15.38,
+                  "total_ms": 18606.34,
+                  "ok": true
+                },
+                {
+                  "slot": 6,
+                  "prompt_id": "ctx1024_c32_p1_r3_s6",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 5389.08,
+                  "decode_tps": 26.28,
+                  "total_ms": 15090.52,
+                  "ok": true
+                },
+                {
+                  "slot": 7,
+                  "prompt_id": "ctx1024_c32_p1_r3_s7",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 23037.93,
+                  "decode_tps": 20.26,
+                  "total_ms": 35625.78,
+                  "ok": true
+                },
+                {
+                  "slot": 8,
+                  "prompt_id": "ctx1024_c32_p1_r3_s8",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 24156.07,
+                  "decode_tps": 21.03,
+                  "total_ms": 36283.51,
+                  "ok": true
+                },
+                {
+                  "slot": 9,
+                  "prompt_id": "ctx1024_c32_p1_r3_s9",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 19278.99,
+                  "decode_tps": 16.07,
+                  "total_ms": 35147.44,
+                  "ok": true
+                },
+                {
+                  "slot": 10,
+                  "prompt_id": "ctx1024_c32_p1_r3_s10",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 18287.51,
+                  "decode_tps": 14.44,
+                  "total_ms": 35948.66,
+                  "ok": true
+                },
+                {
+                  "slot": 11,
+                  "prompt_id": "ctx1024_c32_p1_r3_s11",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 345.68,
+                  "decode_tps": 15.5,
+                  "total_ms": 16798.7,
+                  "ok": true
+                },
+                {
+                  "slot": 12,
+                  "prompt_id": "ctx1024_c32_p1_r3_s12",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 21419.97,
+                  "decode_tps": 17.71,
+                  "total_ms": 35814.66,
+                  "ok": true
+                },
+                {
+                  "slot": 13,
+                  "prompt_id": "ctx1024_c32_p1_r3_s13",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 15424.07,
+                  "decode_tps": 14.35,
+                  "total_ms": 33192.07,
+                  "ok": true
+                },
+                {
+                  "slot": 14,
+                  "prompt_id": "ctx1024_c32_p1_r3_s14",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 2702.28,
+                  "decode_tps": 12.76,
+                  "total_ms": 22687.86,
+                  "ok": true
+                },
+                {
+                  "slot": 15,
+                  "prompt_id": "ctx1024_c32_p1_r3_s15",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 3371.47,
+                  "decode_tps": 16.74,
+                  "total_ms": 18605.07,
+                  "ok": true
+                },
+                {
+                  "slot": 16,
+                  "prompt_id": "ctx1024_c32_p1_r3_s16",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 3039.01,
+                  "decode_tps": 14.13,
+                  "total_ms": 21084.48,
+                  "ok": true
+                },
+                {
+                  "slot": 17,
+                  "prompt_id": "ctx1024_c32_p1_r3_s17",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 1356.08,
+                  "decode_tps": 12.93,
+                  "total_ms": 21082.11,
+                  "ok": true
+                },
+                {
+                  "slot": 18,
+                  "prompt_id": "ctx1024_c32_p1_r3_s18",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 17137.04,
+                  "decode_tps": 15.6,
+                  "total_ms": 33480.91,
+                  "ok": true
+                },
+                {
+                  "slot": 19,
+                  "prompt_id": "ctx1024_c32_p1_r3_s19",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 20929.35,
+                  "decode_tps": 17.23,
+                  "total_ms": 35727.53,
+                  "ok": true
+                },
+                {
+                  "slot": 20,
+                  "prompt_id": "ctx1024_c32_p1_r3_s20",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 1689.77,
+                  "decode_tps": 11.78,
+                  "total_ms": 23329.36,
+                  "ok": true
+                },
+                {
+                  "slot": 21,
+                  "prompt_id": "ctx1024_c32_p1_r3_s21",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 1017.15,
+                  "decode_tps": 15.51,
+                  "total_ms": 17457.88,
+                  "ok": true
+                },
+                {
+                  "slot": 22,
+                  "prompt_id": "ctx1024_c32_p1_r3_s22",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 4711.69,
+                  "decode_tps": 19.26,
+                  "total_ms": 17949.02,
+                  "ok": true
+                },
+                {
+                  "slot": 23,
+                  "prompt_id": "ctx1024_c32_p1_r3_s23",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 3705.35,
+                  "decode_tps": 16.21,
+                  "total_ms": 19433.3,
+                  "ok": true
+                },
+                {
+                  "slot": 24,
+                  "prompt_id": "ctx1024_c32_p1_r3_s24",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 4375.79,
+                  "decode_tps": 14.31,
+                  "total_ms": 22199.64,
+                  "ok": true
+                },
+                {
+                  "slot": 25,
+                  "prompt_id": "ctx1024_c32_p1_r3_s25",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 20595.89,
+                  "decode_tps": 16.85,
+                  "total_ms": 35726.96,
+                  "ok": true
+                },
+                {
+                  "slot": 26,
+                  "prompt_id": "ctx1024_c32_p1_r3_s26",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 17793.8,
+                  "decode_tps": 14.49,
+                  "total_ms": 35393.67,
+                  "ok": true
+                },
+                {
+                  "slot": 27,
+                  "prompt_id": "ctx1024_c32_p1_r3_s27",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 682.66,
+                  "decode_tps": 13.03,
+                  "total_ms": 20260.18,
+                  "ok": true
+                },
+                {
+                  "slot": 28,
+                  "prompt_id": "ctx1024_c32_p1_r3_s28",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 19769.67,
+                  "decode_tps": 17.85,
+                  "total_ms": 34059.22,
+                  "ok": true
+                },
+                {
+                  "slot": 29,
+                  "prompt_id": "ctx1024_c32_p1_r3_s29",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 20105.41,
+                  "decode_tps": 17.74,
+                  "total_ms": 34475.73,
+                  "ok": true
+                },
+                {
+                  "slot": 30,
+                  "prompt_id": "ctx1024_c32_p1_r3_s30",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 23669.25,
+                  "decode_tps": 20.4,
+                  "total_ms": 36166.41,
+                  "ok": true
+                },
+                {
+                  "slot": 31,
+                  "prompt_id": "ctx1024_c32_p1_r3_s31",
+                  "prompt_tokens": 1007,
+                  "cached_prefix_tokens": 0,
+                  "completion_tokens": 256,
+                  "ttft_ms": 22541.31,
+                  "decode_tps": 19.66,
+                  "total_ms": 35511.44,
+                  "ok": true
+                }
+              ]
+            }
+          ]
+        }
+      }
+    }
+  }
+}
