@@ -309,6 +309,7 @@ def validate_cloud(cloud_path: Path):
     models = data["models"]
     req(isinstance(models, dict), "cloud_v1.json: models must be object")
     seen_ident = set()
+    defaults_per_model: dict[tuple[str, str], str] = {}
     for slug, entry in models.items():
         req(bool(SLUG_RE.match(slug)), f"cloud.{slug}: invalid slug")
         req(isinstance(entry, dict), f"cloud.{slug}: entry must be object")
@@ -319,6 +320,16 @@ def validate_cloud(cloud_path: Path):
         req(isinstance(entry.get("display_name"), str) and len(entry["display_name"]) > 0, f"cloud.{slug}: missing display_name")
         req(entry.get("access_path") == "subscription-cli", f"cloud.{slug}: access_path must be subscription-cli")
         req(entry.get("tools_enabled") is False and entry.get("web_search_enabled") is False, f"cloud.{slug}: tools and web_search must be false")
+        if "is_default" in entry:
+            req(type(entry["is_default"]) is bool, f"cloud.{slug}: is_default must be bool")
+            if entry["is_default"] is True:
+                mk = (entry["provider"], entry["model_id"])
+                req(mk not in defaults_per_model, f"cloud.{slug}: duplicate is_default=true for {mk} (already {defaults_per_model.get(mk)})")
+                defaults_per_model[mk] = slug
+        if "context_limit" in entry:
+            pos_int(entry["context_limit"], f"cloud.{slug}.context_limit")
+        if "context_source_url" in entry:
+            req(bool(URL_RE.match(str(entry["context_source_url"]))), f"cloud.{slug}: invalid context_source_url")
         eff = entry.get("reasoning_effort")
         req(eff in EFFORTS, f"cloud.{slug}: missing/invalid reasoning_effort {eff}")
         req(bool(ISO_UTC.match(str(entry.get("measured_at", "")))), f"cloud.{slug}: invalid measured_at")
@@ -362,19 +373,28 @@ def validate_cloud(cloud_path: Path):
                 req(sz_k in {"short", "1024", "8192", "32768"}, f"cloud.{slug}: bad speed size {sz_k}")
                 trials = sz_v.get("fresh")
                 req(isinstance(trials, list) and len(trials) == 3, f"cloud.{slug}.{sz_k}: expected 3 fresh trials")
+                deliveries = set()
                 for tr in trials:
                     ct = tr.get("completion_tokens")
-                    req(type(ct) is int and ct >= 80 and tr.get("delivery") == "streamed" and tr.get("token_source") == "provider",
-                        f"cloud.{slug}.{sz_k}: strict streamed >=80-token provider provenance required")
+                    deliv = tr.get("delivery")
+                    req(deliv in {"streamed", "buffered"}, f"cloud.{slug}.{sz_k}: invalid delivery {deliv}")
+                    deliveries.add(deliv)
+                    req(type(ct) is int and ct >= 80 and tr.get("token_source") == "provider",
+                        f"cloud.{slug}.{sz_k}: >=80 visible tokens and provider provenance required")
                     rt = tr.get("reasoning_tokens")
                     req(type(rt) is int and rt >= 0, f"cloud.{slug}.{sz_k}: reasoning_tokens must be non-negative int")
                     if eff == "none":
                         req(rt == 0, f"cloud.{slug}.{sz_k}: effort=none trial must have reasoning_tokens=0")
                     if sz_k != "short":
                         req(abs(tr.get("prompt_tokens", 0) - int(sz_k)) <= 32, f"cloud.{slug}.{sz_k}: prompt_tokens outside +/-32")
-                    pos(tr.get("ttft_ms"), f"cloud.{slug}.{sz_k}.ttft_ms")
-                    pos(tr.get("decode_tps"), f"cloud.{slug}.{sz_k}.decode_tps")
                     pos(tr.get("total_ms"), f"cloud.{slug}.{sz_k}.total_ms")
+                    if deliv == "streamed":
+                        pos(tr.get("ttft_ms"), f"cloud.{slug}.{sz_k}.ttft_ms")
+                        pos(tr.get("decode_tps"), f"cloud.{slug}.{sz_k}.decode_tps")
+                    else:
+                        req("ttft_ms" not in tr and "decode_tps" not in tr,
+                            f"cloud.{slug}.{sz_k}: buffered delivery must omit ttft_ms and decode_tps")
+                req(len(deliveries) == 1, f"cloud.{slug}.{sz_k}: mixed delivery modes within a size")
         elif "observations_sha256" in entry:
             obs_path = ROOT / "bench/results/runs/cloud" / slug / "observations.json"
             req(obs_path.is_file(), f"cloud.{slug}: missing observations.json")
