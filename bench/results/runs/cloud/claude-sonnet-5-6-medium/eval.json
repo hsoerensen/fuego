@@ -1,0 +1,48 @@
+{
+  "model_id": "claude-sonnet-5-6",
+  "model_version": "claude-sonnet-5-6",
+  "reasoning_effort": "medium",
+  "access_path": "subscription-cli",
+  "tools_enabled": false,
+  "web_search_enabled": false,
+  "measured_at": "2026-12-25T06:23:44Z",
+  "protocol_sha256": "26b32742a16aa0431868d315b05b802cbc42e9a72a96f3860b59afb2ae13d40c",
+  "scores": {
+    "gpqa": [
+      54,
+      60
+    ],
+    "mmlu_pro": [
+      53,
+      60
+    ],
+    "ifeval": [
+      54,
+      60
+    ],
+    "livecodebench": [
+      50,
+      60
+    ]
+  },
+  "task_ids_sha256": {
+    "gpqa": "d572f7b362f38d327facbfc450323d7d5c0dde9d7f35338bb6929e8330cac611",
+    "mmlu_pro": "3319489cb323aa94893996637ff04e59da0d92fced7f28792a7d2ff32b038884",
+    "ifeval": "46c84837737bdd42ffb8de169f464dff8e5a1e9db10e1899430a1709eeabd613",
+    "livecodebench": "3dad33ce830fb3944414d6bb65c09feaf54632002760db05a06e0776153ac651"
+  },
+  "reasoning_usage": {
+    "requests": 240,
+    "reported": 240,
+    "nonzero": 146,
+    "total_tokens": 41022,
+    "max_tokens": 2870
+  },
+  "token_usage": {
+    "requests": 240,
+    "reported": 240,
+    "input_tokens": 93679,
+    "output_tokens": 117892,
+    "max_input_tokens": 2104
+  }
+}

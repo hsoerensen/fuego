@@ -1,0 +1,48 @@
+{
+  "model_id": "claude-opus-5-6",
+  "model_version": "claude-opus-5-6",
+  "reasoning_effort": "low",
+  "access_path": "subscription-cli",
+  "tools_enabled": false,
+  "web_search_enabled": false,
+  "measured_at": "2026-12-25T06:01:00Z",
+  "protocol_sha256": "832e1c036f529cf72399af2bbd3e433642a21063c9df4dc7f564f27ec2cb5a81",
+  "scores": {
+    "gpqa": [
+      55,
+      60
+    ],
+    "mmlu_pro": [
+      55,
+      60
+    ],
+    "ifeval": [
+      54,
+      60
+    ],
+    "livecodebench": [
+      48,
+      60
+    ]
+  },
+  "task_ids_sha256": {
+    "gpqa": "d572f7b362f38d327facbfc450323d7d5c0dde9d7f35338bb6929e8330cac611",
+    "mmlu_pro": "3319489cb323aa94893996637ff04e59da0d92fced7f28792a7d2ff32b038884",
+    "ifeval": "46c84837737bdd42ffb8de169f464dff8e5a1e9db10e1899430a1709eeabd613",
+    "livecodebench": "3dad33ce830fb3944414d6bb65c09feaf54632002760db05a06e0776153ac651"
+  },
+  "reasoning_usage": {
+    "requests": 240,
+    "reported": 240,
+    "nonzero": 26,
+    "total_tokens": 9973,
+    "max_tokens": 2173
+  },
+  "token_usage": {
+    "requests": 240,
+    "reported": 240,
+    "input_tokens": 94305,
+    "output_tokens": 132829,
+    "max_input_tokens": 2102
+  }
+}

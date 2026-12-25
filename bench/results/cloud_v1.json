@@ -2,6 +2,62 @@
   "version": 1,
   "protocol_sha256": "4348240469357cc5c931d14f881af06a4b3e6640c7cce7c7f09063c836c34ff0",
   "models": {
+    "claude-fable-5-2-adaptive": {
+      "status": "tuning",
+      "provider": "Anthropic",
+      "model_id": "claude-fable-5-2",
+      "model_version": "claude-fable-5-2",
+      "display_name": "Claude Fable 5.2",
+      "reasoning_effort": "adaptive",
+      "access_path": "subscription-cli",
+      "tools_enabled": false,
+      "web_search_enabled": false,
+      "measured_at": "2026-12-25T05:54:57Z",
+      "protocol_sha256": "6b69ab3e20ab155fd5053ecfb0bcb14f78f575ddf56a667f514a9aa2aaa647c3",
+      "eval_sha256": "b6859691cff9223213637cc378f5c927b174c658a85d1e42108c493c53eac2dd"
+    },
+    "claude-fable-5-2-low": {
+      "status": "tuning",
+      "provider": "Anthropic",
+      "model_id": "claude-fable-5-2",
+      "model_version": "claude-fable-5-2",
+      "display_name": "Claude Fable 5.2",
+      "reasoning_effort": "low",
+      "access_path": "subscription-cli",
+      "tools_enabled": false,
+      "web_search_enabled": false,
+      "measured_at": "2026-12-25T06:21:39Z",
+      "protocol_sha256": "832e1c036f529cf72399af2bbd3e433642a21063c9df4dc7f564f27ec2cb5a81",
+      "eval_sha256": "a581985bb7b40f81952e6ac1953fbade3d2de88197ae4d243fc9217ef9471e81"
+    },
+    "claude-haiku-5-5-low": {
+      "status": "tuning",
+      "provider": "Anthropic",
+      "model_id": "claude-haiku-5-5",
+      "model_version": "claude-haiku-5-5",
+      "display_name": "Claude Haiku 5.5",
+      "reasoning_effort": "low",
+      "access_path": "subscription-cli",
+      "tools_enabled": false,
+      "web_search_enabled": false,
+      "measured_at": "2026-12-25T06:01:12Z",
+      "protocol_sha256": "832e1c036f529cf72399af2bbd3e433642a21063c9df4dc7f564f27ec2cb5a81",
+      "eval_sha256": "4f4c806db43190f1a7a221c3a66822b4d8a706363aafcf2d7b9fe3797a8bc706"
+    },
+    "claude-haiku-5-5-medium": {
+      "status": "tuning",
+      "provider": "Anthropic",
+      "model_id": "claude-haiku-5-5",
+      "model_version": "claude-haiku-5-5",
+      "display_name": "Claude Haiku 5.5",
+      "reasoning_effort": "medium",
+      "access_path": "subscription-cli",
+      "tools_enabled": false,
+      "web_search_enabled": false,
+      "measured_at": "2026-12-25T06:33:15Z",
+      "protocol_sha256": "26b32742a16aa0431868d315b05b802cbc42e9a72a96f3860b59afb2ae13d40c",
+      "eval_sha256": "47062921c60096c8394ea32c8c4ef30c01c9afe1f8f773e1bb42cd6a7fe3e8c2"
+    },
     "claude-haiku-5-5-none": {
       "status": "ready",
       "provider": "Anthropic",
@@ -17,20 +73,6 @@
       "eval_sha256": "026a60bd9490ec51b1506f18a00fba15d484ef7cb3394d84492993b514878f91",
       "speed_sha256": "f8fc6825c3eef2dc99851a5dbc2cbbe58d334ba3a91bab19b3544a8195eeaee8"
     },
-    "claude-sonnet-5-6-adaptive": {
-      "status": "tuning",
-      "provider": "Anthropic",
-      "model_id": "claude-sonnet-5-6",
-      "model_version": "claude-sonnet-5-6",
-      "display_name": "Claude Sonnet 5.6",
-      "reasoning_effort": "adaptive",
-      "access_path": "subscription-cli",
-      "tools_enabled": false,
-      "web_search_enabled": false,
-      "measured_at": "2026-12-25T04:56:42Z",
-      "protocol_sha256": "6b69ab3e20ab155fd5053ecfb0bcb14f78f575ddf56a667f514a9aa2aaa647c3",
-      "eval_sha256": "86deab4953e3825974348cf7633b36dc17f89b0be8e0826d88b40de1c31679a8"
-    },
     "claude-opus-5-6-adaptive": {
       "status": "tuning",
       "provider": "Anthropic",
@@ -45,19 +87,61 @@
       "protocol_sha256": "6b69ab3e20ab155fd5053ecfb0bcb14f78f575ddf56a667f514a9aa2aaa647c3",
       "eval_sha256": "2f5a49cd4353da00687c170dc190abee366403f891df2c9a5d353ff546cc437d"
     },
-    "claude-fable-5-2-adaptive": {
+    "claude-opus-5-6-low": {
       "status": "tuning",
       "provider": "Anthropic",
-      "model_id": "claude-fable-5-2",
-      "model_version": "claude-fable-5-2",
-      "display_name": "Claude Fable 5.2",
+      "model_id": "claude-opus-5-6",
+      "model_version": "claude-opus-5-6",
+      "display_name": "Claude Opus 5.6",
+      "reasoning_effort": "low",
+      "access_path": "subscription-cli",
+      "tools_enabled": false,
+      "web_search_enabled": false,
+      "measured_at": "2026-12-25T06:01:00Z",
+      "protocol_sha256": "832e1c036f529cf72399af2bbd3e433642a21063c9df4dc7f564f27ec2cb5a81",
+      "eval_sha256": "065b15c60b6e9560acc6ab3c32437a6b04c705aaaef8fee426ef819dbd7a6e86"
+    },
+    "claude-sonnet-5-6-adaptive": {
+      "status": "tuning",
+      "provider": "Anthropic",
+      "model_id": "claude-sonnet-5-6",
+      "model_version": "claude-sonnet-5-6",
+      "display_name": "Claude Sonnet 5.6",
       "reasoning_effort": "adaptive",
       "access_path": "subscription-cli",
       "tools_enabled": false,
       "web_search_enabled": false,
-      "measured_at": "2026-12-25T05:54:57Z",
+      "measured_at": "2026-12-25T04:56:42Z",
       "protocol_sha256": "6b69ab3e20ab155fd5053ecfb0bcb14f78f575ddf56a667f514a9aa2aaa647c3",
-      "eval_sha256": "b6859691cff9223213637cc378f5c927b174c658a85d1e42108c493c53eac2dd"
+      "eval_sha256": "86deab4953e3825974348cf7633b36dc17f89b0be8e0826d88b40de1c31679a8"
+    },
+    "claude-sonnet-5-6-low": {
+      "status": "tuning",
+      "provider": "Anthropic",
+      "model_id": "claude-sonnet-5-6",
+      "model_version": "claude-sonnet-5-6",
+      "display_name": "Claude Sonnet 5.6",
+      "reasoning_effort": "low",
+      "access_path": "subscription-cli",
+      "tools_enabled": false,
+      "web_search_enabled": false,
+      "measured_at": "2026-12-25T05:56:17Z",
+      "protocol_sha256": "832e1c036f529cf72399af2bbd3e433642a21063c9df4dc7f564f27ec2cb5a81",
+      "eval_sha256": "323990c3ff986a6b22d9cb312f43364f361367547445fabff2a5730669fba71e"
+    },
+    "claude-sonnet-5-6-medium": {
+      "status": "tuning",
+      "provider": "Anthropic",
+      "model_id": "claude-sonnet-5-6",
+      "model_version": "claude-sonnet-5-6",
+      "display_name": "Claude Sonnet 5.6",
+      "reasoning_effort": "medium",
+      "access_path": "subscription-cli",
+      "tools_enabled": false,
+      "web_search_enabled": false,
+      "measured_at": "2026-12-25T06:23:44Z",
+      "protocol_sha256": "26b32742a16aa0431868d315b05b802cbc42e9a72a96f3860b59afb2ae13d40c",
+      "eval_sha256": "fbcaea35eda17278ff934d96c92d5ef2ad93053af953b8f03625c9c5e4d2e403"
     },
     "gpt-6-luna-low": {
       "status": "tuning",
@@ -73,6 +157,34 @@
       "protocol_sha256": "832e1c036f529cf72399af2bbd3e433642a21063c9df4dc7f564f27ec2cb5a81",
       "eval_sha256": "64221a9b132da0835e469792dc144b1cb9ee8408f281baaf2af1888d17d2411a"
     },
+    "gpt-6-luna-medium": {
+      "status": "tuning",
+      "provider": "OpenAI",
+      "model_id": "gpt-6-luna",
+      "model_version": "gpt-6-luna",
+      "display_name": "GPT 6.0 Luna",
+      "reasoning_effort": "medium",
+      "access_path": "subscription-cli",
+      "tools_enabled": false,
+      "web_search_enabled": false,
+      "measured_at": "2026-12-25T06:34:22Z",
+      "protocol_sha256": "26b32742a16aa0431868d315b05b802cbc42e9a72a96f3860b59afb2ae13d40c",
+      "eval_sha256": "50d847a3db042c5aad56c676b23fd73dfd9c975b38966b7c5b72ab8fd3a5a1ad"
+    },
+    "gpt-6-luna-none": {
+      "status": "tuning",
+      "provider": "OpenAI",
+      "model_id": "gpt-6-luna",
+      "model_version": "gpt-6-luna",
+      "display_name": "GPT 6.0 Luna",
+      "reasoning_effort": "none",
+      "access_path": "subscription-cli",
+      "tools_enabled": false,
+      "web_search_enabled": false,
+      "measured_at": "2026-12-25T06:00:23Z",
+      "protocol_sha256": "4348240469357cc5c931d14f881af06a4b3e6640c7cce7c7f09063c836c34ff0",
+      "eval_sha256": "9e7163d420bc4f65dae7273a13f4b45bea8b040f994695fbcdc4baa717c6e959"
+    },
     "gpt-6.1-terra-low": {
       "status": "tuning",
       "provider": "OpenAI",
@@ -86,6 +198,20 @@
       "measured_at": "2026-12-25T04:46:58Z",
       "protocol_sha256": "832e1c036f529cf72399af2bbd3e433642a21063c9df4dc7f564f27ec2cb5a81",
       "eval_sha256": "7604fee2b8bdaa6a0d68097fcab9441e7aace5bf3f0565432822d123ab2ccd73"
+    },
+    "gpt-6.1-terra-medium": {
+      "status": "tuning",
+      "provider": "OpenAI",
+      "model_id": "gpt-6.1-terra",
+      "model_version": "gpt-6.1-terra",
+      "display_name": "GPT 6.1 Terra",
+      "reasoning_effort": "medium",
+      "access_path": "subscription-cli",
+      "tools_enabled": false,
+      "web_search_enabled": false,
+      "measured_at": "2026-12-25T06:37:19Z",
+      "protocol_sha256": "26b32742a16aa0431868d315b05b802cbc42e9a72a96f3860b59afb2ae13d40c",
+      "eval_sha256": "fedaeef49a8bef3880ae1fc9d0bba806553722584eb81dc20c1d1e471e19e127"
     },
     "gpt-6.2-sol-low": {
       "status": "tuning",
