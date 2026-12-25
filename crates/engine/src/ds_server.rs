@@ -6,7 +6,7 @@
 //! - Official DS1214 chat template + optional `<think>` mode + OpenAI `tools` prompt injection
 //! - DSpark 3-layer block-diffusion speculative decode with raw-logit confidence gating + copy-window
 
-use crate::server::{parse_tool_calls, ChatCompletionReq, ChatMessage, CompletionReq, StreamItem, Timings, ToolCall};
+use crate::server::{parse_tool_calls, ChatCompletionReq, ChatMessage, CompletionPrompt, CompletionReq, StreamItem, Timings, ToolCall};
 use axum::extract::State;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -2223,9 +2223,11 @@ async fn handle_chat(State(st): State<DsAppState>, Json(req): Json<ChatCompletio
 }
 
 async fn handle_completions(State(st): State<DsAppState>, Json(req): Json<CompletionReq>) -> Response {
-    let prompt_str = req.prompt.clone();
+    let CompletionPrompt::Text(prompt_str) = req.prompt else {
+        return crate::server::invalid_prompt_response("this model accepts only a string prompt");
+    };
     let mut prompt_ids = vec![DS_BOS];
-    if let Ok(enc) = st.tokenizer.encode(req.prompt, false) {
+    if let Ok(enc) = st.tokenizer.encode(prompt_str.as_str(), false) {
         prompt_ids.extend_from_slice(enc.get_ids());
     }
     if prompt_ids.len().saturating_add(req.max_tokens) > st.max_seq.saturating_sub(16) {
