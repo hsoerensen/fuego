@@ -1,35 +1,59 @@
-# Spark Inference Engine v0.1 Architecture Spec (`fuego`)
+# Fuego Architecture & Design
 
-Target hardware: NVIDIA DGX Spark (GB10, `sm_121a`, 128 GB unified LPDDR5X at ~236 GB/s, 48 SMs, 20-core Grace ARM CPU, dual 200GbE ConnectX-7 RoCEv2).
-First target model: **`meta-models/Muse-Glimmer-1.5-30B-NVFP4`** (17.43 GB, 52 dense layers, `hidden=6656`, `intermediate=19968`, `32` Q heads / `2` KV heads, `head_dim=128`, 3 sliding-2048 RoPE + 1 global NoPE repeating, ModelOpt `W4A16_NVFP4`/`NVFP4` group 16) + **`meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant`** (1.87 GB, 5-layer `DFlash2DraftModel`, `block_size=16`, hooked to target layers `[1, 13, 25, 37, 49]`).
+**All Sparks. Only Sparks.**
 
-## 1. Core Thesis (Grounded in Measured GB10 + CRS812 Physics)
+Fuego is an opinionated, Spark-native LLM inference engine and reproducible benchmark suite built exclusively for **NVIDIA DGX Spark** (GB10, `sm_121a`, 128 GB unified LPDDR5X per box, 20-core Grace ARM CPU, dual 200GbE ConnectX-7 RoCEv2).
 
-1. **Dense verification up to `T=16..32` is nearly free on GB10** (<2.3% latency delta vs `T=1` measured on `rank2`). Unlike MoE models, Muse Glimmer 1.5 is dense (zero expert scattering), so verifying a 16-to-32-node speculative tree costs almost the same milliseconds as 1 token.
-2. **Kill the serial DFlash2 draft stall with Saguaro on Spark #4.** On 4 switched Sparks (`CRS812` today, expanding cleanly to 8 Sparks in January):
-   - **Ranks 0, 1, 2 (3 Verifier Sparks, TP3)**: Each holds ~5.8 GB of target weights (~25 ms memory read + ~2 ms AllReduces = **~27 ms/round**). As layers `1, 13, 25, 37, 49` finish, Rank 0 pushes the 5 hidden-state slices (~1 MB, ~40 us over 2-rail 196 Gbps RoCEv2) to Rank 3 *before* layers 50, 51, and the `202048 x 6656` LM head even finish.
-   - **Rank 3 (Dedicated Saguaro Pre-Drafter Spark)**: Runs the 1.87 GB `DFlash2` model (~8 ms/pass) asynchronously while Ranks 0..2 finish verification, pre-computing `F=4..8` speculative 16-token blocks / trees for the highest-probability `(accepted_len, bonus_token)` outcomes. On a cache hit (~86% to 88% measured at `F=8..16`), Rank 3 fans the next 4 KB draft tree to Ranks 0..2 in **~3.9 us one-way** (7.74 us RTT measured on CRS812), dropping drafting stall to 0 ms.
-   - **4-Spark TP4 mode** (for 300B+ models like DeepSeek-V4.1-Flash or Mistral 5 Flash on 4 Sparks, and **4+1+1+2** or **EP8** once all 8 Sparks hit one switch in January): uses the exact same transport and verifier core.
-3. **Strict losslessness via UniVer Conditional Optimal Transport.** Every draft tree (16 to 32 nodes built by branching high-entropy positions in DFlash2) is verified with exact bottom-up Conditional OT coupling (`crates/spec`), guaranteeing 0.00 distribution drift vs the target model while adding +9% to +15% accepted tokens over standard sequential rejection.
-4. **Zero-NCCL Switch-First One-Sided RDMA (`crates/rdma`).** Uses `libibverbs` `RDMA_WRITE` + trailing 64-bit sequence flag polling in UMA memory (no CQ interrupts, no NCCL):
-   - `<= 45 KB`: **Switch 1-Hop Direct AllReduce** (measured **9.42 us** median / **12.86 us** p99 at 11 KB).
-   - `45 to 120 KB`: **Switch 2-Hop Recursive Doubling** (measured **34.16 us** at 90 KB) or dual-rail 1-Hop Direct for lowest p99.
-   - `>= 180 KB`: **Bandwidth-optimal Ring** (`ReduceScatter + AllGather`, 1.5x wire bytes).
+## 1. Philosophy (The Fuego Constitution)
 
-## 2. Workspace Layout (`~/src/fuego` on `rank0`)
+1. **Opinionated for DGX Sparks ("You can't tame the Fuego").** Pick your Spark count (1, 2, 4, or 8) and model, and Fuego gives you the single best tested configuration and copy-paste command out of the box. Advanced knobs exist, but the default setup is the one we actually run.
+2. **Fastest real-world value, not chasing synthetic numbers.** We optimize for usable everyday quality and real problem-solving speed, not inflated short-prompt `tok/s` or artificial output caps. Defaults are usable out of the box (`max_tokens=4096`, clean channel isolation, HTTP 400 on context overflow, real `tool_calls` parsing, lossless sampling).
+3. **Open, checksummed proof for every score.** Every benchmark artifact in `bench/results/` is pinned by SHA-256 checksum, exact 40-character engine revision, model weights revision, and protocol manifest. Public scores on [enfuego.dev](https://enfuego.dev) are ingested directly from these verified artifacts.
 
-- `crates/rdma`: Safe Rust wrapper over `libibverbs` one-sided `RDMA_WRITE` ring/switch collectives + Saguaro 1-to-N fan-out + adaptive size router.
-- `crates/spec`: Exact lossless **UniVer Conditional OT** tree verifier, 4D causal tree attention mask/position builder, and **Saguaro** async outcome cache (`F=1..16` geometric fan-out).
-- `crates/kernels`: CUDA `sm_121a` (`nvcc 13.0`) kernels built via `build.rs`:
-  - Fused `W4A16_NVFP4` (`group_size=16`, FP4 E2M1 + FP8 E4M3 group scale + FP32 tensor scale) multi-token GEMM (`T=1..32`, register-decoded for GB10's high compute-to-bandwidth ratio, with inline PTX `mma.sync` path for `sm_121a` in M2).
-  - Fused RMSNorm (pre/post attention & pre/post FFN, matching Muse Glimmer's 4-norm block), SwiGLU, sliding-window RoPE / global NoPE attention, logit softcapping (`tanh(x/20)*20` + `output_multiplier`).
-- `crates/model`: Safetensors header & ModelOpt `hf_quant_config.json` loader for `Muse-Glimmer-1.5-30B-NVFP4` and `DFlash2DraftModel`.
-- `crates/engine`: Verifier worker, Saguaro pre-drafter worker, and OpenAI-compatible server.
+## 2. Target Hardware & Topologies
 
-## 3. Milestones
+| Setup | Hardware | Topology | Primary Models |
+| --- | --- | --- | --- |
+| **1 Spark** | 1x DGX Spark (128 GB) | Local | Muse Glimmer 1.5 30B NVFP4 + DFlash2 |
+| **2 Sparks** | 2x DGX Spark (256 GB) | Dual-rail 200GbE ConnectX-7 RoCEv2 | Muse Glimmer 1.5 30B NVFP4 + DFlash2 |
+| **4 Sparks** | 4x DGX Spark (512 GB) | Switch 1-Hop Direct / Direct Ring RoCEv2 | DeepSeek-V4.1-Flash (FP8+MXFP4 + DSpark + Engram), Muse Glimmer 1.5 30B NVFP4 + DFlash2 |
+| **8 Sparks** | 8x DGX Spark (1 TB) | Switch fabric (in progress) | 8-Spark scaling and high-concurrency serving |
 
-- **M1 (Today):** Workspace scaffold + `crates/spec` (exact lossless UniVer OT + Saguaro unit tests) + `crates/rdma` (adaptive `libibverbs` crate compiling on GB10) + `crates/kernels` (real `sm_121a` `W4A16_NVFP4` multi-token `T=1..32` CUDA kernel verified for accuracy + cache-proof GB/s on `rank0` using Muse Glimmer's exact `6656 x 19968` and `6656 x 6656` shapes).
-- **M2 (Next):** Download `Muse-Glimmer-1.5-30B-NVFP4` (17.4 GB) + `DFlash2` assistant (1.87 GB) onto `rank0`, implement full 52-layer forward pass + sliding/global NoPE KV cache on 1 Spark, verify bit-accurate / logit-matched output against Hugging Face reference.
-- **M3:** Wire `DFlash2` + `UniVer` 16-to-32-node tree verification on 1 Spark, measure single-Spark lossless tok/s and DeepSWE / HumanEval / GSM8K parity.
-- **M4:** Deploy **3 Verifiers (TP3) + 1 Saguaro Pre-Drafter** across the 4 CRS812 switched Sparks (`rank0`, `rank1`, `rank2`, `rank3`) with CUDA graphs + 2-rail one-sided RDMA, targeting **200+ tok/s single-stream** lossless on Muse Glimmer 1.5 30B NVFP4.
-- **M5 (January 8-Spark switch):** Scale to **8 Sparks on one switch** (`4+1+1+2` elastic pool + `EP8` hot-expert replication for 300B+ frontier MoEs like DeepSeek-V4.1-Flash and Mistral 5 Flash).
+## 3. Workspace Layout
+
+- **`crates/kernels`**: Custom CUDA `sm_121a` kernels compiled via `nvcc` in `build.rs`:
+  - `W4A16_NVFP4` and `MXFP4` / `FP8` GEMMs tuned for GB10's unified memory bandwidth and tensor cores.
+  - Fused RMSNorm, SwiGLU, sliding-window RoPE and global NoPE attention, DeepSeek MLA / compressed KV attention, and logit softcapping.
+- **`crates/rdma`**: Zero-NCCL, one-sided `libibverbs` `RDMA_WRITE` collectives with UMA trailing-flag polling:
+  - Switch 1-Hop Direct AllReduce and AllGather for small payloads (`<= 45 KB`).
+  - Dual-rail 200GbE striping and direct ring fallback for switchless clusters.
+- **`crates/spec`**: Exact lossless speculative verification primitives (`UniVer` tree verification, `Saguaro` async pre-draft cache, continuous batch scheduler).
+- **`crates/model`**: Safetensors weight loaders and GPU forward-pass runners:
+  - `muse.rs` + `dflash2.rs`: `Muse-Glimmer-1.5-30B-NVFP4` (52 dense layers, 3 sliding-2048 + 1 global NoPE) + 5-layer `DFlash2` drafter (`block_size=16`, CUDA-graphed `T=1`, `T=16`, and batched decode).
+  - `deepseek_v41.rs` + `engram.rs`: `DeepSeek-V4.1-Flash` (40 layers, FP8 dense + MXFP4 routed experts, compressed KV indexer, `Engram` table, 3-layer `DSpark` drafter).
+  - Exact full-vocabulary multi-shard `top_p` nucleus sampler (`try_nucleus_from_shard_summaries` with exact shard `(max, sum_exp)` -> `Z_full` and automatic full-vocabulary fallback on flat distributions).
+- **`crates/engine`**: OpenAI-compatible HTTP/SSE server (`GET /health`, `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/completions`):
+  - `server.rs` (Muse) and `ds_server.rs` (DeepSeek) sharing clean stateful reasoning/content channel parsers (`MuseChannelParser`, `DsThinkParser`), identical SSE and non-streaming output, `usage.completion_tokens_details.reasoning_tokens`, `usage.prompt_tokens_details.cached_tokens`, HTTP 400 `context_length_exceeded` rejection, OpenAI `tool_calls` JSON parsing, and exact lossless Leviathan speculative rejection sampling across TP1, TP2, and TP4.
+- **`scripts/` & `bench/`**:
+  - `bench/test_engine_contract.py`: 13-check live HTTP/SSE contract gate (channel isolation, forced-prefix sampling past token 1, seed repeatability, HTTP 400 overflow, batched C=4 correctness, prefix cache reuse, `tool_calls`, 8K needle retrieval).
+  - `scripts/eval_fuego.py` & `scripts/eval_broad.py`: Deterministic FIRE quality evaluator (240 items: 60 GPQA Diamond, 60 MMLU-Pro, 60 IFEval, 60 LiveCodeBench) with exact per-question monotonic `solve_time` and `truncated_count` tracking.
+  - `bench/muse_context_sweep.py` & `bench/muse_concurrency_sweep.py`: 1K/8K/32K solo speed and multi-user concurrency sweeps.
+  - `bench/results/validate.py` & `test_validate.py`: Strict registry, hash, protocol, and telemetry validator run in CI on every push.
+  - `scripts/ci_spark.sh`: 3-gate Spark hardware and SparkModelBench Protocol 4 CI script.
+
+## 4. Measurement & Ranking Model
+
+- **Quality Score (FIRE):** Accuracy across 240 stratified tasks (60 GPQA Diamond, 60 MMLU-Pro, 60 IFEval, 60 LiveCodeBench). Thinking Off uses `max_tokens=4096, temperature=0.0, top_p=1.0`; Thinking On uses `max_tokens=16384, temperature=0.6, top_p=0.95` with deterministic per-item seeds.
+- **Problem-Solving Speed (Headline Solo Speed):** Scored from real average wall-clock time per FIRE problem (`100 * 10 / (mean_solve_s + 10)`), naturally penalizing over-thinking and rewarding concise, fast models.
+- **Token Speed & Team Speed:** Measured separately at 1K, 8K, and 32K input sizes (solo reply time, `tok/s`, prefix-cache reuse, and multi-user concurrency sweeps) and displayed alongside Problem-Solving Speed.
+- **Best Value (Fuego's Pick):** For every model (local and cloud), Fuego tests all supported thinking levels and picks the highest combined `0.5 * Quality + 0.5 * Speed` setting as its opinionated recommendation.
+
+## 5. Active Roadmap
+
+1. **Complete Solve Speed + Thinking sweeps** across DeepSeek 4-Spark (Off + On) and Muse 1/2/4-Spark (Off + Low/Medium/High) on `quality_v1_2_protocol`.
+2. **SparkModelBench Protocol 4 readiness** (`Enntity/sparkmodelbench`):
+   - `/v1/completions` prompt logprobs (`echo=true, logprobs=1`) for zero-drift prompt NLL fidelity.
+   - `usage.prompt_tokens_details.cached_tokens` reporting (cold vs warm prefill verification).
+   - Batched context > 16K for Staggered C4 and expanded DeepSeek context (64K/128K) for 2-hop needles.
+   - Streaming `tool_calls` and multi-slot prefix cache for concurrent agent loops.
+3. **DeepSeek 4-Spark speed optimization & 8-Spark scaling**: GPU-fused nucleus sampling, faster prefill/decode kernels, and 8-Spark fabric support.

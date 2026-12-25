@@ -283,10 +283,16 @@ struct CompletionTokensDetails {
 }
 
 #[derive(Serialize)]
+struct PromptTokensDetails {
+    cached_tokens: usize,
+}
+
+#[derive(Serialize)]
 struct Usage {
     prompt_tokens: usize,
     completion_tokens: usize,
     total_tokens: usize,
+    prompt_tokens_details: PromptTokensDetails,
     completion_tokens_details: CompletionTokensDetails,
 }
 
@@ -2096,6 +2102,9 @@ async fn handle_chat(State(st): State<DsAppState>, Json(req): Json<ChatCompletio
                             "prompt_tokens": out.timings.prompt_tokens,
                             "completion_tokens": parser.visible_tokens,
                             "total_tokens": out.timings.prompt_tokens + parser.visible_tokens + parser.reasoning_tokens,
+                            "prompt_tokens_details": {
+                                "cached_tokens": out.timings.cached_prefix_tokens,
+                            },
                             "completion_tokens_details": {
                                 "reasoning_tokens": parser.reasoning_tokens,
                             },
@@ -2144,6 +2153,9 @@ async fn handle_chat(State(st): State<DsAppState>, Json(req): Json<ChatCompletio
         prompt_tokens: out.timings.prompt_tokens,
         completion_tokens: visible_tokens,
         total_tokens: out.timings.prompt_tokens + visible_tokens + reasoning_tokens,
+        prompt_tokens_details: PromptTokensDetails {
+            cached_tokens: out.timings.cached_prefix_tokens,
+        },
         completion_tokens_details: CompletionTokensDetails { reasoning_tokens },
     };
     Json(ChatResp {
@@ -2253,6 +2265,12 @@ async fn handle_completions(State(st): State<DsAppState>, Json(req): Json<Comple
                         "prompt_tokens": out.timings.prompt_tokens,
                         "completion_tokens": out.timings.completion_tokens,
                         "total_tokens": out.timings.prompt_tokens + out.timings.completion_tokens,
+                        "prompt_tokens_details": {
+                            "cached_tokens": out.timings.cached_prefix_tokens,
+                        },
+                        "completion_tokens_details": {
+                            "reasoning_tokens": 0,
+                        },
                     },
                     "timings": out.timings,
                 })
@@ -2284,6 +2302,9 @@ async fn handle_completions(State(st): State<DsAppState>, Json(req): Json<Comple
         prompt_tokens: out.timings.prompt_tokens,
         completion_tokens: out.timings.completion_tokens,
         total_tokens: out.timings.prompt_tokens + out.timings.completion_tokens,
+        prompt_tokens_details: PromptTokensDetails {
+            cached_tokens: out.timings.cached_prefix_tokens,
+        },
         completion_tokens_details: CompletionTokensDetails { reasoning_tokens: 0 },
     };
     Json(CompletionResp {
