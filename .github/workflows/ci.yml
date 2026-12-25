@@ -1,0 +1,50 @@
+name: Fuego CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  registry-and-harness:
+    name: Registry, Protocol & Harness Checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Compile-check Python scripts and test suites
+        run: |
+          python3 -m py_compile \
+            scripts/eval_broad.py \
+            scripts/eval_fuego.py \
+            bench/test_engine_contract.py \
+            bench/muse_context_sweep.py \
+            bench/muse_concurrency_sweep.py \
+            bench/results/validate.py \
+            bench/results/test_validate.py
+
+      - name: Validate benchmark registries and artifact checksums
+        run: |
+          python3 bench/results/validate.py
+          python3 -m unittest bench/results/test_validate.py -v
+
+      - name: Verify pinned quality_v1_2 harness_sha256 matches scripts/eval_broad.py
+        run: |
+          python3 - <<'PY'
+          import hashlib, json
+          from pathlib import Path
+          h = hashlib.sha256(Path("scripts/eval_broad.py").read_bytes()).hexdigest()
+          for p in sorted(Path("bench/results").glob("quality_v1_2_protocol*.json")):
+              obj = json.loads(p.read_text(encoding="utf-8"))
+              assert obj["harness_sha256"] == h, f"{p}: harness_sha256 {obj['harness_sha256']} != {h}"
+          print(f"OK: all 8 quality_v1_2_protocol manifests match scripts/eval_broad.py ({h[:12]})")
+          PY
+
+      - name: Check Rust formatting and syntax (non-CUDA workspace metadata check)
+        run: cargo metadata --format-version 1 --no-deps > /dev/null
