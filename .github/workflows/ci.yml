@@ -9,7 +9,7 @@ on:
 jobs:
   registry-and-harness:
     name: Registry, Protocol & Harness Checks
-    runs-on: ubuntu-latest
+    runs-on: 1c-4g
     steps:
       - uses: actions/checkout@v4
 
