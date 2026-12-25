@@ -277,7 +277,12 @@ struct MuseSampleRng {
 
 impl MuseSampleRng {
     fn new(seed: u64) -> Self {
-        let mut s = seed ^ 0x9e3779b97f4a7c15;
+        // SplitMix64: xorshift alone leaves the high bits of the first draw equal for all small seeds,
+        // so every one of them would pick the same first token.
+        let mut s = seed.wrapping_add(0x9e3779b97f4a7c15);
+        s = (s ^ (s >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+        s = (s ^ (s >> 27)).wrapping_mul(0x94d049bb133111eb);
+        s ^= s >> 31;
         if s == 0 {
             s = 0xdeadbeefcafebabe;
         }
@@ -2707,6 +2712,15 @@ mod tests {
     #[test]
     fn default_max_tokens_is_usable_4096() {
         assert_eq!(default_max_tokens(), 4096);
+    }
+
+    #[test]
+    fn small_seeds_give_independent_first_draws() {
+        let mut deciles = [0usize; 10];
+        for seed in 0..1000 {
+            deciles[(MuseSampleRng::new(seed).next_f64() * 10.0) as usize] += 1;
+        }
+        assert!(deciles.iter().all(|&n| (60..=140).contains(&n)), "first draws by decile: {deciles:?}");
     }
 
     #[test]
