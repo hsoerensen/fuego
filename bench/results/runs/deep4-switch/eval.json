@@ -1,22 +1,22 @@
 {
-  "label": "deep4-switch-final_4551-fire-v1",
+  "label": "deep4-switch-tel_7e8d-fire-v1",
   "model": "deepseek-v4.1-flash",
   "mode": "ds1214-tp4-switch-dspark",
   "scores": {
     "gpqa": [
-      32,
+      28,
       60
     ],
     "mmlu_pro": [
-      40,
+      38,
       60
     ],
     "ifeval": [
-      47,
+      48,
       60
     ],
     "livecodebench": [
-      20,
+      21,
       60
     ],
     "gsm8k": [
@@ -24,7 +24,7 @@
       40
     ],
     "humaneval": [
-      17,
+      18,
       20
     ]
   },
@@ -37,7 +37,7 @@
   "topology": "switch",
   "gsm8k_correct": 39,
   "gsm8k_total": 40,
-  "humaneval_pass": 17,
+  "humaneval_pass": 18,
   "humaneval_total": 20,
   "exact_match_ar": true,
   "parity_matched": 5,
@@ -46,5 +46,13 @@
     "protocol_sha256": "4348240469357cc5c931d14f881af06a4b3e6640c7cce7c7f09063c836c34ff0",
     "weights_revision": "1589ebaad349c28fa53ee02584ff0b48c1728522",
     "quantization": "FP8+MXFP4"
+  },
+  "reasoning_effort": "none",
+  "reasoning_usage": {
+    "requests": 240,
+    "reported": 240,
+    "nonzero": 0,
+    "total_tokens": 0,
+    "max_tokens": 0
   }
 }

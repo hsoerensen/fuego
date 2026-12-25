@@ -4,7 +4,7 @@
     "muse1": "ready",
     "muse2": "ready",
     "muse4": "ready",
-    "deep4-switch": "tuning",
+    "deep4-switch": "ready",
     "deep4-ring": "tuning"
   },
   "references": {
@@ -187,60 +187,60 @@
       "topology": "switch",
       "source": {
         "kind": "sse",
-        "sha256": "d129fa9033e148b040b7582c138709124203e7633cabaf61426e5ea6f664ffc9",
-        "revision": "45510756994960ec662d333601bf6f87a982733e",
+        "sha256": "2df39779cf06e42ccbf1aa1d8eccdb578533ef4a6e6fbcefefa3f1646b2572e3",
+        "revision": "7e8d7aae9c958ef7e1ac741ed99887ca000a3169",
         "artifact": "bench/results/runs/deep4-switch/speed.json",
-        "measured_at": "2026-12-25T09:07:26Z"
+        "measured_at": "2026-12-25T14:16:55Z"
       },
       "decode": {
-        "code_python": 111.63,
-        "code_rust": 108.14,
-        "chat_tech": 78.27,
-        "json_struct": 136.29,
-        "agentic_edit": 95.16
+        "code_python": 110.47,
+        "code_rust": 108.19,
+        "chat_tech": 78.28,
+        "json_struct": 136.33,
+        "agentic_edit": 95.17
       },
       "prefill": {
         "512": {
-          "tokens": 568,
-          "tps": 2082.9
+          "tokens": 570,
+          "tps": 2063.8
         },
         "1024": {
-          "tokens": 1097,
-          "tps": 3204.6
+          "tokens": 1099,
+          "tps": 3179.8
         },
         "2048": {
-          "tokens": 2153,
-          "tps": 4406.8
+          "tokens": 2155,
+          "tps": 4186.8
         },
         "4096": {
-          "tokens": 4265,
-          "tps": 5463.4
+          "tokens": 4267,
+          "tps": 5459.2
         }
       },
       "concurrency": {
         "1": {
-          "aggregate": 128.29,
-          "ttft_ms": 94.6
+          "aggregate": 124.09,
+          "ttft_ms": 94.4
         },
         "4": {
-          "aggregate": 128.9,
-          "ttft_ms": 158.0
+          "aggregate": 140.74,
+          "ttft_ms": 156.2
         },
         "8": {
-          "aggregate": 177.78,
-          "ttft_ms": 208.2
+          "aggregate": 185.29,
+          "ttft_ms": 209.6
         },
         "12": {
-          "aggregate": 214.96,
-          "ttft_ms": 235.0
+          "aggregate": 226.43,
+          "ttft_ms": 269.2
         },
         "16": {
-          "aggregate": 255.26,
-          "ttft_ms": 280.7
+          "aggregate": 246.45,
+          "ttft_ms": 328.5
         }
       },
-      "prefix_ms": 119.51,
-      "prefix_gain": 2.85
+      "prefix_ms": 117.02,
+      "prefix_gain": 2.86
     },
     "deep4-ring": {
       "model": "deep",
@@ -442,27 +442,27 @@
       "topology": "switch",
       "source": {
         "kind": "eval",
-        "sha256": "7759968c5d43f05657f49ea578a1590e4ea60d0124a3e5550b6b9f1233fb2ce4",
-        "revision": "45510756994960ec662d333601bf6f87a982733e",
+        "sha256": "bb4353561e15f4b4bbbecadeaf531d3c15c3d3071fcd488b49e5bc41a1310056",
+        "revision": "7e8d7aae9c958ef7e1ac741ed99887ca000a3169",
         "artifact": "bench/results/runs/deep4-switch/eval.json",
-        "measured_at": "2026-12-25T09:07:26Z"
+        "measured_at": "2026-12-25T14:16:55Z"
       },
       "exact_match_ar": true,
       "scores": {
         "gpqa": [
-          32,
+          28,
           60
         ],
         "mmlu_pro": [
-          40,
+          38,
           60
         ],
         "ifeval": [
-          47,
+          48,
           60
         ],
         "livecodebench": [
-          20,
+          21,
           60
         ],
         "gsm8k": [
@@ -470,7 +470,7 @@
           40
         ],
         "humaneval": [
-          17,
+          18,
           20
         ]
       },
@@ -502,9 +502,9 @@
     },
     "deep4-switch": {
       "artifact": "bench/results/runs/deep4-switch/concurrency_sweep.json",
-      "sha256": "790699848f0ba55335195a98e33c724e6e77396af9b9c63a94af37b6d050012d",
-      "revision": "45510756994960ec662d333601bf6f87a982733e",
-      "measured_at": "2026-12-25T09:07:26Z"
+      "sha256": "4ca4d7712db81cec0240ecd48ddbfa072878c194e98ef0e636bcc38d9b35f765",
+      "revision": "7e8d7aae9c958ef7e1ac741ed99887ca000a3169",
+      "measured_at": "2026-12-25T14:16:55Z"
     }
   }
 }
