@@ -187,60 +187,60 @@
       "topology": "switch",
       "source": {
         "kind": "sse",
-        "sha256": "1b493f45050a2a0f9dd741a5b1da411104cb1f5c9d0147d1012d4b1f73ff6f38",
-        "revision": "f7061e3102a9d11afcfda84c5521b453b0a96ea1",
+        "sha256": "2f875aff5b6e74b012bb48f7e01523ac42ea7099f2f4fc8a71bd294586886c1c",
+        "revision": "cc46a55d75d09b50f8d301fb275dc1820fe7e8f7",
         "artifact": "bench/results/runs/deep4-switch/speed.json",
-        "measured_at": "2026-12-25T15:18:12Z"
+        "measured_at": "2026-12-25T17:11:28Z"
       },
       "decode": {
-        "code_python": 112.16,
-        "code_rust": 108.31,
-        "chat_tech": 78.37,
-        "json_struct": 136.71,
-        "agentic_edit": 95.33
+        "code_python": 111.29,
+        "code_rust": 108.1,
+        "chat_tech": 78.21,
+        "json_struct": 136.37,
+        "agentic_edit": 95.16
       },
       "prefill": {
         "512": {
           "tokens": 565,
-          "tps": 2042.3
+          "tps": 2052.6
         },
         "1024": {
           "tokens": 1094,
-          "tps": 3165.4
+          "tps": 3154.5
         },
         "2048": {
           "tokens": 2150,
-          "tps": 4244.9
+          "tps": 3812.6
         },
         "4096": {
           "tokens": 4262,
-          "tps": 5446.1
+          "tps": 5147.7
         }
       },
       "concurrency": {
         "1": {
-          "aggregate": 119.61,
-          "ttft_ms": 93.1
+          "aggregate": 117.39,
+          "ttft_ms": 94.7
         },
         "4": {
-          "aggregate": 135.44,
-          "ttft_ms": 157.8
+          "aggregate": 139.53,
+          "ttft_ms": 213.8
         },
         "8": {
-          "aggregate": 176.61,
-          "ttft_ms": 208.9
+          "aggregate": 180.55,
+          "ttft_ms": 218.1
         },
         "12": {
-          "aggregate": 225.27,
-          "ttft_ms": 261.6
+          "aggregate": 228.08,
+          "ttft_ms": 251.7
         },
         "16": {
-          "aggregate": 249.42,
-          "ttft_ms": 303.8
+          "aggregate": 254.24,
+          "ttft_ms": 307.4
         }
       },
-      "prefix_ms": 115.44,
-      "prefix_gain": 2.95
+      "prefix_ms": 117.71,
+      "prefix_gain": 2.89
     },
     "deep4-ring": {
       "model": "deep",
@@ -442,40 +442,40 @@
       "topology": "switch",
       "source": {
         "kind": "eval",
-        "sha256": "a2048facba1d6c0ed363943faba46ae24b9a59c27cb75d52f289239a3aa2aa0b",
-        "revision": "f7061e3102a9d11afcfda84c5521b453b0a96ea1",
+        "sha256": "cb26ff522595db0290eafdb8782440cca136db3045303c3bb1e438125b7c0761",
+        "revision": "cc46a55d75d09b50f8d301fb275dc1820fe7e8f7",
         "artifact": "bench/results/runs/deep4-switch/eval.json",
-        "measured_at": "2026-12-25T15:18:12Z"
+        "measured_at": "2026-12-25T17:11:28Z"
       },
       "scores": {
         "gpqa": [
-          28,
+          42,
           60
         ],
         "mmlu_pro": [
-          37,
+          41,
           60
         ],
         "ifeval": [
-          47,
+          54,
           60
         ],
         "livecodebench": [
-          17,
+          27,
           60
         ],
         "gsm8k": [
-          40,
+          39,
           40
         ],
         "humaneval": [
-          17,
+          19,
           20
         ]
       },
       "exact_match_ar": true,
       "index_v1": {
-        "protocol_sha256": "4348240469357cc5c931d14f881af06a4b3e6640c7cce7c7f09063c836c34ff0",
+        "protocol_sha256": "cc9888bae8656d05a7fb06edb7f6562ee1ac6b213b2cb4d4cf789545545e11fc",
         "weights_revision": "1589ebaad349c28fa53ee02584ff0b48c1728522",
         "quantization": "FP8+MXFP4"
       }
@@ -502,9 +502,9 @@
     },
     "deep4-switch": {
       "artifact": "bench/results/runs/deep4-switch/concurrency_sweep.json",
-      "sha256": "2a3060e324e0d7b06ac2fbfafceac182d807bac1756b261823c0fc71cf8cf0a8",
-      "revision": "f7061e3102a9d11afcfda84c5521b453b0a96ea1",
-      "measured_at": "2026-12-25T15:18:12Z"
+      "sha256": "4c668a8739671d8862171560c836c8d57eb7d7cb045ba1065aa8c51287e1d88d",
+      "revision": "cc46a55d75d09b50f8d301fb275dc1820fe7e8f7",
+      "measured_at": "2026-12-25T17:11:28Z"
     }
   }
 }
