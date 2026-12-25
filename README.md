@@ -1,51 +1,138 @@
 # Fuego
 
-**From DGX Spark to Fuego.**
+**From DGX Spark to Fuego. You can't tame the Fuego.**
 
-Fuego is a Blackwell-native (`sm_121a`) LLM inference engine written in Rust and CUDA C++, purpose-built for single and multi-node NVIDIA DGX Spark (GB10) clusters.
+Fuego is an opinionated, Blackwell-native (`sm_121a`) LLM inference engine written in Rust and CUDA C++ exclusively for NVIDIA DGX Spark (GB10) clusters.
 
-## Highlights
+Most inference stacks hand you fifty knobs and leave you to guess which model, quantization, drafter, and transport actually work well together. Fuego takes the opposite stance: we benchmark the hardware, pick the best stack for your Spark count, and tell you what to run, with full proof published live at [enfuego.dev](https://enfuego.dev).
+
+- **You have 1 Spark:** run this.
+- **You have 2 Sparks:** run this.
+- **You have 4 Sparks:** run this.
+- **You have 8 Sparks:** coming next.
+
+Power users can still override flags, swap thinking levels, or dig into raw latency traces. Everyone else gets our best tested setup on the first command.
+
+## Pick Your Sparks
+
+Live Quality Score (FIRE) and Speed Score comparisons against frontier cloud models are published at [enfuego.dev](https://enfuego.dev).
+
+| Cluster | Recommended Setup | Notes |
+| --- | --- | --- |
+| **1 Spark** | `Muse-Glimmer-1.5-30B-NVFP4` + DFlash-2 (TP1) | Single-node desktop cluster, 36K verified context, lossless speculative decode |
+| **2 Sparks** | `Muse-Glimmer-1.5-30B-NVFP4` + DFlash-2 (TP2, 200GbE RoCEv2) | Faster solo replies and higher shared throughput over dual-rail RDMA |
+| **4 Sparks** | `Muse-Glimmer-1.5-30B-NVFP4` + DFlash-2 (TP4, Switch 1-Hop) | Fastest overall Muse setup; `DeepSeek-V4.1-Flash` (FP8+MXFP4 + DSpark) also supported on 4 Sparks |
+| **8 Sparks** | Coming next | Single-switch `TP = 8` lane in development |
+
+## Quick Start
+
+Build on a DGX Spark (CUDA 13.0 + Rust):
+
+```bash
+cargo build --release -p fuego
+cargo test -p fuego
+```
+
+### 1 Spark
+
+```bash
+./target/release/fuego serve \
+  --tp 1 \
+  --model-dir /path/to/muse-glimmer-1.5-nvfp4 \
+  --draft-dir /path/to/muse-glimmer-1.5-dflash2 \
+  --max-seq 36864 \
+  --http-bind 0.0.0.0:18080
+```
+
+### 2 Sparks (Dual-Rail 200GbE RoCEv2)
+
+```bash
+# Rank 0 (coordinator + HTTP API):
+./target/release/fuego serve \
+  --tp 2 \
+  --model-dir /path/to/muse-glimmer-1.5-nvfp4 \
+  --draft-dir /path/to/muse-glimmer-1.5-dflash2 \
+  --addr 10.0.0.11 --port 29500 \
+  --max-seq 36864 \
+  --http-bind 0.0.0.0:18080
+
+# Rank 1 (worker):
+./target/release/fuego tp2 \
+  --rank 1 \
+  --model-dir /path/to/muse-glimmer-1.5-nvfp4 \
+  --draft-dir /path/to/muse-glimmer-1.5-dflash2 \
+  --addr 10.0.0.11 --port 29500 \
+  --max-seq 36864
+```
+
+### 4 Sparks (Switch 1-Hop Direct)
+
+```bash
+export FUEGO_TP4_IPS="10.0.0.11,10.0.0.12,10.0.0.13,10.0.0.14"
+
+# Ranks 1..3 (workers):
+./target/release/fuego tp4 \
+  --rank 1 \
+  --model-dir /path/to/muse-glimmer-1.5-nvfp4 \
+  --draft-dir /path/to/muse-glimmer-1.5-dflash2 \
+  --max-seq 36864
+
+# Rank 0 (coordinator + HTTP API):
+./target/release/fuego serve \
+  --tp 4 \
+  --model-dir /path/to/muse-glimmer-1.5-nvfp4 \
+  --draft-dir /path/to/muse-glimmer-1.5-dflash2 \
+  --max-seq 36864 \
+  --http-bind 0.0.0.0:18080
+```
+
+### 4 Sparks (DeepSeek-V4.1-Flash, Switch 1-Hop Direct)
+
+```bash
+export FUEGO_TP4_IPS="10.0.0.11,10.0.0.12,10.0.0.13,10.0.0.14"
+
+# Ranks 0..3 (pass --http-bind only on rank 0):
+./target/release/fuego serve-ds1214 \
+  --model-dir /path/to/deepseek-v4.1-flash-tp4 \
+  --rank 0 --topo switch --max-seq 36864 \
+  --http-bind 0.0.0.0:18080
+```
+
+## Proof and Automated Tests
+
+Every number published on [enfuego.dev](https://enfuego.dev) is tied to a 40-character git revision and SHA-256 checksummed benchmark artifacts under `bench/results/`.
+
+Before trusting a build or publishing benchmark results, run the automated test suites:
+
+```bash
+# 1. Rust unit tests (streaming vs non-streaming parity, reasoning isolation, HTTP 400 overflow)
+cargo test -p fuego
+
+# 2. Benchmark registry and schema validator tests
+python3 -m unittest bench/results/test_validate.py -v
+python3 bench/results/validate.py
+
+# 3. Live HTTP/SSE contract suite against a running Fuego server
+python3 bench/test_engine_contract.py --url http://127.0.0.1:18080
+```
+
+The live contract suite checks `/health` and `/v1/models` capabilities, thinking-off zero leakage, byte-for-byte SSE vs non-streaming parity, thinking-on channel isolation (including mid-thought truncation), HTTP 400 `context_length_exceeded` rejection on oversized prompts, concurrent `c=4` batched correctness, and multi-turn prefix cache reuse.
+
+## Engine Architecture
 
 - **Blackwell `sm_121a` CUDA kernels (`fuego-kernels`):**
-  - Native NVFP4 1x16 GEMV for `T=1` decode at the GB10 memory-bandwidth ceiling
-  - Native Blackwell BF16 Tensor Core MMA (`m16n8k16`) for `T=2..32` speculative verification (exact `0.000` PyTorch logit parity)
-  - L2-tiled `FP8xFP8` cuBLASLt prefill (`150+ TFLOPS` per Spark)
-  - Blackwell BF16 Tensor-Core Flash-GQA prefill for both sliding-window BF16 and global NVFP4 KV cache
+  - Native NVFP4 1x16 GEMV for single-stream decode at the GB10 memory-bandwidth ceiling
+  - Native Blackwell BF16 Tensor Core MMA (`m16n8k16`) for speculative verification and sparse MLA attention
+  - L2-tiled `FP8xFP8` cuBLASLt prefill and GPU radix top-k sparse indexing
   - Single-pass `uint4` register-cached RMSNorm, fused post-norm + residual + TP reduction, and vectorized SwiGLU
-- **128k context in 624 MB KV cache (`fuego-model`):**
-  - Hybrid 4096-slot SWA ring buffer (BF16) + Global NVFP4 1x16 KV cache (3.5x smaller than BF16, 5/5 Needle-in-a-Haystack up to 120k tokens)
+- **Compact long-context KV cache (`fuego-model`):**
+  - Muse: hybrid 4096-slot BF16 SWA ring buffer + global NVFP4 1x16 KV cache
+  - DeepSeek-V4.1-Flash: compressed MLA + 256-slot sliding-window ring + GPU sparse top-512 indexer across 36K context
 - **Zero-NCCL dual-rail 200GbE RoCEv2 (`fuego-rdma`):**
-  - Direct libibverbs UMA RDMA with dual-rail striping, Switch 1-Hop Direct collectives (`TP = 1, 2, 4`), and `0%` GPU idle sleep on worker ranks
-- **Speculative decoding & agent scheduling (`fuego-spec` + `fuego`):**
-  - Lossless DFlash-2 block-diffusion speculative decoding (`EXACT_MATCH_AR=true`) and UniVer sampled tree verification
-  - SpecSched critical-path continuous batching, multi-turn prefix KV cache reuse, OpenAI-compatible SSE streaming (`/v1/chat/completions`, `/v1/completions`), and native tool-call parsing
-
-## Verified Benchmarks (Muse-Glimmer-1.5-30B-NVFP4 + DFlash-2 on Idle DGX Sparks)
-
-### Decode & Long-Context Prefill
-
-| Metric | 1 Spark (TP1) | 2 Sparks (TP2) | 4 Sparks (TP4) |
-|---|---:|---:|---:|
-| **Plain AR decode (`T=1`, no spec)** | 13.3 tok/s | 25.6 tok/s | 45.8 tok/s |
-| **DFlash-2 CLI coding (`EXACT_MATCH_AR=true`)** | 122.0 tok/s | 171.2 tok/s | 252.7 tok/s |
-| **HumanEval coding peak (20/20 pass@1)** | 122 tok/s | 171 tok/s | 297.1 tok/s |
-| **Prefill 4k tokens** | 1,526 tok/s | 1,944 tok/s | 1,981 tok/s |
-| **Prefill 29k / 37k tokens** | 1,359 tok/s (37k) | 2,152 tok/s (29k) | 2,182 tok/s (29k) |
-| **Prefill 87k / 120k tokens** | 960 tok/s (120k) | 1,811 tok/s (87k) | 1,959 tok/s (87k) |
-| **128k KV cache (1 stream)** | 624 MB | 312 MB / node | 312 MB / node |
-
-### Official GuideLLM 0.9.0 Standardized Benchmark (512 in / 256 out, SSE streaming, 0 errors)
-
-| Topology | C=1 TTFT (mdn) | C=1 ITL (mdn) | C=1 Out tok/s (sust / avg) | C=4 Out tok/s (sust / avg) | C=8 Out tok/s (sust / avg) |
-|---|---:|---:|---:|---:|---:|
-| **1 Spark (TP1)** | 382.9 ms | 10.7 ms | 81.2 / 87.0 | 92.5 / 107.3 | 97.2 / 135.1 |
-| **2 Sparks (TP2)** | 261.2 ms | 7.1 ms | 122.1 / 129.7 | 145.8 / 168.4 | 154.6 / 195.5 |
-| **4 Sparks (TP4)** | 245.9 ms | 5.4 ms | 154.1 / 164.7 | 194.6 / 225.2 | 202.5 / 284.8 |
-
-Quality verified on `Muse-Glimmer-1.5-30B-NVFP4`:
-- `0.000` PyTorch logit parity (`tok=13796, logit=17.674`)
-- `39/40` (`97.5%`) GSM8K and `20/20` (`100%`) HumanEval (`170.6 tok/s` sustained across all 60 problems on TP4)
-- `5/5` Needle-in-a-Haystack pass from 4k up to 120,015 tokens
+  - Direct `libibverbs` UMA RDMA with dual-rail striping, Switch 1-Hop Direct collectives (`TP = 1, 2, 4`), and zero GPU idle spin on worker ranks
+- **Speculative decoding, scheduling, and OpenAI API (`fuego-spec` + `fuego`):**
+  - Lossless DFlash-2 (Muse) and DSpark (DeepSeek) block-diffusion speculative decoding (`EXACT_MATCH_AR=true`)
+  - Continuous multi-user batching, multi-turn prefix KV cache reuse, channel-isolated SSE streaming (`reasoning_content` + `completion_tokens_details.reasoning_tokens`), and native tool-call parsing
 
 ## Workspace Layout
 
@@ -54,31 +141,5 @@ Quality verified on `Muse-Glimmer-1.5-30B-NVFP4`:
 - `crates/spec`: UniVer lossless tree verifier and SpecSched scheduler (`fuego-spec`)
 - `crates/model`: Safetensors loader, model runners, KV cache, and drafters (`fuego-model`)
 - `crates/engine`: `fuego` CLI, multi-rank TP coordinator, and OpenAI HTTP/SSE server (`fuego`)
-- `scripts/`: Evaluation and concurrency benchmark scripts
-
-## Quick Start
-
-```bash
-# Build & test on a DGX Spark (CUDA 13.0 + Rust)
-cargo build --release
-cargo test --release
-
-# Run 1-Spark OpenAI server (128k context)
-./target/release/fuego serve --tp 1 --max-seq 131072 --http 0.0.0.0:8080 \
-  --model /path/to/muse-glimmer-1.5-nvfp4 \
-  --draft /path/to/muse-glimmer-1.5-dflash2
-
-# Run 4-Spark TP4 over a 200GbE RoCEv2 switch
-export FUEGO_TP4_IPS="10.0.0.11,10.0.0.12,10.0.0.13,10.0.0.14"
-# On ranks 1..3:
-./target/release/fuego tp4 --rank 1 --max-seq 131072 --model ... --draft ...
-# On rank 0:
-./target/release/fuego serve --tp 4 --max-seq 131072 --http 0.0.0.0:8080 --model ... --draft ...
-```
-
-## Roadmap
-
-- Generalize `fuego-model` with pluggable `ModelArch` and `Drafter` traits while preserving static CUDA Graphs and Blackwell kernel specialization
-- Add **DeepSeek-V4.1-Flash-1214 (DS1214)** support: fused `sm_121a` MoE, MLA, and native MTP drafter on 4-Spark and 8-Spark switches
-- Quantize and TP-shard DFlash-2 to NVFP4 (cutting draft latency from ~14 ms to ~4 ms on TP4)
-- Expand Switch collectives to `TP = 8` for 8-Spark single-switch clusters
+- `bench/`: Context sweeps, concurrency sweeps, live HTTP/SSE contract tests, and checksummed `bench/results/`
+- `scripts/`: FIRE Score v1 and diagnostic evaluation harnesses

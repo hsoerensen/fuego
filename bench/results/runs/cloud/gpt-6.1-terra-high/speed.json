@@ -1,0 +1,80 @@
+{
+  "model_id": "gpt-6.1-terra",
+  "model_version": "gpt-6.1-terra",
+  "reasoning_effort": "high",
+  "access_path": "subscription-cli",
+  "tools_enabled": false,
+  "web_search_enabled": false,
+  "measured_at": "2026-12-25T14:43:26Z",
+  "output_budget": 256,
+  "sizes": {
+    "8192": {
+      "fresh": [
+        {
+          "prompt_id": "cloud_gpt-6.1-terra_high_ctx8192_r1",
+          "prompt_tokens": 8203,
+          "completion_tokens": 390,
+          "reasoning_tokens": 41,
+          "delivery": "buffered",
+          "token_source": "provider",
+          "total_ms": 9912.05,
+          "finish_reason": "stop"
+        },
+        {
+          "prompt_id": "cloud_gpt-6.1-terra_high_ctx8192_r2",
+          "prompt_tokens": 8203,
+          "completion_tokens": 372,
+          "reasoning_tokens": 0,
+          "delivery": "buffered",
+          "token_source": "provider",
+          "total_ms": 8745.98,
+          "finish_reason": "stop"
+        },
+        {
+          "prompt_id": "cloud_gpt-6.1-terra_high_ctx8192_r3",
+          "prompt_tokens": 8203,
+          "completion_tokens": 381,
+          "reasoning_tokens": 0,
+          "delivery": "buffered",
+          "token_source": "provider",
+          "total_ms": 8813.3,
+          "finish_reason": "stop"
+        }
+      ]
+    },
+    "32768": {
+      "fresh": [
+        {
+          "prompt_id": "cloud_gpt-6.1-terra_high_ctx32768_r1",
+          "prompt_tokens": 32779,
+          "completion_tokens": 358,
+          "reasoning_tokens": 0,
+          "delivery": "buffered",
+          "token_source": "provider",
+          "total_ms": 11857.62,
+          "finish_reason": "stop"
+        },
+        {
+          "prompt_id": "cloud_gpt-6.1-terra_high_ctx32768_r2",
+          "prompt_tokens": 32779,
+          "completion_tokens": 351,
+          "reasoning_tokens": 0,
+          "delivery": "buffered",
+          "token_source": "provider",
+          "total_ms": 9074.51,
+          "finish_reason": "stop"
+        },
+        {
+          "prompt_id": "cloud_gpt-6.1-terra_high_ctx32768_r3",
+          "prompt_tokens": 32779,
+          "completion_tokens": 386,
+          "reasoning_tokens": 48,
+          "delivery": "buffered",
+          "token_source": "provider",
+          "total_ms": 9846.67,
+          "finish_reason": "stop"
+        }
+      ]
+    }
+  }
+}

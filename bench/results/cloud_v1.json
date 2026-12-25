@@ -19,7 +19,7 @@
       "speed_sha256": "f3fe14a2ed55b5f1034f438edfdabb43525dbb74ac9532acffaa92cd90f22fc3"
     },
     "claude-fable-5-2-high": {
-      "status": "tuning",
+      "status": "ready",
       "provider": "Anthropic",
       "model_id": "claude-fable-5-2",
       "model_version": "claude-fable-5-2",
@@ -28,9 +28,10 @@
       "access_path": "subscription-cli",
       "tools_enabled": false,
       "web_search_enabled": false,
-      "measured_at": "2026-12-25T09:06:57Z",
+      "measured_at": "2026-12-25T14:43:17Z",
       "protocol_sha256": "6165754852a7e36f5569692630abaf32f2a6bbb91f86612b768c9d44efb1c411",
-      "eval_sha256": "f560f7b30167594a40e528af9256bff65d40469fa305ab583d8753680e77ce3e"
+      "eval_sha256": "f560f7b30167594a40e528af9256bff65d40469fa305ab583d8753680e77ce3e",
+      "speed_sha256": "903411a09aab27043b1294758bebaa83bad54725ba568f6dba4cdf679396984c"
     },
     "claude-fable-5-2-low": {
       "status": "ready",
@@ -125,7 +126,7 @@
       "speed_sha256": "8efd58cca5e4f27f2c589d5714a1628a4f11db35764d656e89564dfe6c857b38"
     },
     "claude-opus-5-6-high": {
-      "status": "tuning",
+      "status": "ready",
       "provider": "Anthropic",
       "model_id": "claude-opus-5-6",
       "model_version": "claude-opus-5-6",
@@ -134,9 +135,10 @@
       "access_path": "subscription-cli",
       "tools_enabled": false,
       "web_search_enabled": false,
-      "measured_at": "2026-12-25T07:18:19Z",
+      "measured_at": "2026-12-25T14:42:52Z",
       "protocol_sha256": "6165754852a7e36f5569692630abaf32f2a6bbb91f86612b768c9d44efb1c411",
-      "eval_sha256": "a64273d0054789cf6098ae18e18eb7fff653ea2f6b7d7cec0b4164ec7db6eade"
+      "eval_sha256": "a64273d0054789cf6098ae18e18eb7fff653ea2f6b7d7cec0b4164ec7db6eade",
+      "speed_sha256": "51c859e3446be4988bf733b62c0378f1d4996f539e670c325c575606602612b9"
     },
     "claude-opus-5-6-low": {
       "status": "ready",
@@ -185,7 +187,7 @@
       "speed_sha256": "eb4c33768405b710263829060fd06dab62edf9e43ad344f2cf383f4dd0ecc598"
     },
     "claude-sonnet-5-6-high": {
-      "status": "tuning",
+      "status": "ready",
       "provider": "Anthropic",
       "model_id": "claude-sonnet-5-6",
       "model_version": "claude-sonnet-5-6",
@@ -194,9 +196,10 @@
       "access_path": "subscription-cli",
       "tools_enabled": false,
       "web_search_enabled": false,
-      "measured_at": "2026-12-25T07:14:29Z",
+      "measured_at": "2026-12-25T14:43:53Z",
       "protocol_sha256": "6165754852a7e36f5569692630abaf32f2a6bbb91f86612b768c9d44efb1c411",
-      "eval_sha256": "c24986a133f5ba3d3801446e66180d49e09bcc45bffbcdbf41b77f38acdbc4ba"
+      "eval_sha256": "c24986a133f5ba3d3801446e66180d49e09bcc45bffbcdbf41b77f38acdbc4ba",
+      "speed_sha256": "c3b7a9878e8b2d23b6a01f16ae969a06d9515ed500754fd780041dea98a3242d"
     },
     "claude-sonnet-5-6-low": {
       "status": "ready",
@@ -229,7 +232,7 @@
       "speed_sha256": "17bad1c44e6ce97da928b860e77bf31e768304d4b93de7becf10d0fba60e1892"
     },
     "gpt-6-luna-high": {
-      "status": "tuning",
+      "status": "ready",
       "provider": "OpenAI",
       "model_id": "gpt-6-luna",
       "model_version": "gpt-6-luna",
@@ -238,9 +241,10 @@
       "access_path": "subscription-cli",
       "tools_enabled": false,
       "web_search_enabled": false,
-      "measured_at": "2026-12-25T07:31:53Z",
+      "measured_at": "2026-12-25T14:42:30Z",
       "protocol_sha256": "6165754852a7e36f5569692630abaf32f2a6bbb91f86612b768c9d44efb1c411",
-      "eval_sha256": "88d7aea5326e38fb68a8432510c507c49bcb0a2fb2c68918f6e6693a3609bfce"
+      "eval_sha256": "88d7aea5326e38fb68a8432510c507c49bcb0a2fb2c68918f6e6693a3609bfce",
+      "speed_sha256": "79af58eee7401ce46145d44a46c589b94da3f148a331008987ae067ad2b2e921"
     },
     "gpt-6-luna-low": {
       "status": "ready",
@@ -289,7 +293,7 @@
       "speed_sha256": "3b45fa225056c221dba3266e75044e4af03d6cce1d351ecbc9a6ef5d6107851a"
     },
     "gpt-6.1-terra-high": {
-      "status": "tuning",
+      "status": "ready",
       "provider": "OpenAI",
       "model_id": "gpt-6.1-terra",
       "model_version": "gpt-6.1-terra",
@@ -298,9 +302,10 @@
       "access_path": "subscription-cli",
       "tools_enabled": false,
       "web_search_enabled": false,
-      "measured_at": "2026-12-25T07:43:11Z",
+      "measured_at": "2026-12-25T14:43:26Z",
       "protocol_sha256": "6165754852a7e36f5569692630abaf32f2a6bbb91f86612b768c9d44efb1c411",
-      "eval_sha256": "cfd7bf4b1cc7f4f34a56c9d5d42ebac19f427f35eda6b034778e4c947677d37e"
+      "eval_sha256": "cfd7bf4b1cc7f4f34a56c9d5d42ebac19f427f35eda6b034778e4c947677d37e",
+      "speed_sha256": "937e820393684dbd936be0bea8f10ef685b887244f41c90f60ee0caeab82b7cb"
     },
     "gpt-6.1-terra-low": {
       "status": "ready",
@@ -334,7 +339,7 @@
       "speed_sha256": "be4948cdf1042c037a694c090bf0d5c3f92e0d51e4292cb193c00e0bd90d83df"
     },
     "gpt-6.2-sol-high": {
-      "status": "tuning",
+      "status": "ready",
       "provider": "OpenAI",
       "model_id": "gpt-6.2-sol",
       "model_version": "gpt-6.2-sol",
@@ -343,9 +348,10 @@
       "access_path": "subscription-cli",
       "tools_enabled": false,
       "web_search_enabled": false,
-      "measured_at": "2026-12-25T07:59:21Z",
+      "measured_at": "2026-12-25T14:44:29Z",
       "protocol_sha256": "6165754852a7e36f5569692630abaf32f2a6bbb91f86612b768c9d44efb1c411",
-      "eval_sha256": "254e78ac062d05d7e7c0fb719e09e6713abba3ccc737b7c43e836826b1c67162"
+      "eval_sha256": "254e78ac062d05d7e7c0fb719e09e6713abba3ccc737b7c43e836826b1c67162",
+      "speed_sha256": "f350f5b74c4a1d37dc18d3570e95ff7ae335a82d5a27d1d28b590aacf597dad9"
     },
     "gpt-6.2-sol-low": {
       "status": "ready",
@@ -364,7 +370,7 @@
       "speed_sha256": "7087074a87ca8ec58085322d3305edc12d49407e26ebe44e53939211a549c41e"
     },
     "gpt-6.2-sol-medium": {
-      "status": "tuning",
+      "status": "ready",
       "provider": "OpenAI",
       "model_id": "gpt-6.2-sol",
       "model_version": "gpt-6.2-sol",
@@ -373,9 +379,10 @@
       "access_path": "subscription-cli",
       "tools_enabled": false,
       "web_search_enabled": false,
-      "measured_at": "2026-12-25T07:08:05Z",
+      "measured_at": "2026-12-25T14:42:27Z",
       "protocol_sha256": "26b32742a16aa0431868d315b05b802cbc42e9a72a96f3860b59afb2ae13d40c",
-      "eval_sha256": "ca3b90e6ca9ab529a50e80ff03ef2024ecef401b6cd9d4feb222bab588337e88"
+      "eval_sha256": "ca3b90e6ca9ab529a50e80ff03ef2024ecef401b6cd9d4feb222bab588337e88",
+      "speed_sha256": "f0cd0b65e082a5574189d6b3fbfad78d39b0c995f5d69607b59d44a93abfeabb"
     },
     "gpt-6.2-sol-xhigh": {
       "status": "tuning",
