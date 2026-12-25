@@ -379,7 +379,12 @@ def validate_cloud(cloud_path: Path):
                 trials = sz_v.get("fresh")
                 req(isinstance(trials, list) and len(trials) == 3, f"cloud.{slug}.{sz_k}: expected 3 fresh trials")
                 deliveries = set()
+                seen_pids = set()
                 for tr in trials:
+                    pid = tr.get("prompt_id")
+                    req(isinstance(pid, str) and len(pid) > 0 and pid not in seen_pids,
+                        f"cloud.{slug}.{sz_k}: missing or duplicate prompt_id {pid!r}")
+                    seen_pids.add(pid)
                     ct = tr.get("completion_tokens")
                     deliv = tr.get("delivery")
                     req(deliv in {"streamed", "buffered"}, f"cloud.{slug}.{sz_k}: invalid delivery {deliv}")
