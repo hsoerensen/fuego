@@ -710,7 +710,7 @@ fn run_ds1214_worker_loop(
                         let mut tot_p = 0usize;
                         while !pending_batch.is_empty() && !free_slots.is_empty() {
                             let next_len = pending_batch[0].prompt_ids.len().max(1);
-                            if !admit_jobs.is_empty() && (next_len > 2048 || tot_p + next_len > max_t_chunk) {
+                            if !admit_jobs.is_empty() && (next_len > 256 || tot_p + next_len > max_t_chunk) {
                                 break;
                             }
                             let job = pending_batch.remove(0);
@@ -719,7 +719,7 @@ fn run_ds1214_worker_loop(
                             let plen = pids.len();
                             tot_p += plen;
                             admit_jobs.push((sid, job, pids));
-                            if plen > 2048 {
+                            if plen > 256 {
                                 break;
                             }
                         }
@@ -790,9 +790,9 @@ fn run_ds1214_worker_loop(
                         .map(|i| u32::from_le_bytes([pbytes[i * 4], pbytes[i * 4 + 1], pbytes[i * 4 + 2], pbytes[i * 4 + 3]]))
                         .collect();
 
-                    // Packed Batched Prefill (short <= 2K) OR Full-Speed SP4 Chunked Prefill (long > 2K, e.g. 8K!)
+                    // Packed Batched Prefill (short <= 256, zero window_kv ring collision) OR Full-Speed SP4 Chunked Prefill (> 256!)
                     let t_apf = Instant::now();
-                    let first_preds: Vec<(u32, f32)> = if n_admit == 1 && a_plens[0] > 2048 {
+                    let first_preds: Vec<(u32, f32)> = if n_admit == 1 && a_plens[0] > 256 {
                         let sid = a_sids[0];
                         slot_seqs[sid] = all_pids.clone();
                         std::mem::swap(&mut runner.kv_states, &mut slot_pool[sid].kv_states);
