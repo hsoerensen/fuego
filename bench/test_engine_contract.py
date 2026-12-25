@@ -9,6 +9,8 @@ Catches engine and telemetry bugs before trusting any benchmark run:
 5. Context overflow rejection: oversized prompts return HTTP 400 context_length_exceeded (no silent truncation).
 6. Loaded batched greedy correctness: concurrent c=4 outputs match solo greedy outputs token-for-token.
 7. Multi-turn prefix cache reuse and A/B/A isolation correctness.
+8. No reuse of a cached prefix whose KV has been overwritten, by other requests or by a longer chat.
+9. max_tokens=0 does not stop the server from answering later requests.
 """
 import argparse
 import json
@@ -301,8 +303,88 @@ def run_suite(url: str, skip_batch: bool = False):
         f"cached_prefix_tokens={cached_t} usage_cached_tokens={cached_u}",
     )
 
+    # 6b. Requests that finish during prefill (max_tokens=1) overwrite cached KV. A later request must not reuse it.
+    def ask(prompt: str, max_tokens: int):
+        return http_json(
+            url,
+            "/v1/chat/completions",
+            {
+                "model": model_id,
+                "messages": [{"role": "user", "content": prompt}],
+                "max_tokens": max_tokens,
+                "temperature": 0.0,
+                "reasoning_effort": "none",
+            },
+        )
+
+    colours = ["red", "blue", "green", "black", "white"]
+    inventory = (
+        "Inventory list. "
+        + " ".join(f"Item {i} is a {colours[i % 5]} box." for i in range(60))
+        + " What colour is item 7? Reply with only the colour."
+    )
+    cities = "Unrelated list. " + " ".join(f"City {i} has {i * 37 % 91} bridges." for i in range(70))
+    iso_statuses = []
+    iso_replies = []
+    burst = threading.Barrier(2)
+
+    def one_token(idx: int):
+        burst.wait(timeout=30)
+        iso_statuses.append(ask(f"{cities} Question {idx}: how many bridges has city 5?", 1)[0])
+
+    # Only a burst that the server batches exercises this, so try a few times.
+    for _ in range(3):
+        iso_statuses.append(ask(inventory, 16)[0])
+        burst_threads = [threading.Thread(target=one_token, args=(i,)) for i in range(2)]
+        for t in burst_threads:
+            t.start()
+        for t in burst_threads:
+            t.join()
+        st_iso, iso = ask(inventory, 16)
+        iso_statuses.append(st_iso)
+        iso_replies.append(((iso.get("choices") or [{}])[0].get("message") or {}).get("content") or "")
+    check(
+        "prefix_cache_not_stale_after_one_token_burst",
+        iso_statuses == [200] * 12 and all("green" in r.lower() for r in iso_replies),
+        f"statuses={iso_statuses} replies={iso_replies!r}",
+    )
+
+    # 6c. A long chat overwrites early positions in sliding-window KV. A short chat that shares only the
+    # template prefix must not reuse them, neither directly after it nor after a follow-up that reused part of it.
+    records = [f"Record {i}: pump {i * 7 % 97} runs at {i * 13 % 89} bar.\n" for i in range(380)]
+    long_chat = "Log.\n" + "".join(records) + "Say OK."
+    follow_up = "Log.\n" + "".join(records[:245]) + "Say OK."
+
+    def usage_of(resp: dict):
+        u = resp.get("usage") or {}
+        return u.get("prompt_tokens", 0), (u.get("prompt_tokens_details") or {}).get("cached_tokens", 0)
+
+    def short_reply():
+        st, resp = ask("Compute 17 * 23. Reply with only the integer.", 16)
+        return st, ((resp.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+
+    long_pt = usage_of(ask(long_chat, 4)[1])[0]
+    st_short, short_txt = short_reply()
+    check(
+        "short_chat_correct_after_long_chat",
+        long_pt > 4200 and st_short == 200 and "391" in short_txt,
+        f"status={st_short} long_prompt_tokens={long_pt} reply={short_txt!r}",
+    )
+    ask(long_chat, 4)
+    follow_cached = usage_of(ask(follow_up, 4)[1])[1]
+    st_short, short_txt = short_reply()
+    # Only Muse is known to reuse this much here; without the reuse the case is not reached.
+    check(
+        "short_chat_correct_after_shrinking_follow_up",
+        st_short == 200 and "391" in short_txt and (follow_cached > 3000 or "muse" not in model_id),
+        f"status={st_short} follow_up_cached_tokens={follow_cached} reply={short_txt!r}",
+    )
+
     # 7. Real-world usability: temperature + top_p sampling works BEYOND token 1 (forced identical prefix, distinct seeds diverge past prefix, identical seed repeats)
     samp_prompt = "Begin your reply with the exact words 'The old lighthouse stood' and continue with two imaginative sentences."
+    # Reusing a different number of cached tokens changes the logits slightly, which can change a sampled
+    # token. Send the prompt once first so that all three requests below reuse the same prefix.
+    ask(samp_prompt, 4)
     st_s1, samp1 = http_json(
         url,
         "/v1/chat/completions",
@@ -544,6 +626,18 @@ def run_suite(url: str, skip_batch: bool = False):
         lp_ok,
         f"status={st_lp} pt={lp_pt} n_lp={len(lp_vals)} mean_nll={mean_nll:.3f}",
     )
+
+    # 11. max_tokens=0 must not take the engine down. Last, because a server that fails it answers nothing afterwards.
+    zero_results = []
+    for zero_path, zero_body in (
+        ("/v1/completions", {"model": model_id, "prompt": "hello", "max_tokens": 0}),
+        ("/v1/chat/completions", {"model": model_id, "messages": [{"role": "user", "content": "Say hi."}], "max_tokens": 8, "reasoning_effort": "none"}),
+    ):
+        try:
+            zero_results.append(http_json(url, zero_path, zero_body, timeout=30)[0])
+        except OSError as exc:
+            zero_results.append(repr(exc))
+    check("max_tokens_zero_keeps_serving", zero_results[0] in (200, 400) and zero_results[1] == 200, f"zero, next={zero_results}")
 
     print(f"\nCONTRACT CHECKS: {len(ran) - len(failures)}/{len(ran)} passed", flush=True)
     if failures:
