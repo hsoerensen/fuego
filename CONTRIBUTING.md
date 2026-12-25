@@ -24,9 +24,9 @@ python3 -m unittest bench/results/test_validate.py -v
 ### Pull Request Process (External Contributors)
 
 1. Fork `swenor-consulting/fuego` and open a PR against `main`.
-2. Confirm the public GitHub Actions check (`Registry, Protocol & Harness Checks`) passes green.
-3. For any Rust or CUDA change, run `./scripts/ci_spark.sh --url http://127.0.0.1:18080` on your DGX Spark (covers `cargo test -p fuego -p fuego-model` plus the 13-check live contract suite) and paste the summary in your PR description.
-4. Maintainer review and merge to `main` follows the repo's review and Muster CI gate.
+2. Confirm the public GitHub Actions check (`Registry, Protocol & Harness Checks` on `ubuntu-latest`) passes green.
+3. For any Rust, CUDA, or server change, run `./scripts/ci_spark.sh --url http://127.0.0.1:18080` against your clean PR commit on your own DGX Spark (add `--sparkmodelbench` for kernel, sampling, or serving changes) and paste the generated **Spark CI Proof** block into the PR description.
+4. Once your Spark proof and public CI are green, the maintainer confirms on their Sparks and merges to `main` through the Muster CI gate.
 
 ### 2. Rust Unit Tests & Release Build (on DGX Spark)
 
