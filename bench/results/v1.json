@@ -239,8 +239,8 @@
           "ttft_ms": 303.8
         }
       },
-      "prefix_ms": 115.4,
-      "prefix_gain": 3.0
+      "prefix_ms": 115.44,
+      "prefix_gain": 2.95
     },
     "deep4-ring": {
       "model": "deep",
