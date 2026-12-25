@@ -1,15 +1,15 @@
 {
-  "label": "deep4-switch-v11-off",
+  "label": "deep4-switch-v12-off",
   "model": "deepseek-v4.1-flash",
   "mode": "ds1214-tp4-switch-dspark",
   "reasoning_effort": "none",
   "scores": {
     "gpqa": [
-      42,
+      45,
       60
     ],
     "mmlu_pro": [
-      41,
+      40,
       60
     ],
     "ifeval": [
@@ -17,7 +17,7 @@
       60
     ],
     "livecodebench": [
-      27,
+      26,
       60
     ],
     "gsm8k": [
@@ -25,15 +25,15 @@
       40
     ],
     "humaneval": [
-      19,
+      18,
       20
     ]
   },
   "truncated_count": {
-    "gpqa": 5,
-    "mmlu_pro": 3,
+    "gpqa": 2,
+    "mmlu_pro": 1,
     "ifeval": 3,
-    "livecodebench": 26
+    "livecodebench": 29
   },
   "reasoning_usage": {
     "requests": 240,
@@ -46,7 +46,7 @@
     "requests": 240,
     "reported": 240,
     "input_tokens": 57793,
-    "output_tokens": 249683,
+    "output_tokens": 239743,
     "max_input_tokens": 1215
   },
   "task_ids_sha256": {
@@ -55,17 +55,32 @@
     "ifeval": "46c84837737bdd42ffb8de169f464dff8e5a1e9db10e1899430a1709eeabd613",
     "livecodebench": "3dad33ce830fb3944414d6bb65c09feaf54632002760db05a06e0776153ac651"
   },
-  "protocol_sha256": "cc9888bae8656d05a7fb06edb7f6562ee1ac6b213b2cb4d4cf789545545e11fc",
+  "solve_time": {
+    "clock": "http_submit_to_body",
+    "requests": 240,
+    "reported": 240,
+    "total_ms": 2321013.401,
+    "mean_ms": 9670.889,
+    "median_ms": 3790.528,
+    "p90_ms": 33432.753,
+    "by_suite_mean_ms": {
+      "gpqa": 7292.855,
+      "mmlu_pro": 4181.93,
+      "ifeval": 6942.808,
+      "livecodebench": 20265.963
+    }
+  },
+  "protocol_sha256": "9cef634b07790ac12a8881b62a735bc65f0c1585a7d1aeb4e10bf4d4503621b2",
   "topology": "switch",
   "gsm8k_correct": 39,
   "gsm8k_total": 40,
-  "humaneval_pass": 19,
+  "humaneval_pass": 18,
   "humaneval_total": 20,
   "exact_match_ar": true,
   "parity_matched": 5,
   "parity_total": 5,
   "index_v1": {
-    "protocol_sha256": "cc9888bae8656d05a7fb06edb7f6562ee1ac6b213b2cb4d4cf789545545e11fc",
+    "protocol_sha256": "9cef634b07790ac12a8881b62a735bc65f0c1585a7d1aeb4e10bf4d4503621b2",
     "weights_revision": "1589ebaad349c28fa53ee02584ff0b48c1728522",
     "quantization": "FP8+MXFP4"
   }
