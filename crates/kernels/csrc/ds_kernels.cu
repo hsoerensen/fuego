@@ -3317,6 +3317,43 @@ __global__ void __launch_bounds__(256) ds_indexer_score_kernel(
     if (lane == 0) scores_out[(size_t)t * cmp_len + j] = total;
 }
 
+// Single-pass K_idx reuse indexer scorer for small T <= 16 (solo decode/verify):
+// Loads K_idx[j, 0..127] ONCE per warp and scores all T queries directly into BF16!
+__global__ void __launch_bounds__(256) ds_indexer_score_smallt_bf16_kernel(
+    const __nv_bfloat16* __restrict__ Q_idx,
+    const __nv_bfloat16* __restrict__ K_idx,
+    const float* __restrict__ weights,
+    __nv_bfloat16* __restrict__ scores_bf16,
+    int T, int n_heads, int cmp_len
+) {
+    int warp_id = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int j = blockIdx.x * 8 + warp_id;
+    if (j >= cmp_len) return;
+
+    const __nv_bfloat162* k2 = reinterpret_cast<const __nv_bfloat162*>(K_idx + (size_t)j * 128);
+    float2 k0 = __bfloat1622float2(__ldg(&k2[lane * 2]));
+    float2 k1 = __bfloat1622float2(__ldg(&k2[lane * 2 + 1]));
+
+    for (int t = 0; t < T; ++t) {
+        float total = 0.0f;
+        const __nv_bfloat162* q_base = reinterpret_cast<const __nv_bfloat162*>(Q_idx + (size_t)t * n_heads * 128);
+        const float* w_row = weights + (size_t)t * n_heads;
+        for (int h = 0; h < n_heads; ++h) {
+            const __nv_bfloat162* q2 = q_base + (size_t)h * 64;
+            float2 q0 = __bfloat1622float2(__ldg(&q2[lane * 2]));
+            float2 q1 = __bfloat1622float2(__ldg(&q2[lane * 2 + 1]));
+            float dot = fmaf(q0.x, k0.x, fmaf(q0.y, k0.y, fmaf(q1.x, k1.x, q1.y * k1.y)));
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) dot += __shfl_down_sync(0xFFFFFFFFu, dot, off);
+            if (lane == 0 && dot > 0.0f) {
+                total = fmaf(dot, w_row[h], total);
+            }
+        }
+        if (lane == 0) scores_bf16[(size_t)t * cmp_len + j] = __float2bfloat16(total);
+    }
+}
+
 // Exact greedy argmax over FP32 logits [V] -> (best_id, best_val)
 __global__ void __launch_bounds__(256) ds_argmax_f32_kernel(
     const float* __restrict__ logits, int V, int32_t* __restrict__ out_id, float* __restrict__ out_val
@@ -5561,13 +5598,15 @@ __device__ __forceinline__ uint16_t ds_bf16_to_sortable_u16(uint16_t bits) {
 __device__ __forceinline__ void ds_fill_win_row(
     int32_t* out_row, int qi, int start_pos, int T, int win, int win_kv_slots, int win_topk, int tid, int bdim
 ) {
-    if (start_pos == 0 && win_kv_slots != (win << 1)) {
-        int q_pos = start_pos + qi;
-        int base = q_pos - win + 1;
+    if (start_pos == 0 ? (win_kv_slots != (win << 1)) : (win_kv_slots > (win << 1))) {
+        int local_q = (start_pos == 0 || start_pos + T == win_kv_slots)
+            ? (start_pos + qi)
+            : ((win_kv_slots - T) + qi);
+        int base = local_q - win + 1;
         if (base < 0) base = 0;
         for (int j = tid; j < win_topk; j += bdim) {
             int pos = base + j;
-            out_row[j] = (pos <= q_pos) ? pos : -1;
+            out_row[j] = (pos <= local_q) ? pos : -1;
         }
     } else {
         int q_pos = start_pos + qi;
@@ -7630,6 +7669,18 @@ void fuego_launch_ds_indexer_score(
     );
 }
 
+void fuego_launch_ds_indexer_score_smallt_bf16(
+    const void* Q_idx, const void* K_idx, const float* weights, void* scores_bf16,
+    int T, int n_heads, int cmp_len, cudaStream_t stream
+) {
+    if (T <= 0 || cmp_len <= 0) return;
+    ds_indexer_score_smallt_bf16_kernel<<<(cmp_len + 7) / 8, 256, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(Q_idx),
+        reinterpret_cast<const __nv_bfloat16*>(K_idx),
+        weights, reinterpret_cast<__nv_bfloat16*>(scores_bf16), T, n_heads, cmp_len
+    );
+}
+
 void fuego_launch_ds_argmax_f32(
     const float* logits, int V, int32_t* out_id, float* out_val, cudaStream_t stream
 ) {
@@ -9170,6 +9221,277 @@ int fuego_launch_ds_fp8_wnat_shared_mlp_accum_smallt(
         off += tc;
     }
     return 1;
+}
+
+__global__ void __launch_bounds__(128) ds_fill_chunk_win_only_kernel(
+    int32_t* __restrict__ out_topk, int T, int win_prefix, int win
+) {
+    int qi = blockIdx.x;
+    if (qi >= T) return;
+    int local_q = win_prefix + qi;
+    int base = local_q - win + 1;
+    if (base < 0) base = 0;
+    int32_t* row = out_topk + (size_t)qi * win;
+    for (int j = threadIdx.x; j < win; j += blockDim.x) {
+        int p = base + j;
+        row[j] = (p <= local_q) ? p : -1;
+    }
+}
+
+__global__ void __launch_bounds__(128) ds_copy_win_ring_prefix_kernel(
+    const __nv_bfloat16* __restrict__ win_ring_kv,
+    __nv_bfloat16* __restrict__ dst_kv_ext,
+    int start_pos, int win_prefix, int win_ring_slots, int head_dim
+) {
+    int r = blockIdx.x;
+    if (r >= win_prefix) return;
+    int src_pos = start_pos - win_prefix + r;
+    int ring_idx = src_pos % win_ring_slots;
+    int n8 = head_dim >> 3;
+    const uint4* src = reinterpret_cast<const uint4*>(win_ring_kv + (size_t)ring_idx * head_dim);
+    uint4* dst = reinterpret_cast<uint4*>(dst_kv_ext + (size_t)r * head_dim);
+    for (int vi = threadIdx.x; vi < n8; vi += blockDim.x) {
+        dst[vi] = __ldg(&src[vi]);
+    }
+}
+
+void fuego_launch_ds_fill_chunk_win_only(
+    int32_t* out_topk, int T, int win_prefix, int win, cudaStream_t stream
+) {
+    if (T <= 0 || win <= 0) return;
+    ds_fill_chunk_win_only_kernel<<<T, 128, 0, stream>>>(out_topk, T, win_prefix, win);
+}
+
+// Exact 2-Pass GPU BF16 Radix Top-K with Layer-20 Block Candidate Pre-Filtering (supports cmp_len <= 40960 -> 32K+!).
+// cand_mode: 0 = no candidate filter, 1 = is_cand_src (write cand_mask_u32), 2 = uses_cand (filter by cand_mask_u32).
+__global__ void __launch_bounds__(256) ds_indexer_cand_and_topk_u16_kernel(
+    const __nv_bfloat16* __restrict__ scores_bf16,
+    uint32_t* __restrict__ cand_mask_u32,
+    uint16_t* __restrict__ out_u16,
+    int start_pos, int T, int compress_ratio, int cmp_len, int cmp_topk_len,
+    int cand_mode, int cand_topk_blocks, int cand_words
+) {
+    int qi = blockIdx.x;
+    if (qi >= T) return;
+    int tid = threadIdx.x;
+    uint16_t* dst = out_u16 + (size_t)qi * cmp_topk_len;
+    int clen = (start_pos + qi + 1) / compress_ratio;
+    if (clen > cmp_len) clen = cmp_len;
+    if (clen <= cmp_topk_len) {
+        if (cand_mode == 1 && cand_mask_u32) {
+            uint32_t* my_mask = cand_mask_u32 + (size_t)qi * cand_words;
+            for (int w = tid; w < cand_words; w += 256) my_mask[w] = 0xFFFFFFFFu;
+        }
+        for (int k = tid; k < cmp_topk_len; k += 256) {
+            dst[k] = (k < clen) ? (uint16_t)k : 0xFFFFu;
+        }
+        return;
+    }
+
+    const uint16_t* row_u16 = reinterpret_cast<const uint16_t*>(scores_bf16 + (size_t)qi * cmp_len);
+    uint32_t* my_mask = (cand_mask_u32 && cand_words > 0) ? (cand_mask_u32 + (size_t)qi * cand_words) : nullptr;
+
+    __shared__ uint32_t s_hist[256];
+    __shared__ uint32_t s_meta[4];
+    __shared__ union {
+        struct {
+            uint16_t blk_sc[5120]; // up to 40960 / 8 = 5120 blocks (10 KB)
+        } c1;
+        struct {
+            uint32_t keep[1280];   // up to 40960 positions = 1280 u32 words (5 KB)
+            int32_t  woff[1280];   // 5 KB
+        } c2;
+    } sm;
+
+    // Step 1 (Layer 20): Compute top-cand_topk_blocks blocks of 8 positions -> write 1-bit-per-block cand_mask_u32
+    if (cand_mode == 1 && my_mask) {
+        int n_blks = (clen + 7) >> 3;
+        for (int w = tid; w < cand_words; w += 256) my_mask[w] = 0u;
+        if (n_blks <= cand_topk_blocks) {
+            for (int b = tid; b < n_blks; b += 256) {
+                atomicOr(&my_mask[b >> 5], 1u << (b & 31));
+            }
+            __syncthreads();
+        } else {
+            for (int b = tid; b < n_blks; b += 256) {
+                int s0 = b << 3;
+                int s1 = s0 + 8;
+                if (s1 > clen) s1 = clen;
+                uint16_t mx = 0u;
+                for (int j = s0; j < s1; ++j) {
+                    uint16_t key = ds_bf16_to_sortable_u16(__ldg(&row_u16[j]));
+                    if (key > mx) mx = key;
+                }
+                if (b == n_blks - 1) mx = 0xFFFFu; // Last causal block always kept (+inf)
+                sm.c1.blk_sc[b] = mx;
+            }
+            __syncthreads();
+
+            s_hist[tid] = 0;
+            __syncthreads();
+            for (int b = tid; b < n_blks; b += 256) {
+                atomicAdd(&s_hist[sm.c1.blk_sc[b] >> 8], 1u);
+            }
+            __syncthreads();
+            if (tid == 0) {
+                uint32_t acc = 0; int cut_hi = 0;
+                for (int bin = 255; bin >= 0; --bin) {
+                    if (acc + s_hist[bin] >= (uint32_t)cand_topk_blocks) { cut_hi = bin; break; }
+                    acc += s_hist[bin];
+                }
+                s_meta[0] = (uint32_t)cut_hi;
+                s_meta[3] = acc;
+            }
+            __syncthreads();
+
+            uint32_t cut_hi = s_meta[0];
+            s_hist[tid] = 0;
+            __syncthreads();
+            for (int b = tid; b < n_blks; b += 256) {
+                uint16_t key = sm.c1.blk_sc[b];
+                if ((uint32_t)(key >> 8) == cut_hi) atomicAdd(&s_hist[key & 0xFFu], 1u);
+            }
+            __syncthreads();
+            if (tid == 0) {
+                uint32_t acc = s_meta[3]; int cut_lo = 0;
+                for (int bin = 255; bin >= 0; --bin) {
+                    if (acc + s_hist[bin] >= (uint32_t)cand_topk_blocks) { cut_lo = bin; break; }
+                    acc += s_hist[bin];
+                }
+                s_meta[1] = (cut_hi << 8) | (uint32_t)cut_lo;
+                s_meta[2] = (uint32_t)cand_topk_blocks - acc;
+            }
+            __syncthreads();
+
+            uint16_t bthresh = (uint16_t)s_meta[1];
+            for (int b = tid; b < n_blks; b += 256) {
+                if (sm.c1.blk_sc[b] > bthresh) {
+                    atomicOr(&my_mask[b >> 5], 1u << (b & 31));
+                }
+            }
+            __syncthreads();
+            if (tid == 0) {
+                uint32_t ties = s_meta[2];
+                for (int b = 0; b < n_blks && ties > 0; ++b) {
+                    if (sm.c1.blk_sc[b] == bthresh) {
+                        my_mask[b >> 5] |= (1u << (b & 31));
+                        ties--;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    // Step 2: Exact 2-Pass BF16 Radix Top-K over allowed positions (cand_mode == 2 filters by my_mask!)
+    bool filter = (cand_mode == 2 && my_mask != nullptr);
+    s_hist[tid] = 0;
+    __syncthreads();
+    for (int j = tid; j < clen; j += 256) {
+        if (filter && (((my_mask[j >> 8] >> ((j >> 3) & 31)) & 1u) == 0u)) continue;
+        uint16_t key = ds_bf16_to_sortable_u16(__ldg(&row_u16[j]));
+        atomicAdd(&s_hist[key >> 8], 1u);
+    }
+    __syncthreads();
+    if (tid == 0) {
+        uint32_t acc = 0; int cut_hi = 0;
+        for (int b = 255; b >= 0; --b) {
+            if (acc + s_hist[b] >= (uint32_t)cmp_topk_len) { cut_hi = b; break; }
+            acc += s_hist[b];
+        }
+        s_meta[0] = (uint32_t)cut_hi;
+        s_meta[3] = acc;
+    }
+    __syncthreads();
+
+    uint32_t cut_hi = s_meta[0];
+    s_hist[tid] = 0;
+    __syncthreads();
+    for (int j = tid; j < clen; j += 256) {
+        if (filter && (((my_mask[j >> 8] >> ((j >> 3) & 31)) & 1u) == 0u)) continue;
+        uint16_t key = ds_bf16_to_sortable_u16(__ldg(&row_u16[j]));
+        if ((uint32_t)(key >> 8) == cut_hi) atomicAdd(&s_hist[key & 0xFFu], 1u);
+    }
+    __syncthreads();
+    if (tid == 0) {
+        uint32_t acc = s_meta[3]; int cut_lo = 0;
+        for (int b = 255; b >= 0; --b) {
+            if (acc + s_hist[b] >= (uint32_t)cmp_topk_len) { cut_lo = b; break; }
+            acc += s_hist[b];
+        }
+        s_meta[1] = (cut_hi << 8) | (uint32_t)cut_lo;
+        s_meta[2] = (uint32_t)cmp_topk_len - acc;
+    }
+    __syncthreads();
+
+    uint16_t thresh = (uint16_t)s_meta[1];
+    int n_words = (clen + 31) >> 5;
+    for (int w = tid; w < n_words; w += 256) sm.c2.keep[w] = 0u;
+    __syncthreads();
+
+    for (int j = tid; j < clen; j += 256) {
+        if (filter && (((my_mask[j >> 8] >> ((j >> 3) & 31)) & 1u) == 0u)) continue;
+        uint16_t key = ds_bf16_to_sortable_u16(__ldg(&row_u16[j]));
+        if (key > thresh) atomicOr(&sm.c2.keep[j >> 5], 1u << (j & 31));
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        uint32_t ties = s_meta[2];
+        if (ties > 0) {
+            for (int j = 0; j < clen && ties > 0; ++j) {
+                if (filter && (((my_mask[j >> 8] >> ((j >> 3) & 31)) & 1u) == 0u)) continue;
+                uint16_t key = ds_bf16_to_sortable_u16(__ldg(&row_u16[j]));
+                if (key == thresh) {
+                    sm.c2.keep[j >> 5] |= (1u << (j & 31));
+                    ties--;
+                }
+            }
+        }
+        int off = 0;
+        for (int w = 0; w < n_words; ++w) {
+            sm.c2.woff[w] = off;
+            off += __popc(sm.c2.keep[w]);
+        }
+    }
+    __syncthreads();
+
+    for (int w = tid; w < n_words; w += 256) {
+        uint32_t mask = sm.c2.keep[w];
+        int base_out = sm.c2.woff[w];
+        while (mask) {
+            int b = __ffs(mask) - 1;
+            mask &= (mask - 1u);
+            if (base_out < cmp_topk_len) dst[base_out++] = (uint16_t)((w << 5) + b);
+        }
+    }
+}
+
+void fuego_launch_ds_indexer_cand_and_topk_u16(
+    const void* scores_bf16, uint32_t* cand_mask_u32, void* out_u16,
+    int start_pos, int T, int compress_ratio, int cmp_len, int cmp_topk_len,
+    int cand_mode, int cand_topk_blocks, int cand_words, cudaStream_t stream
+) {
+    if (T <= 0 || cmp_topk_len <= 0) return;
+    ds_indexer_cand_and_topk_u16_kernel<<<T, 256, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(scores_bf16),
+        cand_mask_u32,
+        reinterpret_cast<uint16_t*>(out_u16),
+        start_pos, T, compress_ratio, cmp_len, cmp_topk_len,
+        cand_mode, cand_topk_blocks, cand_words
+    );
+}
+
+void fuego_launch_ds_copy_win_ring_prefix(
+    const void* win_ring_kv, void* dst_kv_ext,
+    int start_pos, int win_prefix, int win_ring_slots, int head_dim, cudaStream_t stream
+) {
+    if (win_prefix <= 0) return;
+    ds_copy_win_ring_prefix_kernel<<<win_prefix, 128, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(win_ring_kv),
+        reinterpret_cast<__nv_bfloat16*>(dst_kv_ext),
+        start_pos, win_prefix, win_ring_slots, head_dim
+    );
 }
 
 } // extern "C"

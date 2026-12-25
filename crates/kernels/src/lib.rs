@@ -326,6 +326,10 @@ extern "C" {
         q_idx: *const c_void, k_idx: *const c_void, weights: *const f32, scores_out: *mut f32,
         t: i32, n_heads: i32, cmp_len: i32, stream: CudaStream,
     );
+    pub fn fuego_launch_ds_indexer_score_smallt_bf16(
+        q_idx: *const c_void, k_idx: *const c_void, weights: *const f32, scores_bf16: *mut c_void,
+        t: i32, n_heads: i32, cmp_len: i32, stream: CudaStream,
+    );
     pub fn fuego_launch_ds_f32_to_bf16(
         src: *const f32, dst: *mut c_void, total: i32, stream: CudaStream,
     );
@@ -507,8 +511,38 @@ extern "C" {
     pub fn fuego_launch_ds_sparse_mla_attn_varlen(
         q: *const c_void, win_ptrs_dev: *const *const c_void, cmp_ptrs_dev: *const *const c_void,
         attn_sink: *const f32, cos_tab: *const f32, sin_tab: *const f32,
-        slot_of_tok: *const i32, pos_of_tok: *const i32, out: *mut c_void,
-        t: i32, n_heads: i32, win: i32, compress_ratio: i32, rope_dim: i32, softmax_scale: f32, stream: CudaStream,
+        slot_of_tok: *const i32, pos_of_tok: *const i32,
+        cmp_topk_idxs: *const i32, out: *mut c_void,
+        t: i32, n_heads: i32, win: i32, compress_ratio: i32, cmp_topk_len: i32, rope_dim: i32, softmax_scale: f32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_fill_varlen_latent_pos(
+        pos_of_tok: *const i32, latent_pos_out: *mut i32, t: i32, compress_ratio: i32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_varlen_scatter_idx_k(
+        idx_k_tmp: *const c_void, idx_k_ptrs_dev: *const *mut c_void,
+        slot_of_tok: *const i32, pos_of_tok: *const i32,
+        t: i32, compress_ratio: i32, ihd: i32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_indexer_score_varlen_bf16(
+        q_idx: *const c_void, idx_k_ptrs_dev: *const *const c_void, weights: *const f32,
+        slot_of_tok: *const i32, pos_of_tok: *const i32, scores_bf16: *mut c_void,
+        t: i32, n_heads: i32, compress_ratio: i32, max_cmp_len: i32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_indexer_topk_varlen_gpu(
+        scores_bf16: *const c_void, pos_of_tok: *const i32, out_cmp_topk: *mut i32,
+        t: i32, compress_ratio: i32, max_cmp_len: i32, cmp_topk_len: i32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_fill_chunk_win_only(
+        out_topk: *mut i32, t: i32, win_prefix: i32, win: i32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_copy_win_ring_prefix(
+        win_ring_kv: *const c_void, dst_kv_ext: *mut c_void,
+        start_pos: i32, win_prefix: i32, win_ring_slots: i32, head_dim: i32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_indexer_cand_and_topk_u16(
+        scores_bf16: *const c_void, cand_mask_u32: *mut u32, out_u16: *mut c_void,
+        start_pos: i32, t: i32, compress_ratio: i32, cmp_len: i32, cmp_topk_len: i32,
+        cand_mode: i32, cand_topk_blocks: i32, cand_words: i32, stream: CudaStream,
     );
     pub fn fuego_launch_ds_dspark_mla_batched(
         q: *const c_void, win_ptrs_dev: *const *const c_void, kv_cur: *const c_void,
@@ -678,6 +712,14 @@ extern "C" {
         out_bf16: *mut c_void,
         t_total: i32, t_contig: i32, win: i32, compress_ratio: i32, cmp_len: i32, total_topk_tail: i32,
         rope_dim: i32, softmax_scale: f32, reuse_kv_cmp: i32, t_out_end: i32, stream: CudaStream,
+    ) -> i32;
+    pub fn fuego_launch_ds_mla_prefill_hybrid_fp8_lt_chunked(
+        q_bf16: *const c_void, kv_win_bf16: *const c_void, kv_cmp_bf16: *const c_void,
+        attn_sink: *const f32, topk_tail_idxs: *const i32,
+        cos_tab: *const f32, sin_tab: *const f32, pos_ids: *const i32,
+        out_bf16: *mut c_void,
+        t_total: i32, t_contig: i32, win: i32, compress_ratio: i32, cmp_len: i32, total_topk_tail: i32,
+        rope_dim: i32, softmax_scale: f32, prequant_wo_a: i32, reuse_kv_cmp: i32, t_out_end: i32, win_kv_rows: i32, stream: CudaStream,
     ) -> i32;
     pub fn fuego_launch_ds_mla_prefill_tail_range_prequant(
         q_bf16: *const c_void, attn_sink: *const f32, topk_tail_idxs: *const i32,
@@ -850,7 +892,7 @@ extern "C" {
         comp_kv_f32: *const f32, comp_sc_f32: *const f32, norm_w: *const c_void,
         cos_tab: *const f32, sin_tab: *const f32,
         cmp_ptrs_dev: *const *mut c_void, st_kv_ptrs_dev: *const *mut c_void, st_sc_ptrs_dev: *const *mut c_void,
-        lkv_ptrs_dev: *const *mut c_void, lsc_ptrs_dev: *const *mut c_void,
+        lkv_ptrs_dev: *const *mut c_void, lsc_ptrs_dev: *const *mut c_void, out_norm_latents: *mut c_void,
         slot_of_tok: *const i32, pos_of_tok: *const i32,
         b: i32, t: i32, head_dim: i32, rope_dim: i32, norm_eps: f32, stream: CudaStream,
     );

@@ -1378,6 +1378,7 @@ pub struct DsScratch {
     pub idx_w: DeviceBuf,          // [max_t, n_idx_local] F32
     pub idx_scores: DeviceBuf,        // [max_t, max_seq] F32
     pub idx_scores_bf16: DeviceBuf,   // [max_t, max_seq] BF16
+    pub l20_cand_mask_dev: DeviceBuf, // [max_t, ceil(max_seq/256)] u32 (Layer-20 GPU candidate block bitmask for 32K+!)
     pub last_cmp_topk_dev: DeviceBuf, // [max_t, index_topk] i32
     pub logits_local: DeviceBuf,   // [vocab_local] F32
     pub argmax_id: DeviceBuf,      // [1] i32
@@ -1391,6 +1392,7 @@ pub struct DsScratch {
     pub step_meta_dev: DeviceBuf,  // [8] i32: [start_pos, win_topk, cmp_len_r2, cmp_len_r1, dspark_pos, dspark_nhist, 0, 0]
     pub batch_win_ptrs: DeviceBuf,    // [40 * 16] *mut c_void (for multi-user continuous batching!)
     pub batch_cmp_ptrs: DeviceBuf,    // [40 * 16] *const c_void
+    pub batch_idx_k_ptrs: DeviceBuf,  // [40 * 16] *mut c_void (per-slot sparse indexer K for 8K+ batching!)
     pub batch_comp_st_kv_ptrs: DeviceBuf, // [40 * 16] *mut c_void (for 1-launch GPU varlen ratio-2 comp!)
     pub batch_comp_st_sc_ptrs: DeviceBuf, // [40 * 16] *mut c_void
     pub batch_comp_lkv_ptrs: DeviceBuf,   // [40 * 16] *mut c_void
@@ -1466,6 +1468,7 @@ impl DsScratch {
             idx_w: DeviceBuf::alloc_zeroed(max_t * n_idx_local * 4),
             idx_scores: DeviceBuf::alloc_zeroed(max_t * max_seq.max(256) * 4),
             idx_scores_bf16: DeviceBuf::alloc_zeroed(max_t * max_seq.max(256) * 2),
+            l20_cand_mask_dev: DeviceBuf::alloc_zeroed(max_t * (((max_seq.max(256) + 7) / 8 + 31) / 32).max(1) * 4),
             last_cmp_topk_dev: DeviceBuf::alloc_zeroed(max_t * cfg.index_topk * 4),
             logits_local: DeviceBuf::alloc_zeroed(128 * layout.vocab_local * 4),
             argmax_id: DeviceBuf::alloc_zeroed(128 * 4),
@@ -1479,6 +1482,7 @@ impl DsScratch {
             step_meta_dev: DeviceBuf::alloc_zeroed(64),
             batch_win_ptrs: DeviceBuf::alloc_zeroed(40 * 16 * 8),
             batch_cmp_ptrs: DeviceBuf::alloc_zeroed(40 * 16 * 8),
+            batch_idx_k_ptrs: DeviceBuf::alloc_zeroed(40 * 16 * 8),
             batch_comp_st_kv_ptrs: DeviceBuf::alloc_zeroed(40 * 16 * 8),
             batch_comp_st_sc_ptrs: DeviceBuf::alloc_zeroed(40 * 16 * 8),
             batch_comp_lkv_ptrs: DeviceBuf::alloc_zeroed(40 * 16 * 8),
@@ -2653,8 +2657,12 @@ impl DeepSeekV41Runner {
                     } else if !short_ctx_gpu {
                         let cand_src = self.cfg.candidate_source_layer_id;
                         let is_cand_src = cand_src >= 0 && layer_id == cand_src as usize;
+                        let uses_cand = cand_src >= 0 && layer_id > cand_src as usize;
                         let max_cand_slots = self.cfg.candidate_topk_blocks * self.cfg.candidate_block_size;
-                        let use_gpu_topk = cmp_len <= 16384 && cmp_len <= max_cand_slots;
+                        let use_gpu_topk = cmp_len <= 40960;
+                        let need_gpu_cand = cmp_len > max_cand_slots;
+                        let cand_mode = if !need_gpu_cand { 0i32 } else if is_cand_src { 1i32 } else if uses_cand { 2i32 } else { 0i32 };
+                        let cand_words = (((cmp_len + 7) / 8 + 31) / 32).max(1);
                         let mut tc_scored_bf16 = false;
                         {
                             let layer = &self.layers[idx];
@@ -2725,6 +2733,18 @@ impl DeepSeekV41Runner {
                                         compress_ratio as i32,
                                         stream,
                                     ) != 0;
+                                } else if use_gpu_topk && t <= 16 {
+                                    fuego_launch_ds_indexer_score_smallt_bf16(
+                                        self.scratch.idx_q.ptr,
+                                        shared.index_k_ptr,
+                                        self.scratch.idx_w.ptr as *const f32,
+                                        self.scratch.idx_scores_bf16.ptr,
+                                        t as i32,
+                                        idxr.n_local_heads as i32,
+                                        cmp_len as i32,
+                                        stream,
+                                    );
+                                    tc_scored_bf16 = true;
                                 }
                                 if !tc_scored_bf16 {
                                     fuego_launch_ds_indexer_score(
@@ -2755,13 +2775,33 @@ impl DeepSeekV41Runner {
                                 }
                             }
                             if self.layout.tp_size == 4 && self.rdma.is_some() {
-                                // Zero-copy GPU-UMA Ring-BW AllReduce on idx_scores_bf16 (kills 182 MB CPU D2H/H2D at 4k!)
-                                crate::tp::uma_allreduce_4_ring_bw_inplace(
-                                    self.rdma.as_mut().unwrap(),
-                                    self.scratch.idx_scores_bf16.ptr,
-                                    n_el,
-                                    stream,
-                                );
+                                if n_el < 64 * 5120 {
+                                    let (rx1, rx2, rx3) = crate::tp::uma_allreduce_4_exchange(
+                                        self.rdma.as_mut().unwrap(),
+                                        self.scratch.idx_scores_bf16.ptr,
+                                        0,
+                                        n_el,
+                                        stream,
+                                    );
+                                    unsafe {
+                                        fuego_launch_ds_bf16_add4_inplace(
+                                            self.scratch.idx_scores_bf16.ptr,
+                                            rx1,
+                                            rx2,
+                                            rx3,
+                                            n_el as i32,
+                                            stream,
+                                        );
+                                    }
+                                } else {
+                                    // Zero-copy GPU-UMA Ring-BW AllReduce on idx_scores_bf16 (kills 182 MB CPU D2H/H2D at 4k!)
+                                    crate::tp::uma_allreduce_4_ring_bw_inplace(
+                                        self.rdma.as_mut().unwrap(),
+                                        self.scratch.idx_scores_bf16.ptr,
+                                        n_el,
+                                        stream,
+                                    );
+                                }
                             } else if self.layout.tp_size > 1 {
                                 unsafe { spark_cuda_stream_sync(stream); }
                                 let mut bf = vec![0u16; n_el];
@@ -2791,20 +2831,49 @@ impl DeepSeekV41Runner {
                                 }
                             }
                             unsafe {
-                                fuego_launch_ds_indexer_topk_and_win_gpu(
-                                    self.scratch.idx_scores_bf16.ptr,
-                                    self.scratch.topk_idxs_dev.ptr as *mut i32,
-                                    self.scratch.last_cmp_topk_dev.ptr as *mut i32,
-                                    start_pos as i32,
-                                    t as i32,
-                                    win as i32,
-                                    win_kv_slots as i32,
-                                    win_topk as i32,
-                                    compress_ratio as i32,
-                                    cmp_len as i32,
-                                    cmp_topk_len as i32,
-                                    stream,
-                                );
+                                if cmp_len <= 16384 && cand_mode == 0 {
+                                    fuego_launch_ds_indexer_topk_and_win_gpu(
+                                        self.scratch.idx_scores_bf16.ptr,
+                                        self.scratch.topk_idxs_dev.ptr as *mut i32,
+                                        self.scratch.last_cmp_topk_dev.ptr as *mut i32,
+                                        start_pos as i32,
+                                        t as i32,
+                                        win as i32,
+                                        win_kv_slots as i32,
+                                        win_topk as i32,
+                                        compress_ratio as i32,
+                                        cmp_len as i32,
+                                        cmp_topk_len as i32,
+                                        stream,
+                                    );
+                                } else {
+                                    fuego_launch_ds_indexer_cand_and_topk_u16(
+                                        self.scratch.idx_scores_bf16.ptr,
+                                        self.scratch.l20_cand_mask_dev.ptr as *mut u32,
+                                        self.scratch.idx_scores.ptr,
+                                        start_pos as i32,
+                                        t as i32,
+                                        compress_ratio as i32,
+                                        cmp_len as i32,
+                                        cmp_topk_len as i32,
+                                        cand_mode,
+                                        self.cfg.candidate_topk_blocks as i32,
+                                        cand_words as i32,
+                                        stream,
+                                    );
+                                    fuego_launch_ds_unpack_u16_cmp_and_win(
+                                        self.scratch.idx_scores.ptr,
+                                        self.scratch.topk_idxs_dev.ptr as *mut i32,
+                                        self.scratch.last_cmp_topk_dev.ptr as *mut i32,
+                                        start_pos as i32,
+                                        t as i32,
+                                        win as i32,
+                                        win_kv_slots as i32,
+                                        win_topk as i32,
+                                        cmp_topk_len as i32,
+                                        stream,
+                                    );
+                                }
                             }
                             shared.last_topk_gpu_len = cmp_topk_len;
                             shared.last_topk_len = 0;
@@ -2917,7 +2986,7 @@ impl DeepSeekV41Runner {
                         start_pos as i32,
                         t as i32,
                         win as i32,
-                        if start_pos == 0 { t as i32 } else { win as i32 },
+                        if start_pos == 0 { t as i32 } else { win_kv_slots as i32 },
                         win_topk as i32,
                         cmp_topk_len as i32,
                         stream,
@@ -3772,7 +3841,13 @@ impl DeepSeekV41Runner {
     /// leaving the collapsed hidden state `[last_chunk_t, 5120]` in `self.scratch.x_norm` on GPU!
     /// Automatically chunks long prompts (> `self.scratch.max_t`) for zero-OOM 4k/16k+ prefill!
     pub fn forward_tokens_gpu(&mut self, token_ids: &[u32], start_pos: usize) -> Result<usize, String> {
-        self.forward_tokens_inner(token_ids, start_pos, None)
+        self.forward_tokens_inner_opts(token_ids, start_pos, None, true)
+    }
+
+    /// Prefill an intermediate chunk whose output logits and DSpark main_hiddens are not needed
+    /// (skips 3x DSpark main_h_tmp AllGathers and final x_norm AllGather for faster 8K/32K prefill!).
+    pub fn forward_tokens_gpu_kv_only(&mut self, token_ids: &[u32], start_pos: usize) -> Result<usize, String> {
+        self.forward_tokens_inner_opts(token_ids, start_pos, None, false)
     }
 
     fn forward_tokens_inner(
@@ -3781,6 +3856,16 @@ impl DeepSeekV41Runner {
         start_pos: usize,
         tree: Option<&DsTreeMeta>,
     ) -> Result<usize, String> {
+        self.forward_tokens_inner_opts(token_ids, start_pos, tree, true)
+    }
+
+    fn forward_tokens_inner_opts(
+        &mut self,
+        token_ids: &[u32],
+        start_pos: usize,
+        tree: Option<&DsTreeMeta>,
+        need_out: bool,
+    ) -> Result<usize, String> {
         let is_tree = tree.map(|m| !m.is_linear).unwrap_or(false);
         let max_t = self.scratch.max_t;
         if !is_tree && token_ids.len() > max_t {
@@ -3788,7 +3873,8 @@ impl DeepSeekV41Runner {
             let mut last_len = 0usize;
             while off < token_ids.len() {
                 let end = (off + max_t).min(token_ids.len());
-                last_len = self.forward_tokens_inner(&token_ids[off..end], start_pos + off, None)?;
+                let chunk_need_out = need_out && (token_ids.len() - end < self.cfg.sliding_window);
+                last_len = self.forward_tokens_inner_opts(&token_ids[off..end], start_pos + off, None, chunk_need_out)?;
                 off = end;
             }
             return Ok(last_len);
@@ -3797,9 +3883,10 @@ impl DeepSeekV41Runner {
         let h_dim = self.cfg.hidden_size;
         let stream = self.stream;
 
-        // Sequence-Parallel Prefill (SP4) on 4-Spark clusters for T >= 256 (start_pos == 0, linear):
-        // Cuts mHC 4x (-140 ms), cuts wq_a+wkv & gate 4x (-25 ms), and replaces full AllReduce with
-        // FP8 Reduce-Scatter + compact AllGather(qr+kv_cur) (-240 ms RDMA)!
+        // Sequence-Parallel Prefill (SP4) on 4-Spark clusters for T >= 512 (linear):
+        // Works for BOTH start_pos == 0 AND chunked start_pos > 0 (8K / 16K / chunks 1-4 of 32K)!
+        // Cuts mHC 4x (-140 ms/chunk), wq_a+wkv & gate 4x, FP8 Reduce-Scatter + compact AllGather,
+        // and 130+ TFLOPS FP8 MLA + fused wo_a NVFP4 prequant!
         static USE_SP4_PF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let use_sp4 = *USE_SP4_PF.get_or_init(|| {
             std::env::var("FUEGO_SP4_PREFILL").map(|v| v != "0").unwrap_or(true)
@@ -3808,8 +3895,9 @@ impl DeepSeekV41Runner {
         let sp4_min_t = *SP4_MIN_T.get_or_init(|| {
             std::env::var("FUEGO_SP4_MIN_T").ok().and_then(|s| s.parse().ok()).unwrap_or(512)
         });
-        if use_sp4 && start_pos == 0 && !is_tree && t >= sp4_min_t && self.layout.tp_size == 4 && self.rdma.is_some() {
-            return self.forward_prefill_sp4(token_ids);
+        let sp4_pos_ok = start_pos == 0 || (start_pos % 2 == 0 && start_pos + t <= 40960);
+        if use_sp4 && sp4_pos_ok && !is_tree && t >= sp4_min_t && self.layout.tp_size == 4 && self.rdma.is_some() {
+            return self.forward_prefill_sp4(token_ids, start_pos, need_out);
         }
 
         // 1. Embed lookup -> expand to 4 HC lanes + identity pre_mix [1, 0, 0, 0] + upload 24B step_meta!
@@ -4449,11 +4537,11 @@ impl DeepSeekV41Runner {
         unsafe { spark_cuda_stream_sync(stream); }
     }
 
-    /// Spark-Native Sequence-Parallel 4-Rank Prefill (`SP4`, `start_pos == 0`, `t >= 256`):
+    /// Spark-Native Sequence-Parallel 4-Rank Prefill (`SP4`, `start_pos >= 0` even, `t >= 512`):
     /// Each rank owns `[r_tok_off[r] .. +r_tok_len[r]]` (~T/4) of `h_stream`, `mHC`, `wq_a+wkv`, `q_norm`,
     /// `kv_norm+RoPE+quant`, `gate`, and `Engram`, cutting `mHC` DRAM by 4x (-140 ms at 4K) and replacing
     /// full `[T, 5120]` AllReduces with FP8 Reduce-Scatter + compact `AllGather(qr + kv_cur)`.
-    fn forward_prefill_sp4(&mut self, token_ids: &[u32]) -> Result<usize, String> {
+    fn forward_prefill_sp4(&mut self, token_ids: &[u32], start_pos: usize, capture_out: bool) -> Result<usize, String> {
         let t = token_ids.len();
         let h_dim = self.cfg.hidden_size;
         let head_dim = self.cfg.head_dim;
@@ -4503,11 +4591,11 @@ impl DeepSeekV41Runner {
                 );
             }
             fuego_launch_ds_hc_expand(self.scratch.x_norm.ptr, self.scratch.h_stream.ptr, t_loc as i32, h_dim as i32, stream);
-            // Full pos_ids[0..t] for wq_b/MLA; local pre_mix[0..t_loc] for mHC!
+            // Full pos_ids[start_pos..start_pos+t] for wq_b/MLA; local pre_mix[0..t_loc] for mHC!
             fuego_launch_ds_fill_pos_pre(
                 self.scratch.pos_ids_dev.ptr as *mut i32,
                 self.scratch.pre_mix.ptr as *mut f32,
-                0,
+                start_pos as i32,
                 t as i32,
                 self.cfg.hc_mult as i32,
                 stream,
@@ -4515,7 +4603,7 @@ impl DeepSeekV41Runner {
         }
 
         // Precompute Engram hashes & async prefetch
-        let engram_hashes = self.engram_hash.as_mut().map(|eh| eh.push_and_hash(token_ids, 0));
+        let engram_hashes = self.engram_hash.as_mut().map(|eh| eh.push_and_hash(token_ids, start_pos));
         if let (Some(ref hashes_all), Some(host_rank)) = (&engram_hashes, self.engram_host_rank) {
             if rank == host_rank {
                 for l in &mut self.layers {
@@ -4661,15 +4749,17 @@ impl DeepSeekV41Runner {
                 }
             }
 
-            // B. Capture DSpark target-layer h.mean(dim=2) (only 3 layers -> gather main_h_tmp!)
-            if let Some(ti_pos) = target_ids.iter().position(|&id| id == lid) {
-                unsafe {
-                    let mh_loc = (self.scratch.main_h_tmp.ptr as *mut u8).add(h_off[rank] * 2) as *mut c_void;
-                    fuego_launch_ds_hc_collapse(self.scratch.h_stream.ptr, std::ptr::null(), mh_loc, t_loc as i32, h_dim as i32, 1, stream);
-                }
-                crate::tp::uma_allgather_4_fp8(self.rdma.as_mut().unwrap(), self.scratch.main_h_tmp.ptr, h_off, h_len_el, stream);
-                unsafe {
-                    fuego_launch_ds_copy_mh_slot(self.scratch.main_h_tmp.ptr, self.scratch.main_hiddens.ptr, t as i32, n_targets as i32, ti_pos as i32, h_dim as i32, stream);
+            // B. Capture DSpark target-layer h.mean(dim=2) (only on final chunk -> skip 3x AllGathers on earlier chunks!)
+            if capture_out {
+                if let Some(ti_pos) = target_ids.iter().position(|&id| id == lid) {
+                    unsafe {
+                        let mh_loc = (self.scratch.main_h_tmp.ptr as *mut u8).add(h_off[rank] * 2) as *mut c_void;
+                        fuego_launch_ds_hc_collapse(self.scratch.h_stream.ptr, std::ptr::null(), mh_loc, t_loc as i32, h_dim as i32, 1, stream);
+                    }
+                    crate::tp::uma_allgather_4_fp8(self.rdma.as_mut().unwrap(), self.scratch.main_h_tmp.ptr, h_off, h_len_el, stream);
+                    unsafe {
+                        fuego_launch_ds_copy_mh_slot(self.scratch.main_h_tmp.ptr, self.scratch.main_hiddens.ptr, t as i32, n_targets as i32, ti_pos as i32, h_dim as i32, stream);
+                    }
                 }
             }
 
@@ -4716,17 +4806,35 @@ impl DeepSeekV41Runner {
                 fuego_launch_ds_unpack_qr_kv(self.scratch.sub_out.ptr, self.scratch.qr.ptr, self.scratch.kv_cur.ptr, t as i32, q_rank as i32, head_dim as i32, stream);
             }
 
-            // Copy sliding-window tail (2 * win = 256 ring) into kv_states[idx].window_kv + run wq_b + q_RoPE on full t!
+            // Build contiguous KV_win_ext [win_prefix + t, 512] when start_pos > 0, update ring window_kv, run wq_b + q_RoPE!
+            let win_prefix = start_pos.min(win);
+            let win_kv_rows = win_prefix + t;
+            let kv_win_ptr = if win_prefix > 0 { self.scratch.kv_concat.ptr } else { self.scratch.kv_cur.ptr };
             {
                 let layer = &self.layers[idx];
                 let kv_st = &self.kv_states[idx];
                 let win_ring = win * 2;
                 let row_bytes = head_dim * 2;
                 unsafe {
-                    if t <= win_ring {
-                        spark_cuda_memcpy_d2d_async(kv_st.window_kv.ptr, self.scratch.kv_cur.ptr, t * row_bytes, stream);
-                    } else {
-                        let cutoff = t % win_ring;
+                    if win_prefix > 0 {
+                        fuego_launch_ds_copy_win_ring_prefix(
+                            kv_st.window_kv.ptr,
+                            self.scratch.kv_concat.ptr,
+                            start_pos as i32,
+                            win_prefix as i32,
+                            win_ring as i32,
+                            head_dim as i32,
+                            stream,
+                        );
+                        spark_cuda_memcpy_d2d_async(
+                            (self.scratch.kv_concat.ptr as *mut u8).add(win_prefix * row_bytes) as *mut c_void,
+                            self.scratch.kv_cur.ptr,
+                            t * row_bytes,
+                            stream,
+                        );
+                    }
+                    if t >= win_ring {
+                        let cutoff = (start_pos + t) % win_ring;
                         let tail_start = (t - win_ring) * row_bytes;
                         let part1 = (win_ring - cutoff) * row_bytes;
                         let part2 = cutoff * row_bytes;
@@ -4744,6 +4852,24 @@ impl DeepSeekV41Runner {
                                 part2, stream,
                             );
                         }
+                    } else {
+                        let r0 = start_pos % win_ring;
+                        let first_n = t.min(win_ring - r0);
+                        let second_n = t - first_n;
+                        spark_cuda_memcpy_d2d_async(
+                            (kv_st.window_kv.ptr as *mut u8).add(r0 * row_bytes) as *mut c_void,
+                            self.scratch.kv_cur.ptr,
+                            first_n * row_bytes,
+                            stream,
+                        );
+                        if second_n > 0 {
+                            spark_cuda_memcpy_d2d_async(
+                                kv_st.window_kv.ptr,
+                                (self.scratch.kv_cur.ptr as *const u8).add(first_n * row_bytes) as *const c_void,
+                                second_n * row_bytes,
+                                stream,
+                            );
+                        }
                     }
                     layer.wq_b.gemm(self.scratch.qr.ptr, self.scratch.q.ptr, t, stream);
                     fuego_launch_ds_rope_complex(
@@ -4754,18 +4880,39 @@ impl DeepSeekV41Runner {
             }
             prof_lap!(1);
 
-            // D. Compressor (4 kv_source layers) & Sparse-Tail Indexer (only for tokens beyond index_topk * ratio!)
-            let cmp_len = if compress_ratio > 0 { t / compress_ratio } else { 0 };
-            let t_contig = if compress_ratio == 0 { t } else { (self.cfg.index_topk * compress_ratio).min(t) };
-            let short_ctx = compress_ratio == 0 || cmp_len <= self.cfg.index_topk;
-            let win_topk = t.min(win);
+            // D. Compressor (4 kv_source layers) & Sparse-Tail Indexer (supports both start_pos == 0 and chunked start_pos > 0!)
+            let cmp_start = if compress_ratio > 0 { start_pos / compress_ratio } else { 0 };
+            let n_new_cmp = if compress_ratio > 0 { t / compress_ratio } else { 0 };
+            let cmp_len = cmp_start + n_new_cmp;
+            let t_contig = if start_pos > 0 {
+                0
+            } else if compress_ratio == 0 {
+                t
+            } else {
+                (self.cfg.index_topk * compress_ratio).min(t)
+            };
+            let short_ctx = compress_ratio == 0 || (start_pos == 0 && cmp_len <= self.cfg.index_topk);
+            let win_topk = (start_pos + t).min(win);
             let mut total_topk = win_topk;
+
+            if compress_ratio == 0 && start_pos > 0 {
+                unsafe {
+                    fuego_launch_ds_fill_chunk_win_only(
+                        self.scratch.topk_idxs_dev.ptr as *mut i32,
+                        t as i32,
+                        win_prefix as i32,
+                        win as i32,
+                        stream,
+                    );
+                }
+                total_topk = win;
+            }
 
             if compress_ratio > 0 {
                 if is_kv_source {
                     // Local SP4 Compressor + Indexer K on t_loc (4x faster compute, AllGathers ONLY compact cmp_latent + idx_k,
                     // killing 4 x 22.4 MB = 90 MB of redundant x_norm RDMA!).
-                    // Note: base_t is EVEN so ratio-2 pairs never cross rank boundaries!
+                    // Note: base_t and start_pos are EVEN so ratio-2 pairs never cross rank or chunk boundaries!
                     let c_off = if compress_ratio == 1 {
                         r_tok_off
                     } else {
@@ -4778,7 +4925,7 @@ impl DeepSeekV41Runner {
                     };
                     let my_c_off = c_off[rank];
                     let my_c_len = c_len[rank];
-                    let n_new = cmp_len;
+                    let n_new = n_new_cmp;
                     let cmp_cache_ptr = self.kv_states[idx].compress_kv.as_ref().unwrap().ptr;
                     shared.compress_kv_ptr = cmp_cache_ptr;
                     let mut ik_cache_opt: Option<*mut c_void> = None;
@@ -4802,7 +4949,7 @@ impl DeepSeekV41Runner {
                                 }
                             }
                             if n_new > 0 {
-                                fuego_launch_ds_fill_latent_pos(self.scratch.latent_pos_ids_dev.ptr as *mut i32, 0, n_new as i32, compress_ratio as i32, stream);
+                                fuego_launch_ds_fill_latent_pos(self.scratch.latent_pos_ids_dev.ptr as *mut i32, start_pos as i32, n_new as i32, compress_ratio as i32, stream);
                                 let lpos_loc = (self.scratch.latent_pos_ids_dev.ptr as *const i32).add(my_c_off);
                                 if let Some(ref idxr) = layer.indexer {
                                     if idxr.owns_k {
@@ -4815,7 +4962,7 @@ impl DeepSeekV41Runner {
                                             fuego_launch_ds_rope_complex(self.scratch.idx_k_tmp.ptr, cos_p, sin_p, lpos_loc, my_c_len as i32, 1, ihd as i32, rope_dim as i32, 0, stream);
                                             fuego_launch_ds_act_quant_fp4_inplace(self.scratch.idx_k_tmp.ptr, (my_c_len * ihd) as i32, 32, 0, stream);
                                             spark_cuda_memcpy_d2d_async(
-                                                (ik_cache.ptr as *mut u8).add(my_c_off * ihd * 2) as *mut c_void,
+                                                (ik_cache.ptr as *mut u8).add((cmp_start + my_c_off) * ihd * 2) as *mut c_void,
                                                 self.scratch.idx_k_tmp.ptr,
                                                 my_c_len * ihd * 2,
                                                 stream,
@@ -4827,7 +4974,7 @@ impl DeepSeekV41Runner {
                                     fuego_launch_ds_rope_complex(self.scratch.comp_latent.ptr, cos_p, sin_p, lpos_loc, my_c_len as i32, 1, head_dim as i32, rope_dim as i32, 0, stream);
                                     fuego_launch_ds_act_quant_fp4_inplace(self.scratch.comp_latent.ptr, (my_c_len * head_dim) as i32, 16, 1, stream);
                                     spark_cuda_memcpy_d2d_async(
-                                        (cmp_cache_ptr as *mut u8).add(my_c_off * head_dim * 2) as *mut c_void,
+                                        (cmp_cache_ptr as *mut u8).add((cmp_start + my_c_off) * head_dim * 2) as *mut c_void,
                                         self.scratch.comp_latent.ptr,
                                         my_c_len * head_dim * 2,
                                         stream,
@@ -4869,13 +5016,15 @@ impl DeepSeekV41Runner {
                         st_sc.copy_from_slice(&st_buf[f32_row..]);
                     }
                     if n_new > 0 {
+                        let cmp_dst_base = unsafe { (cmp_cache_ptr as *mut u8).add(cmp_start * head_dim * 2) as *mut c_void };
                         let cmp_off_b = [c_off[0] * head_dim * 2, c_off[1] * head_dim * 2, c_off[2] * head_dim * 2, c_off[3] * head_dim * 2];
                         let cmp_len_b = [c_len[0] * head_dim * 2, c_len[1] * head_dim * 2, c_len[2] * head_dim * 2, c_len[3] * head_dim * 2];
-                        crate::tp::uma_allgather_4_raw(self.rdma.as_mut().unwrap(), cmp_cache_ptr, cmp_off_b, cmp_len_b, stream);
+                        crate::tp::uma_allgather_4_raw(self.rdma.as_mut().unwrap(), cmp_dst_base, cmp_off_b, cmp_len_b, stream);
                         if let Some(ik_ptr) = ik_cache_opt {
+                            let ik_dst_base = unsafe { (ik_ptr as *mut u8).add(cmp_start * ihd * 2) as *mut c_void };
                             let ik_off_b = [c_off[0] * ihd * 2, c_off[1] * ihd * 2, c_off[2] * ihd * 2, c_off[3] * ihd * 2];
                             let ik_len_b = [c_len[0] * ihd * 2, c_len[1] * ihd * 2, c_len[2] * ihd * 2, c_len[3] * ihd * 2];
-                            crate::tp::uma_allgather_4_raw(self.rdma.as_mut().unwrap(), ik_ptr, ik_off_b, ik_len_b, stream);
+                            crate::tp::uma_allgather_4_raw(self.rdma.as_mut().unwrap(), ik_dst_base, ik_off_b, ik_len_b, stream);
                         }
                     }
                 }
@@ -4956,7 +5105,7 @@ impl DeepSeekV41Runner {
                                 let tc_ok = rem_t >= 32 && fuego_launch_ds_indexer_score_tc_bf16(
                                     self.scratch.idx_q.ptr, shared.index_k_ptr, self.scratch.idx_w.ptr as *const f32,
                                     self.scratch.idx_scores_bf16.ptr, rem_t as i32, idxr.n_local_heads as i32,
-                                    cmp_len as i32, t_contig as i32, compress_ratio as i32, stream,
+                                    cmp_len as i32, (start_pos + t_contig) as i32, compress_ratio as i32, stream,
                                 ) != 0;
                                 if !tc_ok {
                                     fuego_launch_ds_indexer_score(self.scratch.idx_q.ptr, shared.index_k_ptr, self.scratch.idx_w.ptr as *const f32, self.scratch.idx_scores.ptr as *mut f32, rem_t as i32, idxr.n_local_heads as i32, cmp_len as i32, stream);
@@ -4965,13 +5114,26 @@ impl DeepSeekV41Runner {
                             }
                         }
                         let n_el = rem_t * cmp_len;
+                        let cand_src = self.cfg.candidate_source_layer_id;
+                        let max_cand_slots = self.cfg.candidate_topk_blocks * self.cfg.candidate_block_size;
+                        let cand_mode = if cmp_len <= max_cand_slots || cand_src < 0 {
+                            0i32
+                        } else if lid == cand_src as usize {
+                            1i32
+                        } else if lid > cand_src as usize {
+                            2i32
+                        } else {
+                            0i32
+                        };
+                        let cand_words = (((cmp_len + 7) / 8 + 31) / 32).max(1);
                         // SP4 Indexer: 32-aligned idx_base_t ensures (idx_base_t * cmp_len) % 32 == 0 even for odd cmp_len (2K/4K)!
                         let idx_base_t = (rem_t / 4) & !31usize;
                         let r3_raw = rem_t.saturating_sub(idx_base_t * 3) * cmp_len;
                         let r3_pad = (r3_raw + 31) & !31usize;
                         let sc3_off = idx_base_t * 3 * cmp_len;
                         let use_sp4_idx = idx_base_t >= 32
-                            && cmp_len <= 65000
+                            && cmp_len <= 40960
+                            && r3_pad <= 12 * 1024 * 1024
                             && (sc3_off + r3_pad) * 2 <= self.scratch.idx_scores_bf16.bytes;
                         if use_sp4_idx && n_el >= 64 * 5120 {
                             let ir_off = [0usize, idx_base_t, idx_base_t * 2, idx_base_t * 3];
@@ -4984,11 +5146,22 @@ impl DeepSeekV41Runner {
                             unsafe {
                                 let loc_sc = (self.scratch.idx_scores_bf16.ptr as *const u8).add(sc_off[rank] * 2) as *const c_void;
                                 let loc_u16 = (self.scratch.idx_scores.ptr as *mut u8).add(u16_off_b[rank]) as *mut c_void;
-                                fuego_launch_ds_indexer_topk_u16(
-                                    loc_sc, loc_u16,
-                                    (t_contig + ir_off[rank]) as i32, ir_len[rank] as i32,
-                                    compress_ratio as i32, cmp_len as i32, cmp_topk_len as i32, stream,
-                                );
+                                if cmp_len <= 16384 && cand_mode == 0 {
+                                    fuego_launch_ds_indexer_topk_u16(
+                                        loc_sc, loc_u16,
+                                        (start_pos + t_contig + ir_off[rank]) as i32, ir_len[rank] as i32,
+                                        compress_ratio as i32, cmp_len as i32, cmp_topk_len as i32, stream,
+                                    );
+                                } else {
+                                    fuego_launch_ds_indexer_cand_and_topk_u16(
+                                        loc_sc,
+                                        self.scratch.l20_cand_mask_dev.ptr as *mut u32,
+                                        loc_u16,
+                                        (start_pos + t_contig + ir_off[rank]) as i32, ir_len[rank] as i32,
+                                        compress_ratio as i32, cmp_len as i32, cmp_topk_len as i32,
+                                        cand_mode, self.cfg.candidate_topk_blocks as i32, cand_words as i32, stream,
+                                    );
+                                }
                             }
                             crate::tp::uma_allgather_4_raw(self.rdma.as_mut().unwrap(), self.scratch.idx_scores.ptr, u16_off_b, u16_len_b, stream);
                             unsafe {
@@ -4996,7 +5169,7 @@ impl DeepSeekV41Runner {
                                     self.scratch.idx_scores.ptr,
                                     self.scratch.topk_idxs_dev.ptr as *mut i32,
                                     self.scratch.last_cmp_topk_dev.ptr as *mut i32,
-                                    t_contig as i32, rem_t as i32, win as i32, t as i32, win_topk as i32,
+                                    (start_pos + t_contig) as i32, rem_t as i32, win as i32, win_kv_rows as i32, win_topk as i32,
                                     cmp_topk_len as i32, stream,
                                 );
                             }
@@ -5008,13 +5181,31 @@ impl DeepSeekV41Runner {
                                 unsafe { fuego_launch_ds_bf16_add4_inplace(self.scratch.idx_scores_bf16.ptr, rx1, rx2, rx3, n_el as i32, stream); }
                             }
                             unsafe {
-                                fuego_launch_ds_indexer_topk_and_win_gpu(
-                                    self.scratch.idx_scores_bf16.ptr,
-                                    self.scratch.topk_idxs_dev.ptr as *mut i32,
-                                    self.scratch.last_cmp_topk_dev.ptr as *mut i32,
-                                    t_contig as i32, rem_t as i32, win as i32, t as i32, win_topk as i32,
-                                    compress_ratio as i32, cmp_len as i32, cmp_topk_len as i32, stream,
-                                );
+                                if cmp_len <= 16384 && cand_mode == 0 {
+                                    fuego_launch_ds_indexer_topk_and_win_gpu(
+                                        self.scratch.idx_scores_bf16.ptr,
+                                        self.scratch.topk_idxs_dev.ptr as *mut i32,
+                                        self.scratch.last_cmp_topk_dev.ptr as *mut i32,
+                                        (start_pos + t_contig) as i32, rem_t as i32, win as i32, win_kv_rows as i32, win_topk as i32,
+                                        compress_ratio as i32, cmp_len as i32, cmp_topk_len as i32, stream,
+                                    );
+                                } else {
+                                    fuego_launch_ds_indexer_cand_and_topk_u16(
+                                        self.scratch.idx_scores_bf16.ptr,
+                                        self.scratch.l20_cand_mask_dev.ptr as *mut u32,
+                                        self.scratch.idx_scores.ptr,
+                                        (start_pos + t_contig) as i32, rem_t as i32,
+                                        compress_ratio as i32, cmp_len as i32, cmp_topk_len as i32,
+                                        cand_mode, self.cfg.candidate_topk_blocks as i32, cand_words as i32, stream,
+                                    );
+                                    fuego_launch_ds_unpack_u16_cmp_and_win(
+                                        self.scratch.idx_scores.ptr,
+                                        self.scratch.topk_idxs_dev.ptr as *mut i32,
+                                        self.scratch.last_cmp_topk_dev.ptr as *mut i32,
+                                        (start_pos + t_contig) as i32, rem_t as i32, win as i32, win_kv_rows as i32, win_topk as i32,
+                                        cmp_topk_len as i32, stream,
+                                    );
+                                }
                             }
                         }
                         shared.last_topk_gpu_len = cmp_topk_len;
@@ -5059,15 +5250,15 @@ impl DeepSeekV41Runner {
                     let layer = &self.layers[idx];
                     unsafe {
                         // Half 0 [0..t_h0]: Contiguous prefix + sparse tail [t_contig..t_h0] -> wo_a(H0) -> wo_b(H0) -> ev0!
-                        let ok0 = fuego_launch_ds_mla_prefill_hybrid_fp8_lt_prequant_ex(
-                            self.scratch.q.ptr, self.scratch.kv_cur.ptr, kv_cmp_ptr,
+                        let ok0 = fuego_launch_ds_mla_prefill_hybrid_fp8_lt_chunked(
+                            self.scratch.q.ptr, kv_win_ptr, kv_cmp_ptr,
                             layer.attn_sink.ptr as *const f32,
                             self.scratch.topk_idxs_dev.ptr as *const i32,
                             cos_p, sin_p,
                             self.scratch.pos_ids_dev.ptr as *const i32, self.scratch.attn_out.ptr,
                             t as i32, t_contig as i32, win as i32, compress_ratio as i32, cmp_len as i32,
                             total_topk as i32, rope_dim as i32, softmax_scale,
-                            reuse_kv_cmp, t_h0 as i32, stream,
+                            1, reuse_kv_cmp, t_h0 as i32, win_kv_rows as i32, stream,
                         );
                         assert_eq!(ok0, 1, "MLA half0 prefill failed");
                         if let DsDenseWeight::Mxfp4 { ref w, ref s, .. } = layer.wo_a {
@@ -5118,29 +5309,17 @@ impl DeepSeekV41Runner {
                     unsafe {
                         let sub_p = self.profile_enabled && t >= 4000 && rank == 0 && idx == 20;
                         let ts0 = if sub_p { spark_cuda_stream_sync(stream); Some(std::time::Instant::now()) } else { None };
-                        let mla_ok = if use_mla_woa_fused {
-                            fuego_launch_ds_mla_prefill_hybrid_fp8_lt_prequant_ex(
-                                self.scratch.q.ptr, self.scratch.kv_cur.ptr, kv_cmp_ptr,
-                                layer.attn_sink.ptr as *const f32,
-                                if t_contig < t { self.scratch.topk_idxs_dev.ptr as *const i32 } else { std::ptr::null() },
-                                cos_p, sin_p,
-                                self.scratch.pos_ids_dev.ptr as *const i32, self.scratch.attn_out.ptr,
-                                t as i32, t_contig as i32, win as i32, compress_ratio as i32, cmp_len as i32,
-                                if t_contig < t { total_topk as i32 } else { 0 },
-                                rope_dim as i32, softmax_scale, reuse_kv_cmp, t as i32, stream,
-                            )
-                        } else {
-                            fuego_launch_ds_mla_prefill_hybrid_fp8_lt(
-                                self.scratch.q.ptr, self.scratch.kv_cur.ptr, kv_cmp_ptr,
-                                layer.attn_sink.ptr as *const f32,
-                                if t_contig < t { self.scratch.topk_idxs_dev.ptr as *const i32 } else { std::ptr::null() },
-                                cos_p, sin_p,
-                                self.scratch.pos_ids_dev.ptr as *const i32, self.scratch.attn_out.ptr,
-                                t as i32, t_contig as i32, win as i32, compress_ratio as i32, cmp_len as i32,
-                                if t_contig < t { total_topk as i32 } else { 0 },
-                                rope_dim as i32, softmax_scale, stream,
-                            )
-                        };
+                        let mla_ok = fuego_launch_ds_mla_prefill_hybrid_fp8_lt_chunked(
+                            self.scratch.q.ptr, kv_win_ptr, kv_cmp_ptr,
+                            layer.attn_sink.ptr as *const f32,
+                            if t_contig < t { self.scratch.topk_idxs_dev.ptr as *const i32 } else { std::ptr::null() },
+                            cos_p, sin_p,
+                            self.scratch.pos_ids_dev.ptr as *const i32, self.scratch.attn_out.ptr,
+                            t as i32, t_contig as i32, win as i32, compress_ratio as i32, cmp_len as i32,
+                            if t_contig < t { total_topk as i32 } else { 0 },
+                            rope_dim as i32, softmax_scale,
+                            if use_mla_woa_fused { 1 } else { 0 }, reuse_kv_cmp, t as i32, win_kv_rows as i32, stream,
+                        );
                         assert_eq!(mla_ok, 1, "MLA hybrid FP8 prefill failed");
                         let ts1 = if sub_p { spark_cuda_stream_sync(stream); Some(std::time::Instant::now()) } else { None };
                         let mut preq_ok = 0;
@@ -5363,7 +5542,7 @@ impl DeepSeekV41Runner {
             let next_lid = if idx + 1 < n_layers { self.layers[idx + 1].layer_id } else { usize::MAX };
             let can_fuse_next = idx + 1 < n_layers
                 && self.layers[idx + 1].engram.is_none()
-                && !target_ids.contains(&next_lid);
+                && (!capture_out || !target_ids.contains(&next_lid));
             let sub_loc = unsafe { (self.scratch.sub_out.ptr as *const u8).add(h_off[rank] * 2) as *const c_void };
             if can_fuse_next {
                 let nl = &self.layers[idx + 1];
@@ -5393,12 +5572,14 @@ impl DeepSeekV41Runner {
             prof_lap!(0);
         }
 
-        // Final collapse on local h_stream[0..t_loc] -> gather exact last token (or full x_norm) for greedy_head!
-        unsafe {
-            let x_loc = (self.scratch.x_norm.ptr as *mut u8).add(h_off[rank] * 2) as *mut c_void;
-            fuego_launch_ds_hc_collapse(self.scratch.h_stream.ptr, self.scratch.pre_mix.ptr as *const f32, x_loc, t_loc as i32, h_dim as i32, 0, stream);
+        // Final collapse on local h_stream[0..t_loc] -> gather x_norm ONLY when capture_out is requested!
+        if capture_out {
+            unsafe {
+                let x_loc = (self.scratch.x_norm.ptr as *mut u8).add(h_off[rank] * 2) as *mut c_void;
+                fuego_launch_ds_hc_collapse(self.scratch.h_stream.ptr, self.scratch.pre_mix.ptr as *const f32, x_loc, t_loc as i32, h_dim as i32, 0, stream);
+            }
+            crate::tp::uma_allgather_4_fp8(self.rdma.as_mut().unwrap(), self.scratch.x_norm.ptr, h_off, h_len_el, stream);
         }
-        crate::tp::uma_allgather_4_fp8(self.rdma.as_mut().unwrap(), self.scratch.x_norm.ptr, h_off, h_len_el, stream);
         if self.profile_enabled && rank == 0 {
             let p = &self.prof_us;
             let tot: f64 = p.iter().sum::<f64>() * 1e-3;
@@ -6214,16 +6395,15 @@ impl DeepSeekV41Runner {
 
         let tok_i32: Vec<i32> = token_ids.iter().map(|&id| id as i32).collect();
         unsafe {
-            spark_cuda_memcpy_h2d(self.scratch.batch_slot_of_tok.ptr, tok_i32.as_ptr() as *const c_void, t * 4);
+            spark_cuda_memcpy_h2d(self.scratch.latent_pos_ids_dev.ptr, tok_i32.as_ptr() as *const c_void, t * 4);
             fuego_launch_ds_embed_gather_hc_expand(
                 embed.ptr,
-                self.scratch.batch_slot_of_tok.ptr as *const i32,
+                self.scratch.latent_pos_ids_dev.ptr as *const i32,
                 self.scratch.h_stream.ptr,
                 t as i32,
                 h_dim as i32,
                 stream,
             );
-            spark_cuda_stream_sync(stream);
             spark_cuda_memcpy_h2d(self.scratch.batch_slot_of_tok.ptr, slot_i32.as_ptr() as *const c_void, t * 4);
             spark_cuda_memcpy_h2d(self.scratch.pos_ids_dev.ptr, pos_i32.as_ptr() as *const c_void, t * 4);
             spark_cuda_memcpy_h2d(self.scratch.pre_mix.ptr, pre_init.as_ptr() as *const c_void, pre_init.len() * 4);
@@ -6262,20 +6442,26 @@ impl DeepSeekV41Runner {
             engram_hashes_all = Some(per_layer);
         }
 
-        // Pre-upload ALL 40 layers' per-slot window_kv, compress_kv, and ratio-2 comp state pointers ONCE
+        // Pre-upload ALL 40 layers' per-slot window_kv, compress_kv, index_k, and ratio-2 comp state pointers ONCE
         let n_layers = self.layers.len();
+        let max_pos = pos_of_tok.iter().copied().max().unwrap_or(0);
         let mut all_win_ptrs = vec![std::ptr::null_mut::<c_void>(); n_layers * 16];
         let mut all_cmp_ptrs = vec![std::ptr::null_mut::<c_void>(); n_layers * 16];
+        let mut all_idx_k_ptrs = vec![std::ptr::null_mut::<c_void>(); n_layers * 16];
         let mut all_st_kv_ptrs = vec![std::ptr::null_mut::<c_void>(); n_layers * 16];
         let mut all_st_sc_ptrs = vec![std::ptr::null_mut::<c_void>(); n_layers * 16];
         let mut all_lkv_ptrs = vec![std::ptr::null_mut::<c_void>(); n_layers * 16];
         let mut all_lsc_ptrs = vec![std::ptr::null_mut::<c_void>(); n_layers * 16];
         let mut cur_cmp_ptrs: [*mut c_void; 16] = [std::ptr::null_mut(); 16];
+        let mut cur_idx_k_ptrs: [*mut c_void; 16] = [std::ptr::null_mut(); 16];
         for idx in 0..n_layers {
             for i in 0..b {
                 all_win_ptrs[idx * 16 + i] = slots[i].kv_states[idx].window_kv.ptr;
                 if self.layers[idx].is_kv_source && self.layers[idx].compress_ratio > 0 {
                     cur_cmp_ptrs[i] = slots[i].kv_states[idx].compress_kv.as_ref().unwrap().ptr;
+                    if let Some(ref ik) = slots[i].kv_states[idx].index_k {
+                        cur_idx_k_ptrs[i] = ik.ptr;
+                    }
                     if let Some(ref p) = slots[i].kv_states[idx].comp_kv_state {
                         all_st_kv_ptrs[idx * 16 + i] = p.ptr;
                     }
@@ -6290,16 +6476,19 @@ impl DeepSeekV41Runner {
                     }
                 }
                 all_cmp_ptrs[idx * 16 + i] = cur_cmp_ptrs[i];
+                all_idx_k_ptrs[idx * 16 + i] = cur_idx_k_ptrs[i];
             }
         }
         unsafe {
             spark_cuda_memcpy_h2d(self.scratch.batch_win_ptrs.ptr, all_win_ptrs.as_ptr() as *const c_void, all_win_ptrs.len() * 8);
             spark_cuda_memcpy_h2d(self.scratch.batch_cmp_ptrs.ptr, all_cmp_ptrs.as_ptr() as *const c_void, all_cmp_ptrs.len() * 8);
+            spark_cuda_memcpy_h2d(self.scratch.batch_idx_k_ptrs.ptr, all_idx_k_ptrs.as_ptr() as *const c_void, all_idx_k_ptrs.len() * 8);
             spark_cuda_memcpy_h2d(self.scratch.batch_comp_st_kv_ptrs.ptr, all_st_kv_ptrs.as_ptr() as *const c_void, all_st_kv_ptrs.len() * 8);
             spark_cuda_memcpy_h2d(self.scratch.batch_comp_st_sc_ptrs.ptr, all_st_sc_ptrs.as_ptr() as *const c_void, all_st_sc_ptrs.len() * 8);
             spark_cuda_memcpy_h2d(self.scratch.batch_comp_lkv_ptrs.ptr, all_lkv_ptrs.as_ptr() as *const c_void, all_lkv_ptrs.len() * 8);
             spark_cuda_memcpy_h2d(self.scratch.batch_comp_lsc_ptrs.ptr, all_lsc_ptrs.as_ptr() as *const c_void, all_lsc_ptrs.len() * 8);
         }
+        let mut has_varlen_topk = false;
 
         let target_ids = self.cfg.dspark_target_layer_ids.clone();
         let n_tgt = target_ids.len();
@@ -6521,11 +6710,14 @@ impl DeepSeekV41Runner {
                 );
             }
 
-            // 3. Update per-slot compressed KV on the 4 kv_source layers in 1 GPU launch (ZERO host D2D / syncs!)
+            // 3. Update per-slot compressed KV + index_k on the 4 kv_source layers in 1 GPU pass (ZERO host syncs!)
+            let is_index_source = self.layers[idx].is_index_source;
             if is_kv_source && compress_ratio > 0 {
                 let layer = &self.layers[idx];
                 let comp = layer.compressor.as_ref().unwrap();
                 let layer_cmp_mut_dev = unsafe { (self.scratch.batch_cmp_ptrs.ptr as *const u8).add(idx * 16 * 8) as *const *mut c_void };
+                let layer_idx_k_mut_dev = unsafe { (self.scratch.batch_idx_k_ptrs.ptr as *const u8).add(idx * 16 * 8) as *const *mut c_void };
+                let ihd = self.cfg.index_head_dim;
                 unsafe {
                     if compress_ratio == 1 {
                         fuego_launch_ds_bf16_linear(
@@ -6536,6 +6728,29 @@ impl DeepSeekV41Runner {
                             self.scratch.comp_latent.ptr, comp.norm.ptr, self.scratch.comp_latent.ptr,
                             t as i32, head_dim as i32, norm_eps, stream,
                         );
+                        if let Some(ref idxr) = layer.indexer {
+                            if idxr.owns_k {
+                                fuego_launch_ds_bf16_linear(
+                                    idxr.wk.as_ref().unwrap().ptr, self.scratch.comp_latent.ptr, std::ptr::null_mut(),
+                                    self.scratch.idx_k_tmp.ptr, ihd as i32, head_dim as i32, t as i32, 1.0, stream,
+                                );
+                                fuego_launch_ds_rmsnorm(
+                                    self.scratch.idx_k_tmp.ptr, idxr.k_norm.as_ref().unwrap().ptr,
+                                    self.scratch.idx_k_tmp.ptr, t as i32, ihd as i32, norm_eps, stream,
+                                );
+                                fuego_launch_ds_rope_complex(
+                                    self.scratch.idx_k_tmp.ptr, self.cos_cmp.ptr as *const f32, self.sin_cmp.ptr as *const f32,
+                                    self.scratch.pos_ids_dev.ptr as *const i32, t as i32, 1, ihd as i32, rope_dim as i32, 0, stream,
+                                );
+                                fuego_launch_ds_act_quant_fp4_inplace(self.scratch.idx_k_tmp.ptr, (t * ihd) as i32, 32, 0, stream);
+                                fuego_launch_ds_varlen_scatter_idx_k(
+                                    self.scratch.idx_k_tmp.ptr, layer_idx_k_mut_dev,
+                                    self.scratch.batch_slot_of_tok.ptr as *const i32,
+                                    self.scratch.pos_ids_dev.ptr as *const i32,
+                                    t as i32, 1, ihd as i32, stream,
+                                );
+                            }
+                        }
                         fuego_launch_ds_rope_complex(
                             self.scratch.comp_latent.ptr, self.cos_cmp.ptr as *const f32, self.sin_cmp.ptr as *const f32,
                             self.scratch.pos_ids_dev.ptr as *const i32, t as i32, 1, head_dim as i32, rope_dim as i32, 0, stream,
@@ -6561,6 +6776,7 @@ impl DeepSeekV41Runner {
                         let st_sc_dev = (self.scratch.batch_comp_st_sc_ptrs.ptr as *const u8).add(idx * 16 * 8) as *const *mut c_void;
                         let lkv_dev   = (self.scratch.batch_comp_lkv_ptrs.ptr as *const u8).add(idx * 16 * 8) as *const *mut c_void;
                         let lsc_dev   = (self.scratch.batch_comp_lsc_ptrs.ptr as *const u8).add(idx * 16 * 8) as *const *mut c_void;
+                        let save_norm = layer.indexer.as_ref().map(|x| x.owns_k).unwrap_or(false);
                         fuego_launch_ds_varlen_comp_r2(
                             self.scratch.comp_kv_f32.ptr as *const f32,
                             self.scratch.comp_sc_f32.ptr as *const f32,
@@ -6568,11 +6784,118 @@ impl DeepSeekV41Runner {
                             self.cos_cmp.ptr as *const f32,
                             self.sin_cmp.ptr as *const f32,
                             layer_cmp_mut_dev, st_kv_dev, st_sc_dev, lkv_dev, lsc_dev,
+                            if save_norm { self.scratch.comp_latent.ptr } else { std::ptr::null_mut() },
                             self.scratch.batch_slot_of_tok.ptr as *const i32,
                             self.scratch.pos_ids_dev.ptr as *const i32,
                             b as i32, t as i32, head_dim as i32, rope_dim as i32, norm_eps, stream,
                         );
+                        if save_norm {
+                            let idxr = layer.indexer.as_ref().unwrap();
+                            fuego_launch_ds_fill_varlen_latent_pos(
+                                self.scratch.pos_ids_dev.ptr as *const i32,
+                                self.scratch.latent_pos_ids_dev.ptr as *mut i32,
+                                t as i32, compress_ratio as i32, stream,
+                            );
+                            fuego_launch_ds_bf16_linear(
+                                idxr.wk.as_ref().unwrap().ptr, self.scratch.comp_latent.ptr, std::ptr::null_mut(),
+                                self.scratch.idx_k_tmp.ptr, ihd as i32, head_dim as i32, t as i32, 1.0, stream,
+                            );
+                            fuego_launch_ds_rmsnorm(
+                                self.scratch.idx_k_tmp.ptr, idxr.k_norm.as_ref().unwrap().ptr,
+                                self.scratch.idx_k_tmp.ptr, t as i32, ihd as i32, norm_eps, stream,
+                            );
+                            fuego_launch_ds_rope_complex(
+                                self.scratch.idx_k_tmp.ptr, self.cos_cmp.ptr as *const f32, self.sin_cmp.ptr as *const f32,
+                                self.scratch.latent_pos_ids_dev.ptr as *const i32, t as i32, 1, ihd as i32, rope_dim as i32, 0, stream,
+                            );
+                            fuego_launch_ds_act_quant_fp4_inplace(self.scratch.idx_k_tmp.ptr, (t * ihd) as i32, 32, 0, stream);
+                            fuego_launch_ds_varlen_scatter_idx_k(
+                                self.scratch.idx_k_tmp.ptr, layer_idx_k_mut_dev,
+                                self.scratch.batch_slot_of_tok.ptr as *const i32,
+                                self.scratch.pos_ids_dev.ptr as *const i32,
+                                t as i32, compress_ratio as i32, ihd as i32, stream,
+                            );
+                        }
                     }
+                }
+            }
+
+            // 3b. Per-Slot GPU Sparse Top-512 Indexer (zero overhead when max_cmp_len <= index_topk; unlocks exact 8K+ batching!)
+            if compress_ratio == 0 {
+                has_varlen_topk = false;
+            } else if is_index_source {
+                let max_cmp_len = (max_pos + 1) / compress_ratio;
+                if max_cmp_len > self.cfg.index_topk {
+                    let layer_idx_k_dev = unsafe { (self.scratch.batch_idx_k_ptrs.ptr as *const u8).add(idx * 16 * 8) as *const *const c_void };
+                    let w_scale = (self.cfg.index_head_dim as f32).powf(-0.5) * (self.cfg.index_n_heads as f32).powf(-0.5);
+                    {
+                        let layer = &self.layers[idx];
+                        let idxr = layer.indexer.as_ref().unwrap();
+                        unsafe {
+                            let used_wnat = t <= 32 && idxr.wq_b.w_nat.as_ref().map(|wn| {
+                                fuego_launch_ds_fp8_wnat_gemm_smallt(
+                                    wn.ptr, idxr.wq_b.s.ptr as *const u8, self.scratch.qr.ptr, self.scratch.idx_q.ptr,
+                                    idxr.wq_b.m as i32, idxr.wq_b.k as i32, t as i32, 0, 0, 0, 0, stream,
+                                ) != 0
+                            }).unwrap_or(false);
+                            if !used_wnat {
+                                fuego_launch_ds_fp8_ue8m0_gemm(
+                                    idxr.wq_b.w.ptr, idxr.wq_b.s.ptr as *const u8,
+                                    self.scratch.qr.ptr, self.scratch.idx_q.ptr,
+                                    idxr.wq_b.m as i32, idxr.wq_b.k as i32, t as i32, stream,
+                                );
+                            }
+                            fuego_launch_ds_rope_complex(
+                                self.scratch.idx_q.ptr, self.cos_cmp.ptr as *const f32, self.sin_cmp.ptr as *const f32,
+                                self.scratch.pos_ids_dev.ptr as *const i32,
+                                t as i32, idxr.n_local_heads as i32, self.cfg.index_head_dim as i32, rope_dim as i32, 0, stream,
+                            );
+                            fuego_launch_ds_act_quant_fp4_inplace(
+                                self.scratch.idx_q.ptr, (t * idxr.n_local_heads * self.cfg.index_head_dim) as i32, 32, 0, stream,
+                            );
+                            fuego_launch_ds_bf16_linear(
+                                idxr.weights_proj.ptr, self.scratch.x_norm.ptr,
+                                self.scratch.idx_w.ptr as *mut f32, std::ptr::null_mut(),
+                                idxr.n_local_heads as i32, h_dim as i32, t as i32, w_scale, stream,
+                            );
+                            fuego_launch_ds_indexer_score_varlen_bf16(
+                                self.scratch.idx_q.ptr, layer_idx_k_dev,
+                                self.scratch.idx_w.ptr as *const f32,
+                                self.scratch.batch_slot_of_tok.ptr as *const i32,
+                                self.scratch.pos_ids_dev.ptr as *const i32,
+                                self.scratch.idx_scores_bf16.ptr,
+                                t as i32, idxr.n_local_heads as i32, compress_ratio as i32, max_cmp_len as i32, stream,
+                            );
+                        }
+                    }
+                    let n_el = t * max_cmp_len;
+                    if self.layout.tp_size == 4 && self.rdma.is_some() {
+                        if n_el >= 64 * 5120 {
+                            crate::tp::uma_allreduce_4_ring_bw_inplace(
+                                self.rdma.as_mut().unwrap(), self.scratch.idx_scores_bf16.ptr, n_el, stream,
+                            );
+                        } else {
+                            let (rx1, rx2, rx3) = crate::tp::uma_allreduce_4_exchange(
+                                self.rdma.as_mut().unwrap(), self.scratch.idx_scores_bf16.ptr, 0, n_el, stream,
+                            );
+                            unsafe {
+                                fuego_launch_ds_bf16_add4_inplace(
+                                    self.scratch.idx_scores_bf16.ptr, rx1, rx2, rx3, n_el as i32, stream,
+                                );
+                            }
+                        }
+                    }
+                    unsafe {
+                        fuego_launch_ds_indexer_topk_varlen_gpu(
+                            self.scratch.idx_scores_bf16.ptr,
+                            self.scratch.pos_ids_dev.ptr as *const i32,
+                            self.scratch.last_cmp_topk_dev.ptr as *mut i32,
+                            t as i32, compress_ratio as i32, max_cmp_len as i32, self.cfg.index_topk as i32, stream,
+                        );
+                    }
+                    has_varlen_topk = true;
+                } else {
+                    has_varlen_topk = false;
                 }
             }
 
@@ -6588,9 +6911,10 @@ impl DeepSeekV41Runner {
                         cos_p, sin_p,
                         self.scratch.batch_slot_of_tok.ptr as *const i32,
                         self.scratch.pos_ids_dev.ptr as *const i32,
+                        if has_varlen_topk { self.scratch.last_cmp_topk_dev.ptr as *const i32 } else { std::ptr::null() },
                         self.scratch.attn_out.ptr,
                         t as i32, self.layout.n_q_local as i32, win as i32,
-                        compress_ratio as i32, rope_dim as i32, softmax_scale, stream,
+                        compress_ratio as i32, self.cfg.index_topk as i32, rope_dim as i32, softmax_scale, stream,
                     );
                     if use_f16_path {
                         layer.wo_a.grouped_wo_a(
@@ -7391,29 +7715,34 @@ impl DSparkDrafter {
         let h_dim = self.cfg.hidden_size;
         let head_dim = self.cfg.head_dim;
         let win = self.cfg.sliding_window;
-        let pos_ids: Vec<i32> = (start_pos..start_pos + n_toks).map(|p| p as i32).collect();
+        let skip = n_toks.saturating_sub(win);
+        let n_keep = n_toks - skip;
+        let mh_stride = self.cfg.dspark_target_layer_ids.len() * h_dim * 2;
+        let mh_slice_ptr = unsafe { (main_hidden_ptr as *const u8).add(skip * mh_stride) as *const c_void };
+        let pos_start = start_pos + skip;
+        let pos_ids: Vec<i32> = (pos_start..pos_start + n_keep).map(|p| p as i32).collect();
         scratch.pos_ids_dev.copy_from_slice(unsafe {
             std::slice::from_raw_parts(pos_ids.as_ptr() as *const u8, pos_ids.len() * 4)
         });
         unsafe {
-            self.main_proj.gemm(main_hidden_ptr, self.main_x_buf.ptr, n_toks, stream);
+            self.main_proj.gemm(mh_slice_ptr, self.main_x_buf.ptr, n_keep, stream);
             fuego_launch_ds_rmsnorm(
                 self.main_x_buf.ptr,
                 self.main_norm.ptr,
                 self.main_x_buf.ptr,
-                n_toks as i32,
+                n_keep as i32,
                 h_dim as i32,
                 self.cfg.rms_norm_eps,
                 stream,
             );
             let row_bytes = head_dim * 2;
             for (si, layer) in self.layers.iter().enumerate() {
-                layer.wkv.gemm(self.main_x_buf.ptr, scratch.kv_cur.ptr, n_toks, stream);
+                layer.wkv.gemm(self.main_x_buf.ptr, scratch.kv_cur.ptr, n_keep, stream);
                 fuego_launch_ds_rmsnorm(
                     scratch.kv_cur.ptr,
                     layer.kv_norm.ptr,
                     scratch.kv_cur.ptr,
-                    n_toks as i32,
+                    n_keep as i32,
                     head_dim as i32,
                     self.cfg.rms_norm_eps,
                     stream,
@@ -7423,16 +7752,16 @@ impl DSparkDrafter {
                     cos_win,
                     sin_win,
                     scratch.pos_ids_dev.ptr as *const i32,
-                    n_toks as i32,
+                    n_keep as i32,
                     1,
                     head_dim as i32,
                     self.cfg.qk_rope_head_dim as i32,
                     0,
                     stream,
                 );
-                fuego_launch_ds_act_quant_fp8_inplace(scratch.kv_cur.ptr, (n_toks * head_dim) as i32, stream);
-                for ti in 0..n_toks {
-                    let slot = (start_pos + ti) % win;
+                fuego_launch_ds_act_quant_fp8_inplace(scratch.kv_cur.ptr, (n_keep * head_dim) as i32, stream);
+                for ti in 0..n_keep {
+                    let slot = (pos_start + ti) % win;
                     spark_cuda_memcpy_d2d_async(
                         (self.kv_windows[si].ptr as *mut u8).add(slot * row_bytes) as *mut c_void,
                         (scratch.kv_cur.ptr as *const u8).add(ti * row_bytes) as *const c_void,

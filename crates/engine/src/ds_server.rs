@@ -317,7 +317,7 @@ fn run_ds1214_worker_loop(
         .and_then(|s| s.parse().ok())
         .unwrap_or(7);
     const MAX_BATCH: usize = 16;
-    const BATCH_MAX_SEQ: usize = 2048;
+    const BATCH_MAX_SEQ: usize = 10240;
     let mut slot_pool: Vec<DsKvSlot> = (0..MAX_BATCH)
         .map(|_| runner.alloc_kv_slot(BATCH_MAX_SEQ))
         .collect();
@@ -515,31 +515,42 @@ fn run_ds1214_worker_loop(
 
         let suffix = &prompt_ids[reuse_len..];
         let mut off = 0usize;
+        let mut dspark_seeded = false;
         while off < suffix.len() {
             let end = (off + max_t_chunk).min(suffix.len());
             let chunk = &suffix[off..end];
             let pos = reuse_len + off;
-            last_chunk_len = runner.forward_tokens_gpu(chunk, pos).expect("ds1214 server prefill failed");
+            let rem_after = suffix.len() - end;
+            let need_dspark = rem_after < win_size;
+            let need_out = rem_after == 0 || need_dspark;
+            last_chunk_len = if need_out {
+                runner.forward_tokens_gpu(chunk, pos).expect("ds1214 server prefill failed")
+            } else {
+                runner.forward_tokens_gpu_kv_only(chunk, pos).expect("ds1214 server prefill kv_only failed")
+            };
             if let Some(ref mut ds) = dspark {
-                if pos == 0 {
-                    ds.seed_prefill_kv(
-                        runner.scratch.main_hiddens.ptr,
-                        chunk.len(),
-                        runner.cos_win.ptr as *const f32,
-                        runner.sin_win.ptr as *const f32,
-                        &mut runner.scratch,
-                        runner.stream,
-                    );
-                } else {
-                    ds.append_accepted_kv(
-                        runner.scratch.main_hiddens.ptr,
-                        chunk.len(),
-                        pos,
-                        runner.cos_win.ptr as *const f32,
-                        runner.sin_win.ptr as *const f32,
-                        &mut runner.scratch,
-                        runner.stream,
-                    );
+                if need_dspark {
+                    if !dspark_seeded && pos == 0 {
+                        ds.seed_prefill_kv(
+                            runner.scratch.main_hiddens.ptr,
+                            chunk.len(),
+                            runner.cos_win.ptr as *const f32,
+                            runner.sin_win.ptr as *const f32,
+                            &mut runner.scratch,
+                            runner.stream,
+                        );
+                    } else {
+                        ds.append_accepted_kv(
+                            runner.scratch.main_hiddens.ptr,
+                            chunk.len(),
+                            pos,
+                            runner.cos_win.ptr as *const f32,
+                            runner.sin_win.ptr as *const f32,
+                            &mut runner.scratch,
+                            runner.stream,
+                        );
+                    }
+                    dspark_seeded = true;
                 }
             }
             off = end;
@@ -699,14 +710,18 @@ fn run_ds1214_worker_loop(
                         let mut tot_p = 0usize;
                         while !pending_batch.is_empty() && !free_slots.is_empty() {
                             let next_len = pending_batch[0].prompt_ids.len().max(1);
-                            if !admit_jobs.is_empty() && tot_p + next_len > max_t_chunk {
+                            if !admit_jobs.is_empty() && (next_len > 2048 || tot_p + next_len > max_t_chunk) {
                                 break;
                             }
                             let job = pending_batch.remove(0);
                             let sid = free_slots.pop().unwrap();
                             let pids = if job.prompt_ids.is_empty() { vec![DS_BOS] } else { job.prompt_ids.clone() };
-                            tot_p += pids.len();
+                            let plen = pids.len();
+                            tot_p += plen;
                             admit_jobs.push((sid, job, pids));
+                            if plen > 2048 {
+                                break;
+                            }
                         }
                         cmd_buf[0..4].copy_from_slice(&1u32.to_le_bytes());
                         cmd_buf[4..8].copy_from_slice(&(admit_jobs.len() as u32).to_le_bytes());
@@ -775,49 +790,126 @@ fn run_ds1214_worker_loop(
                         .map(|i| u32::from_le_bytes([pbytes[i * 4], pbytes[i * 4 + 1], pbytes[i * 4 + 2], pbytes[i * 4 + 3]]))
                         .collect();
 
-                    // Packed Batched Prefill: ALL newly arrived users run in ONE single 40-layer pass!
+                    // Packed Batched Prefill (short <= 2K) OR Full-Speed SP4 Chunked Prefill (long > 2K, e.g. 8K!)
                     let t_apf = Instant::now();
-                    let mut slot_of_tok = Vec::with_capacity(tot_p);
-                    let mut pos_of_tok = Vec::with_capacity(tot_p);
-                    let mut eval_indices = Vec::with_capacity(n_admit);
-                    let mut cur = 0usize;
-                    for (local_i, &plen) in a_plens.iter().enumerate() {
-                        let sid = a_sids[local_i];
-                        slot_seqs[sid] = all_pids[cur..cur + plen].to_vec();
-                        for p in 0..plen {
-                            slot_of_tok.push(local_i);
-                            pos_of_tok.push(p);
-                        }
-                        cur += plen;
-                        eval_indices.push(cur - 1);
-                    }
-                    let mut pool_opts: Vec<Option<&mut DsKvSlot>> = slot_pool.iter_mut().map(Some).collect();
-                    let mut admit_refs: Vec<&mut DsKvSlot> = a_sids.iter().map(|&sid| pool_opts[sid].take().unwrap()).collect();
-                    for sr in &mut admit_refs {
-                        if let Some(ref mut eh) = sr.engram_hash {
+                    let first_preds: Vec<(u32, f32)> = if n_admit == 1 && a_plens[0] > 2048 {
+                        let sid = a_sids[0];
+                        slot_seqs[sid] = all_pids.clone();
+                        std::mem::swap(&mut runner.kv_states, &mut slot_pool[sid].kv_states);
+                        std::mem::swap(&mut runner.engram_hash, &mut slot_pool[sid].engram_hash);
+                        if let Some(ref mut eh) = runner.engram_hash {
                             eh.reset();
                         }
-                    }
-                    let first_preds = runner
-                        .forward_varlen_slots_gpu(&mut admit_refs, &all_pids, &slot_of_tok, &pos_of_tok, &eval_indices)
-                        .expect("packed batch prefill failed");
-                    if let Some(ref mut ds) = dspark {
-                        ds.seed_batch_prefill_kv(
-                            &mut admit_refs,
-                            runner.scratch.main_hiddens.ptr,
-                            &slot_of_tok,
-                            &pos_of_tok,
-                            &eval_indices,
-                            runner.cos_win.ptr as *const f32,
-                            runner.sin_win.ptr as *const f32,
-                            &mut runner.scratch,
-                            runner.stream,
-                        );
-                    }
-                    drop(admit_refs);
-                    for (local_i, &sid) in a_sids.iter().enumerate() {
-                        slot_seqs[sid].push(first_preds[local_i].0);
-                    }
+                        let mut off = 0usize;
+                        let mut lcl = 0usize;
+                        let mut ds_seeded = false;
+                        while off < all_pids.len() {
+                            let end = (off + max_t_chunk).min(all_pids.len());
+                            let chunk = &all_pids[off..end];
+                            let rem_after = all_pids.len() - end;
+                            let need_ds = rem_after < win_size;
+                            let need_out = rem_after == 0 || need_ds;
+                            lcl = if need_out {
+                                runner.forward_tokens_gpu(chunk, off).expect("batch sp4 long prefill failed")
+                            } else {
+                                runner.forward_tokens_gpu_kv_only(chunk, off).expect("batch sp4 long kv_only failed")
+                            };
+                            if let Some(ref mut ds) = dspark {
+                                if need_ds {
+                                    if !ds_seeded && off == 0 {
+                                        ds.seed_prefill_kv(
+                                            runner.scratch.main_hiddens.ptr,
+                                            chunk.len(),
+                                            runner.cos_win.ptr as *const f32,
+                                            runner.sin_win.ptr as *const f32,
+                                            &mut runner.scratch,
+                                            runner.stream,
+                                        );
+                                    } else {
+                                        ds.append_accepted_kv(
+                                            runner.scratch.main_hiddens.ptr,
+                                            chunk.len(),
+                                            off,
+                                            runner.cos_win.ptr as *const f32,
+                                            runner.sin_win.ptr as *const f32,
+                                            &mut runner.scratch,
+                                            runner.stream,
+                                        );
+                                    }
+                                    ds_seeded = true;
+                                }
+                            }
+                            off = end;
+                        }
+                        let fp = runner.greedy_head_last_token(lcl).expect("batch sp4 long head failed");
+                        if let Some(ref ds) = dspark {
+                            unsafe {
+                                for (si, kw) in ds.kv_windows.iter().enumerate() {
+                                    fuego_kernels::spark_cuda_memcpy_d2d_async(
+                                        slot_pool[sid].dspark_kv_windows[si].ptr,
+                                        kw.ptr,
+                                        win_layer_bytes,
+                                        runner.stream,
+                                    );
+                                }
+                                fuego_kernels::spark_cuda_memcpy_d2d_async(
+                                    slot_pool[sid].dspark_pending_mh.ptr,
+                                    (runner.scratch.main_hiddens.ptr as *const u8).add((lcl - 1) * mh_stride)
+                                        as *const std::ffi::c_void,
+                                    mh_stride,
+                                    runner.stream,
+                                );
+                            }
+                            slot_pool[sid].dspark_pending_n = 0;
+                        }
+                        std::mem::swap(&mut runner.kv_states, &mut slot_pool[sid].kv_states);
+                        std::mem::swap(&mut runner.engram_hash, &mut slot_pool[sid].engram_hash);
+                        slot_seqs[sid].push(fp.0);
+                        vec![fp]
+                    } else {
+                        let mut slot_of_tok = Vec::with_capacity(tot_p);
+                        let mut pos_of_tok = Vec::with_capacity(tot_p);
+                        let mut eval_indices = Vec::with_capacity(n_admit);
+                        let mut cur = 0usize;
+                        for (local_i, &plen) in a_plens.iter().enumerate() {
+                            let sid = a_sids[local_i];
+                            slot_seqs[sid] = all_pids[cur..cur + plen].to_vec();
+                            for p in 0..plen {
+                                slot_of_tok.push(local_i);
+                                pos_of_tok.push(p);
+                            }
+                            cur += plen;
+                            eval_indices.push(cur - 1);
+                        }
+                        let mut pool_opts: Vec<Option<&mut DsKvSlot>> = slot_pool.iter_mut().map(Some).collect();
+                        let mut admit_refs: Vec<&mut DsKvSlot> = a_sids.iter().map(|&sid| pool_opts[sid].take().unwrap()).collect();
+                        for sr in &mut admit_refs {
+                            if let Some(ref mut eh) = sr.engram_hash {
+                                eh.reset();
+                            }
+                        }
+                        let preds = runner
+                            .forward_varlen_slots_gpu(&mut admit_refs, &all_pids, &slot_of_tok, &pos_of_tok, &eval_indices)
+                            .expect("packed batch prefill failed");
+                        if let Some(ref mut ds) = dspark {
+                            ds.seed_batch_prefill_kv(
+                                &mut admit_refs,
+                                runner.scratch.main_hiddens.ptr,
+                                &slot_of_tok,
+                                &pos_of_tok,
+                                &eval_indices,
+                                runner.cos_win.ptr as *const f32,
+                                runner.sin_win.ptr as *const f32,
+                                &mut runner.scratch,
+                                runner.stream,
+                            );
+                        }
+                        drop(admit_refs);
+                        for (local_i, &sid) in a_sids.iter().enumerate() {
+                            slot_seqs[sid].push(preds[local_i].0);
+                        }
+                        preds
+                    };
                     let apf_ms = t_apf.elapsed().as_secs_f64() * 1e3;
 
                     if rank == 0 {

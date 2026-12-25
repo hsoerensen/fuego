@@ -1165,8 +1165,9 @@ __global__ void __launch_bounds__(128) ds_sparse_mla_attn_varlen_kernel(
     const float* __restrict__ sin_tab,
     const int32_t* __restrict__ slot_of_tok,
     const int32_t* __restrict__ pos_of_tok,
+    const int32_t* __restrict__ cmp_topk_idxs,
     __nv_bfloat16* __restrict__ Out,
-    int T, int n_heads, int win, int compress_ratio, int rope_dim, float softmax_scale
+    int T, int n_heads, int win, int compress_ratio, int cmp_topk_len, int rope_dim, float softmax_scale
 ) {
     int t = blockIdx.x;
     int h = blockIdx.y;
@@ -1180,7 +1181,9 @@ __global__ void __launch_bounds__(128) ds_sparse_mla_attn_varlen_kernel(
     const __nv_bfloat16* KV_cmp = cmp_ptrs ? cmp_ptrs[s] : nullptr;
     int win_n = (pos + 1 < win) ? (pos + 1) : win;
     int cmp_n = (compress_ratio > 0 && KV_cmp) ? ((pos + 1) / compress_ratio) : 0;
-    int tot = win_n + cmp_n;
+    bool use_topk = (cmp_topk_idxs != nullptr && cmp_topk_len > 0 && cmp_n > cmp_topk_len);
+    int eff_cmp_n = use_topk ? cmp_topk_len : cmp_n;
+    int tot = win_n + eff_cmp_n;
 
     const uint4* q4 = reinterpret_cast<const uint4*>(Q + ((size_t)t * n_heads + h) * 512);
     uint4 qu0 = __ldg(&q4[lane]);
@@ -1211,7 +1214,9 @@ __global__ void __launch_bounds__(128) ds_sparse_mla_attn_varlen_kernel(
             int slot = (win_base_pos + i) % (win << 1);
             kv_ptr = KV_win + (size_t)slot * 512;
         } else {
-            kv_ptr = KV_cmp + (size_t)(i - win_n) * 512;
+            int ci = use_topk ? __ldg(&cmp_topk_idxs[(size_t)t * cmp_topk_len + (i - win_n)]) : (i - win_n);
+            if (ci < 0) continue;
+            kv_ptr = KV_cmp + (size_t)ci * 512;
         }
         const uint4* kv4 = reinterpret_cast<const uint4*>(kv_ptr);
         uint4 ku0 = __ldg(&kv4[lane]);
@@ -1348,8 +1353,9 @@ __global__ void __launch_bounds__(256) ds_sparse_mla_attn_varlen_16h_kernel(
     const float* __restrict__ sin_tab,
     const int32_t* __restrict__ slot_of_tok,
     const int32_t* __restrict__ pos_of_tok,
+    const int32_t* __restrict__ cmp_topk_idxs,
     __nv_bfloat16* __restrict__ Out,
-    int T, int win, int compress_ratio, int rope_dim, float softmax_scale
+    int T, int win, int compress_ratio, int cmp_topk_len, int rope_dim, float softmax_scale
 ) {
     int t = blockIdx.x;
     if (t >= T) return;
@@ -1366,7 +1372,9 @@ __global__ void __launch_bounds__(256) ds_sparse_mla_attn_varlen_16h_kernel(
     const __nv_bfloat16* KV_cmp = cmp_ptrs ? cmp_ptrs[s] : nullptr;
     int win_n = (pos + 1 < win) ? (pos + 1) : win;
     int cmp_n = (compress_ratio > 0 && KV_cmp) ? ((pos + 1) / compress_ratio) : 0;
-    int tot = win_n + cmp_n;
+    bool use_topk = (cmp_topk_idxs != nullptr && cmp_topk_len > 0 && cmp_n > cmp_topk_len);
+    int eff_cmp_n = use_topk ? cmp_topk_len : cmp_n;
+    int tot = win_n + eff_cmp_n;
     int win_base_pos = pos + 1 - win_n;
 
     // Only 25 KB static SMEM -> 3-4 CTAs/SM!
@@ -1412,10 +1420,16 @@ __global__ void __launch_bounds__(256) ds_sparse_mla_attn_varlen_16h_kernel(
             uint4 v = make_uint4(0, 0, 0, 0);
             if (r < n_cur) {
                 int i = b + r;
-                const __nv_bfloat16* kv_ptr = (i < win_n)
-                    ? (KV_win + (size_t)((win_base_pos + i) % (win << 1)) * 512)
-                    : (KV_cmp + (size_t)(i - win_n) * 512);
-                v = __ldg(reinterpret_cast<const uint4*>(kv_ptr) + col4);
+                if (i < win_n) {
+                    const __nv_bfloat16* kv_ptr = KV_win + (size_t)((win_base_pos + i) % (win << 1)) * 512;
+                    v = __ldg(reinterpret_cast<const uint4*>(kv_ptr) + col4);
+                } else {
+                    int ci = use_topk ? __ldg(&cmp_topk_idxs[(size_t)t * cmp_topk_len + (i - win_n)]) : (i - win_n);
+                    if (ci >= 0) {
+                        const __nv_bfloat16* kv_ptr = KV_cmp + (size_t)ci * 512;
+                        v = __ldg(reinterpret_cast<const uint4*>(kv_ptr) + col4);
+                    }
+                }
             }
             *reinterpret_cast<uint4*>(&sKV[r][col4 << 3]) = v;
         }
@@ -3306,6 +3320,7 @@ __global__ void __launch_bounds__(256) tc_varlen_comp_r2_slot_kernel(
     float* const* __restrict__ st_sc_ptrs,       // [B] ([2, head_dim])
     float* const* __restrict__ lkv_ptrs,         // [B] ([8, head_dim], nullable)
     float* const* __restrict__ lsc_ptrs,         // [B] ([8, head_dim], nullable)
+    __nv_bfloat16* __restrict__ out_norm_latents,// [T, head_dim] nullable (pre-RoPE for idx_k!)
     const int32_t* __restrict__ slot_of_tok,     // [T]
     const int32_t* __restrict__ pos_of_tok,      // [T]
     int B, int T, int head_dim, int rope_dim, float norm_eps
@@ -3372,13 +3387,19 @@ __global__ void __launch_bounds__(256) tc_varlen_comp_r2_slot_kernel(
             v1 = __bfloat162float(__float2bfloat16(v1 * inv * __bfloat162float(norm_w[tid + 256])));
             s_buf[tid] = v0;
             s_buf[tid + 256] = v1;
+            if (out_norm_latents) {
+                __nv_bfloat16* nout = out_norm_latents + (size_t)ti * head_dim;
+                nout[tid] = __float2bfloat16(v0);
+                nout[tid + 256] = __float2bfloat16(v1);
+            }
             __syncthreads();
-            // Complex RoPE on last rope_dim elements
+            // Complex RoPE on last rope_dim elements at exact even pair position (pos & ~1)
+            int rpos = pos & ~1;
             int half = rope_dim >> 1;
             int rstart = head_dim - rope_dim;
             if (tid < half) {
-                float c = __ldg(&cos_tab[(size_t)pos * half + tid]);
-                float sv = __ldg(&sin_tab[(size_t)pos * half + tid]);
+                float c = __ldg(&cos_tab[(size_t)rpos * half + tid]);
+                float sv = __ldg(&sin_tab[(size_t)rpos * half + tid]);
                 float x0 = s_buf[rstart + 2 * tid];
                 float x1 = s_buf[rstart + 2 * tid + 1];
                 s_buf[rstart + 2 * tid]     = __bfloat162float(__float2bfloat16(x0 * c - x1 * sv));
@@ -5522,7 +5543,7 @@ void fuego_launch_ds_varlen_comp_r2(
     const float* comp_kv_f32, const float* comp_sc_f32, const void* norm_w,
     const float* cos_tab, const float* sin_tab,
     void* const* cmp_ptrs_dev, void* const* st_kv_ptrs_dev, void* const* st_sc_ptrs_dev,
-    void* const* lkv_ptrs_dev, void* const* lsc_ptrs_dev,
+    void* const* lkv_ptrs_dev, void* const* lsc_ptrs_dev, void* out_norm_latents,
     const int32_t* slot_of_tok, const int32_t* pos_of_tok,
     int B, int T, int head_dim, int rope_dim, float norm_eps, cudaStream_t stream
 ) {
@@ -5535,6 +5556,7 @@ void fuego_launch_ds_varlen_comp_r2(
         reinterpret_cast<float* const*>(st_sc_ptrs_dev),
         reinterpret_cast<float* const*>(lkv_ptrs_dev),
         reinterpret_cast<float* const*>(lsc_ptrs_dev),
+        reinterpret_cast<__nv_bfloat16*>(out_norm_latents),
         slot_of_tok, pos_of_tok, B, T, head_dim, rope_dim, norm_eps
     );
 }
@@ -5581,17 +5603,18 @@ void fuego_launch_ds_sparse_mla_attn_batched(
 void fuego_launch_ds_sparse_mla_attn_varlen(
     const void* Q, const void* const* win_ptrs_dev, const void* const* cmp_ptrs_dev,
     const float* attn_sink, const float* cos_tab, const float* sin_tab,
-    const int32_t* slot_of_tok, const int32_t* pos_of_tok, void* Out,
-    int T, int n_heads, int win, int compress_ratio, int rope_dim, float softmax_scale, cudaStream_t stream
+    const int32_t* slot_of_tok, const int32_t* pos_of_tok,
+    const int32_t* cmp_topk_idxs, void* Out,
+    int T, int n_heads, int win, int compress_ratio, int cmp_topk_len, int rope_dim, float softmax_scale, cudaStream_t stream
 ) {
-    if (n_heads == 16) {
+    if (T >= 12 && n_heads == 16) {
         ds_sparse_mla_attn_varlen_16h_kernel<<<T, 256, 0, stream>>>(
             reinterpret_cast<const __nv_bfloat16*>(Q),
             reinterpret_cast<const __nv_bfloat16* const*>(win_ptrs_dev),
             reinterpret_cast<const __nv_bfloat16* const*>(cmp_ptrs_dev),
-            attn_sink, cos_tab, sin_tab, slot_of_tok, pos_of_tok,
+            attn_sink, cos_tab, sin_tab, slot_of_tok, pos_of_tok, cmp_topk_idxs,
             reinterpret_cast<__nv_bfloat16*>(Out),
-            T, win, compress_ratio, rope_dim, softmax_scale
+            T, win, compress_ratio, cmp_topk_len, rope_dim, softmax_scale
         );
         return;
     }
@@ -5599,9 +5622,9 @@ void fuego_launch_ds_sparse_mla_attn_varlen(
         reinterpret_cast<const __nv_bfloat16*>(Q),
         reinterpret_cast<const __nv_bfloat16* const*>(win_ptrs_dev),
         reinterpret_cast<const __nv_bfloat16* const*>(cmp_ptrs_dev),
-        attn_sink, cos_tab, sin_tab, slot_of_tok, pos_of_tok,
+        attn_sink, cos_tab, sin_tab, slot_of_tok, pos_of_tok, cmp_topk_idxs,
         reinterpret_cast<__nv_bfloat16*>(Out),
-        T, n_heads, win, compress_ratio, rope_dim, softmax_scale
+        T, n_heads, win, compress_ratio, cmp_topk_len, rope_dim, softmax_scale
     );
 }
 
@@ -6205,5 +6228,244 @@ extern "C" void fuego_launch_ds_wire_fp8_reduce3_bf16_colslice(
         reinterpret_cast<const uint8_t*>(rx2),
         reinterpret_cast<const uint8_t*>(rx3),
         n_rows, stride_cols, col0, slice_cols
+    );
+}
+
+// ============================================================================
+// Varlen Per-Slot Sparse Indexer Kernels (enables exact 8K+ Continuous Batching!)
+// ============================================================================
+__global__ void __launch_bounds__(256) tc_fill_varlen_latent_pos_kernel(
+    const int32_t* __restrict__ pos_of_tok,
+    int32_t* __restrict__ latent_pos_out,
+    int T, int compress_ratio
+) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= T) return;
+    int p = pos_of_tok[i];
+    latent_pos_out[i] = (compress_ratio > 1) ? (p & ~1) : p;
+}
+
+__global__ void __launch_bounds__(128) tc_varlen_scatter_idx_k_kernel(
+    const __nv_bfloat16* __restrict__ idx_k_tmp,
+    __nv_bfloat16* const* __restrict__ idx_k_ptrs,
+    const int32_t* __restrict__ slot_of_tok,
+    const int32_t* __restrict__ pos_of_tok,
+    int T, int compress_ratio, int ihd
+) {
+    int t = blockIdx.x;
+    if (t >= T) return;
+    int pos = pos_of_tok[t];
+    if (compress_ratio > 1 && (pos & 1) == 0) return;
+    int s = slot_of_tok[t];
+    __nv_bfloat16* dst_base = idx_k_ptrs[s];
+    if (!dst_base) return;
+    int cpos = (compress_ratio > 1) ? (pos >> 1) : pos;
+    int n8 = ihd >> 3;
+    const uint4* src = reinterpret_cast<const uint4*>(idx_k_tmp + (size_t)t * ihd);
+    uint4* dst = reinterpret_cast<uint4*>(dst_base + (size_t)cpos * ihd);
+    for (int vi = threadIdx.x; vi < n8; vi += blockDim.x) {
+        dst[vi] = __ldg(&src[vi]);
+    }
+}
+
+__global__ void __launch_bounds__(256) ds_indexer_score_varlen_bf16_kernel(
+    const __nv_bfloat16* __restrict__ Q_idx,
+    const __nv_bfloat16* const* __restrict__ idx_k_ptrs,
+    const float* __restrict__ weights,
+    const int32_t* __restrict__ slot_of_tok,
+    const int32_t* __restrict__ pos_of_tok,
+    __nv_bfloat16* __restrict__ scores_bf16,
+    int T, int n_heads, int compress_ratio, int max_cmp_len
+) {
+    int warp_id = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int j = blockIdx.x * 8 + warp_id;
+    int t = blockIdx.y;
+    if (j >= max_cmp_len || t >= T) return;
+
+    int pos = pos_of_tok[t];
+    int clen = (pos + 1) / compress_ratio;
+    if (j >= clen) {
+        if (lane == 0) scores_bf16[(size_t)t * max_cmp_len + j] = __float2bfloat16(0.0f);
+        return;
+    }
+    int s = slot_of_tok[t];
+    const __nv_bfloat16* K_idx = idx_k_ptrs[s];
+    const __nv_bfloat162* k2 = reinterpret_cast<const __nv_bfloat162*>(K_idx + (size_t)j * 128);
+    float2 k0 = __bfloat1622float2(__ldg(&k2[lane * 2]));
+    float2 k1 = __bfloat1622float2(__ldg(&k2[lane * 2 + 1]));
+
+    float total = 0.0f;
+    const __nv_bfloat162* q_base = reinterpret_cast<const __nv_bfloat162*>(Q_idx + (size_t)t * n_heads * 128);
+    const float* w_row = weights + (size_t)t * n_heads;
+    for (int h = 0; h < n_heads; ++h) {
+        const __nv_bfloat162* q2 = q_base + (size_t)h * 64;
+        float2 q0 = __bfloat1622float2(__ldg(&q2[lane * 2]));
+        float2 q1 = __bfloat1622float2(__ldg(&q2[lane * 2 + 1]));
+        float dot = fmaf(q0.x, k0.x, fmaf(q0.y, k0.y, fmaf(q1.x, k1.x, q1.y * k1.y)));
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) dot += __shfl_down_sync(0xFFFFFFFFu, dot, off);
+        if (lane == 0 && dot > 0.0f) {
+            total = fmaf(dot, w_row[h], total);
+        }
+    }
+    if (lane == 0) scores_bf16[(size_t)t * max_cmp_len + j] = __float2bfloat16(total);
+}
+
+__device__ __forceinline__ uint16_t tc_bf16_to_sortable_u16(uint16_t bits) {
+    return (bits & 0x8000u) ? (uint16_t)(~bits) : (uint16_t)(bits ^ 0x8000u);
+}
+
+__global__ void __launch_bounds__(256) ds_indexer_topk_varlen_gpu_kernel(
+    const __nv_bfloat16* __restrict__ scores_bf16,
+    const int32_t* __restrict__ pos_of_tok,
+    int32_t* __restrict__ out_cmp_topk,
+    int T, int compress_ratio, int max_cmp_len, int cmp_topk_len
+) {
+    int qi = blockIdx.x;
+    if (qi >= T) return;
+    int tid = threadIdx.x;
+    int32_t* dst = out_cmp_topk + (size_t)qi * cmp_topk_len;
+    int clen = (pos_of_tok[qi] + 1) / compress_ratio;
+    if (clen > max_cmp_len) clen = max_cmp_len;
+
+    if (clen <= cmp_topk_len) {
+        for (int k = tid; k < cmp_topk_len; k += 256) {
+            dst[k] = (k < clen) ? k : -1;
+        }
+        return;
+    }
+
+    const uint16_t* row_u16 = reinterpret_cast<const uint16_t*>(scores_bf16 + (size_t)qi * max_cmp_len);
+    __shared__ uint32_t s_hist[256];
+    __shared__ uint32_t s_keep[512];
+    __shared__ int32_t  s_woff[512];
+    __shared__ uint32_t s_meta[4];
+
+    s_hist[tid] = 0;
+    __syncthreads();
+    for (int j = tid; j < clen; j += 256) {
+        uint16_t key = tc_bf16_to_sortable_u16(__ldg(&row_u16[j]));
+        atomicAdd(&s_hist[key >> 8], 1u);
+    }
+    __syncthreads();
+    if (tid == 0) {
+        uint32_t acc = 0;
+        int cut_hi = 0;
+        for (int b = 255; b >= 0; --b) {
+            if (acc + s_hist[b] >= (uint32_t)cmp_topk_len) { cut_hi = b; break; }
+            acc += s_hist[b];
+        }
+        s_meta[0] = (uint32_t)cut_hi;
+        s_meta[3] = acc;
+    }
+    __syncthreads();
+
+    uint32_t cut_hi = s_meta[0];
+    s_hist[tid] = 0;
+    __syncthreads();
+    for (int j = tid; j < clen; j += 256) {
+        uint16_t key = tc_bf16_to_sortable_u16(__ldg(&row_u16[j]));
+        if ((uint32_t)(key >> 8) == cut_hi) atomicAdd(&s_hist[key & 0xFFu], 1u);
+    }
+    __syncthreads();
+    if (tid == 0) {
+        uint32_t acc = s_meta[3];
+        int cut_lo = 0;
+        for (int b = 255; b >= 0; --b) {
+            if (acc + s_hist[b] >= (uint32_t)cmp_topk_len) { cut_lo = b; break; }
+            acc += s_hist[b];
+        }
+        s_meta[1] = (cut_hi << 8) | (uint32_t)cut_lo;
+        s_meta[2] = (uint32_t)cmp_topk_len - acc;
+    }
+    __syncthreads();
+
+    uint16_t thresh = (uint16_t)s_meta[1];
+    int n_words = (clen + 31) >> 5;
+    for (int w = tid; w < n_words; w += 256) s_keep[w] = 0u;
+    __syncthreads();
+
+    for (int j = tid; j < clen; j += 256) {
+        uint16_t key = tc_bf16_to_sortable_u16(__ldg(&row_u16[j]));
+        if (key > thresh) atomicOr(&s_keep[j >> 5], 1u << (j & 31));
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        uint32_t ties = s_meta[2];
+        if (ties > 0) {
+            for (int j = 0; j < clen && ties > 0; ++j) {
+                uint16_t key = tc_bf16_to_sortable_u16(__ldg(&row_u16[j]));
+                if (key == thresh) {
+                    s_keep[j >> 5] |= (1u << (j & 31));
+                    ties--;
+                }
+            }
+        }
+        int off = 0;
+        for (int w = 0; w < n_words; ++w) {
+            s_woff[w] = off;
+            off += __popc(s_keep[w]);
+        }
+    }
+    __syncthreads();
+
+    for (int w = tid; w < n_words; w += 256) {
+        uint32_t mask = s_keep[w];
+        int base_out = s_woff[w];
+        while (mask) {
+            int b = __ffs(mask) - 1;
+            mask &= (mask - 1u);
+            if (base_out < cmp_topk_len) dst[base_out++] = (w << 5) + b;
+        }
+    }
+}
+
+extern "C" void fuego_launch_ds_fill_varlen_latent_pos(
+    const int32_t* pos_of_tok, int32_t* latent_pos_out, int T, int compress_ratio, cudaStream_t stream
+) {
+    if (T <= 0) return;
+    tc_fill_varlen_latent_pos_kernel<<<(T + 255) / 256, 256, 0, stream>>>(
+        pos_of_tok, latent_pos_out, T, compress_ratio
+    );
+}
+
+extern "C" void fuego_launch_ds_varlen_scatter_idx_k(
+    const void* idx_k_tmp, void* const* idx_k_ptrs_dev,
+    const int32_t* slot_of_tok, const int32_t* pos_of_tok,
+    int T, int compress_ratio, int ihd, cudaStream_t stream
+) {
+    if (T <= 0) return;
+    tc_varlen_scatter_idx_k_kernel<<<T, 128, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(idx_k_tmp),
+        reinterpret_cast<__nv_bfloat16* const*>(idx_k_ptrs_dev),
+        slot_of_tok, pos_of_tok, T, compress_ratio, ihd
+    );
+}
+
+extern "C" void fuego_launch_ds_indexer_score_varlen_bf16(
+    const void* Q_idx, const void* const* idx_k_ptrs_dev, const float* weights,
+    const int32_t* slot_of_tok, const int32_t* pos_of_tok, void* scores_bf16,
+    int T, int n_heads, int compress_ratio, int max_cmp_len, cudaStream_t stream
+) {
+    if (T <= 0 || max_cmp_len <= 0) return;
+    ds_indexer_score_varlen_bf16_kernel<<<dim3((max_cmp_len + 7) / 8, T), 256, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(Q_idx),
+        reinterpret_cast<const __nv_bfloat16* const*>(idx_k_ptrs_dev),
+        weights, slot_of_tok, pos_of_tok,
+        reinterpret_cast<__nv_bfloat16*>(scores_bf16),
+        T, n_heads, compress_ratio, max_cmp_len
+    );
+}
+
+extern "C" void fuego_launch_ds_indexer_topk_varlen_gpu(
+    const void* scores_bf16, const int32_t* pos_of_tok, int32_t* out_cmp_topk,
+    int T, int compress_ratio, int max_cmp_len, int cmp_topk_len, cudaStream_t stream
+) {
+    if (T <= 0 || cmp_topk_len <= 0) return;
+    ds_indexer_topk_varlen_gpu_kernel<<<T, 256, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(scores_bf16),
+        pos_of_tok, out_cmp_topk, T, compress_ratio, max_cmp_len, cmp_topk_len
     );
 }

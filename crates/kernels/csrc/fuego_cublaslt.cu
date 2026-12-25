@@ -4873,7 +4873,7 @@ static int fuego_moe_wnat_prefill_dispatch(
     bool gu_only      = (out_bf16 == nullptr) || (skip_memset == 2);
     bool do_memset    = (skip_memset == 0);
     bool use_smallcnt = false;
-    bool use_f32_w2   = (!gu_only && out_bf16 != nullptr && T <= 64);
+    bool use_f32_w2   = (!gu_only && out_bf16 != nullptr && T <= 80);
     int max_cold = min(n_experts, n_tk);
     bool split_hot = (s_use_gu_n128 || s_use_gu_v6 || s_use_gu_v7);
     int max_mid  = min(n_experts, n_tk / 9 + 1) + (split_hot ? 0 : ((n_tk + 63) / 64 + 1));
@@ -5162,8 +5162,189 @@ static int fuego_moe_wnat_prefill_dispatch(
             cudaEventDestroy(ev0); cudaEventDestroy(ev1); cudaEventDestroy(ev2); cudaEventDestroy(ev3);
         }
     }
+    if (use_hot_lt && g_hot_offs_host && g_hot_offs_ev) {
+        if (do_memset && !use_fused_cold) {
+            cudaMemsetAsync(out_bf16, 0, out_elems * sizeof(__nv_bfloat16), stream);
+            do_memset = false;
+        }
+        cudaEventSynchronize(g_hot_offs_ev);
+        int max_c_hot = 0, n_hot_e = 0;
+        for (int e = 0; e < n_experts; ++e) {
+            int c = g_hot_offs_host[e + 1] - g_hot_offs_host[e];
+            if (c >= hot_lt_min) { if (c > max_c_hot) max_c_hot = c; n_hot_e++; }
+        }
+        if (n_hot_e > 0) {
+            auto bucket_c = [](int c) -> int {
+                if (c <= 512) return (c + 63) & ~63;
+                return (c + 127) & ~127;
+            };
+            int max_cpad = bucket_c(max_c_hot);
+            int max_cspad = (max_cpad + 127) & ~127;
+            int gu_kb16_tiles = ((hidden >> 4) + 3) >> 2;
+            int w2_kb16_tiles = ((inter_local >> 4) + 3) >> 2;
+            int gu_mpad = (inter_local + 127) & ~127;
+            int w2_mpad = (hidden + 127) & ~127;
+
+            static uint8_t* g_hot_w = nullptr; static size_t g_hot_w_cap = 0;
+            static uint8_t* g_hot_sa_gu = nullptr; static size_t g_hot_sa_gu_cap = 0;
+            static uint8_t* g_hot_sa_w2 = nullptr; static size_t g_hot_sa_w2_cap = 0;
+            static uint8_t* g_hot_x4 = nullptr; static size_t g_hot_x4_cap = 0;
+            static uint8_t* g_hot_sb = nullptr; static size_t g_hot_sb_cap = 0;
+            static __nv_bfloat16* g_hot_g = nullptr; static size_t g_hot_g_cap = 0;
+            static __nv_bfloat16* g_hot_u = nullptr; static size_t g_hot_u_cap = 0;
+            static __nv_bfloat16* g_hot_y = nullptr; static size_t g_hot_y_cap = 0;
+            static uint8_t* g_hot_m4 = nullptr; static size_t g_hot_m4_cap = 0;
+            static uint8_t* g_hot_ms = nullptr; static size_t g_hot_ms_cap = 0;
+
+            size_t need_w = max((size_t)inter_local * (hidden >> 1), (size_t)hidden * (inter_local >> 1));
+            size_t need_sa_gu = (size_t)gu_mpad * (gu_kb16_tiles * 4);
+            size_t need_sa_w2 = (size_t)w2_mpad * (w2_kb16_tiles * 4);
+            uint8_t* dHW = ensure_buf_u8(g_hot_w, g_hot_w_cap, need_w);
+            bool sa_gu_fresh = (need_sa_gu > g_hot_sa_gu_cap);
+            uint8_t* dHSA_gu = ensure_buf_u8(g_hot_sa_gu, g_hot_sa_gu_cap, need_sa_gu);
+            if (sa_gu_fresh) cudaMemsetAsync(dHSA_gu, 0, g_hot_sa_gu_cap, stream);
+            bool sa_w2_fresh = (need_sa_w2 > g_hot_sa_w2_cap);
+            uint8_t* dHSA_w2 = ensure_buf_u8(g_hot_sa_w2, g_hot_sa_w2_cap, need_sa_w2);
+            if (sa_w2_fresh) cudaMemsetAsync(dHSA_w2, 0, g_hot_sa_w2_cap, stream);
+            uint8_t* dHX4 = ensure_buf_u8(g_hot_x4, g_hot_x4_cap, (size_t)max_cpad * (hidden >> 1));
+            uint8_t* dHSB = ensure_buf_u8(g_hot_sb, g_hot_sb_cap, (size_t)max_cspad * (gu_kb16_tiles * 4));
+            uint8_t* dHM4 = ensure_buf_u8(g_hot_m4, g_hot_m4_cap, (size_t)max_cpad * (inter_local >> 1));
+            uint8_t* dHMS = ensure_buf_u8(g_hot_ms, g_hot_ms_cap, (size_t)max_cspad * (w2_kb16_tiles * 4));
+            size_t need_gu_bf = (size_t)max_cpad * inter_local;
+            if (need_gu_bf > g_hot_g_cap) {
+                if (g_hot_g) { cudaFree(g_hot_g); cudaFree(g_hot_u); }
+                g_hot_g_cap = need_gu_bf + (need_gu_bf >> 2);
+                g_hot_u_cap = g_hot_g_cap;
+                cudaMalloc(&g_hot_g, g_hot_g_cap * sizeof(__nv_bfloat16));
+                cudaMalloc(&g_hot_u, g_hot_u_cap * sizeof(__nv_bfloat16));
+            }
+            size_t need_y_bf = (size_t)max_cpad * hidden;
+            if (need_y_bf > g_hot_y_cap) {
+                if (g_hot_y) cudaFree(g_hot_y);
+                g_hot_y_cap = need_y_bf + (need_y_bf >> 2);
+                cudaMalloc(&g_hot_y, g_hot_y_cap * sizeof(__nv_bfloat16));
+            }
+
+            std::lock_guard<std::mutex> lk(g_lt_mu);
+            ensure_lt();
+            cublasLtMatmulDesc_t desc_gu, desc_w2;
+            cublasLtMatmulDescCreate(&desc_gu, CUBLAS_COMPUTE_32F, CUDA_R_32F);
+            cublasLtMatmulDescCreate(&desc_w2, CUBLAS_COMPUTE_32F, CUDA_R_32F);
+            cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
+            cublasLtMatmulMatrixScale_t smode = CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3;
+            for (cublasLtMatmulDesc_t dsc : {desc_gu, desc_w2}) {
+                cublasLtMatmulDescSetAttribute(dsc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT));
+                cublasLtMatmulDescSetAttribute(dsc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN));
+                cublasLtMatmulDescSetAttribute(dsc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &smode, sizeof(smode));
+                cublasLtMatmulDescSetAttribute(dsc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &smode, sizeof(smode));
+            }
+            cublasLtMatmulDescSetAttribute(desc_gu, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &dHSA_gu, sizeof(dHSA_gu));
+            cublasLtMatmulDescSetAttribute(desc_gu, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &dHSB, sizeof(dHSB));
+            cublasLtMatmulDescSetAttribute(desc_w2, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &dHSA_w2, sizeof(dHSA_w2));
+            cublasLtMatmulDescSetAttribute(desc_w2, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &dHMS, sizeof(dHMS));
+
+            cublasLtMatrixLayout_t lA_gu, lA_w2;
+            cublasLtMatrixLayoutCreate(&lA_gu, CUDA_R_4F_E2M1, hidden, inter_local, hidden);
+            cublasLtMatrixLayoutCreate(&lA_w2, CUDA_R_4F_E2M1, inter_local, hidden, inter_local);
+
+            size_t exp_tiles_gu = (size_t)(inter_local >> 4) * (hidden >> 6);
+            size_t exp_tiles_w2 = (size_t)(hidden >> 4) * (inter_local >> 6);
+            int n_tiles_gu = (int)exp_tiles_gu;
+            int n_tiles_w2 = (int)exp_tiles_w2;
+            const uint4* W1u = reinterpret_cast<const uint4*>(W1_nat);
+            const uint16_t* S1u = reinterpret_cast<const uint16_t*>(S1_nat);
+            const uint4* W3u = reinterpret_cast<const uint4*>(W3_nat);
+            const uint16_t* S3u = reinterpret_cast<const uint16_t*>(S3_nat);
+            const uint4* W2u = reinterpret_cast<const uint4*>(W2_nat);
+            const uint16_t* S2u = reinterpret_cast<const uint16_t*>(S2_nat);
+
+            auto get_algo = [&](int M, int N, int K, cublasLtMatmulDesc_t dsc, cublasLtMatrixLayout_t lA, cublasLtMatrixLayout_t lB, cublasLtMatrixLayout_t lC) -> FuegoLtAlgo {
+                uint64_t key = algo_key(3, M, N, K, (int)CUDA_R_16BF);
+                auto it = g_algo_cache.find(key);
+                if (it != g_algo_cache.end()) return it->second;
+                cublasLtMatmulPreference_t pref; cublasLtMatmulPreferenceCreate(&pref);
+                size_t wsb = FUEGO_LT_WS_BYTES;
+                cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &wsb, sizeof(wsb));
+                cublasLtMatmulHeuristicResult_t res; int ret = 0;
+                cublasStatus_t st = cublasLtMatmulAlgoGetHeuristic(g_fuego_lt, dsc, lA, lB, lC, lC, pref, 1, &res, &ret);
+                cublasLtMatmulPreferenceDestroy(pref);
+                FuegoLtAlgo ent{}; ent.ok = (st == CUBLAS_STATUS_SUCCESS && ret > 0);
+                if (ent.ok) ent.algo = res.algo;
+                g_algo_cache[key] = ent;
+                return ent;
+            };
+
+            float alpha_gu = 1.0f / 4096.0f, alpha_w2 = 1.0f / 256.0f, beta0 = 0.0f;
+            int gather_x = max(hidden >> 5, gu_kb16_tiles * 4);
+            for (int e = 0; e < n_experts; ++e) {
+                int g0 = g_hot_offs_host[e], g1 = g_hot_offs_host[e + 1], c = g1 - g0;
+                if (c < hot_lt_min) continue;
+                int c_pad = bucket_c(c);
+                int c_spad = (c_pad + 127) & ~127;
+
+                fuego_moe_hot_gather_x4_swizz_kernel<<<dim3((gather_x + 255) / 256, c_spad), 256, 0, stream>>>(
+                    dX4, dXs, g_moe_tki, g0, c, c_pad, c_spad, top_k, hidden, gu_kb16_tiles, dHX4, dHSB
+                );
+
+                cublasLtMatrixLayout_t lB_gu, lC_gu, lB_w2, lC_w2;
+                cublasLtMatrixLayoutCreate(&lB_gu, CUDA_R_4F_E2M1, hidden, c_pad, hidden);
+                cublasLtMatrixLayoutCreate(&lC_gu, CUDA_R_16BF, inter_local, c_pad, inter_local);
+                cublasLtMatrixLayoutCreate(&lB_w2, CUDA_R_4F_E2M1, inter_local, c_pad, inter_local);
+                cublasLtMatrixLayoutCreate(&lC_w2, CUDA_R_16BF, hidden, c_pad, hidden);
+
+                FuegoLtAlgo algo_gu = get_algo(inter_local, c_pad, hidden, desc_gu, lA_gu, lB_gu, lC_gu);
+                FuegoLtAlgo algo_w2 = get_algo(hidden, c_pad, inter_local, desc_w2, lA_w2, lB_w2, lC_w2);
+                if (!algo_gu.ok || !algo_w2.ok) {
+                    static bool s_warned_hot_lt = false;
+                    if (!s_warned_hot_lt) {
+                        s_warned_hot_lt = true;
+                        fprintf(stderr, "[MOE-HOT-LT WARN] heuristic failed for c=%d c_pad=%d gu=%d w2=%d\n",
+                            c, c_pad, (int)algo_gu.ok, (int)algo_w2.ok);
+                    }
+                }
+
+                fuego_unpack_wnat_expert_to_row_swizz_kernel<<<(n_tiles_gu + 3) / 4, 128, 0, stream>>>(
+                    W1u + (size_t)e * exp_tiles_gu * 32, S1u + (size_t)e * exp_tiles_gu * 16,
+                    dHW, dHSA_gu, inter_local, hidden, gu_kb16_tiles
+                );
+                if (algo_gu.ok) {
+                    cublasLtMatmul(g_fuego_lt, desc_gu, &alpha_gu, dHW, lA_gu, dHX4, lB_gu, &beta0,
+                                   g_hot_g, lC_gu, g_hot_g, lC_gu, &algo_gu.algo, g_fuego_lt_ws, FUEGO_LT_WS_BYTES, stream);
+                }
+                fuego_unpack_wnat_expert_to_row_swizz_kernel<<<(n_tiles_gu + 3) / 4, 128, 0, stream>>>(
+                    W3u + (size_t)e * exp_tiles_gu * 32, S3u + (size_t)e * exp_tiles_gu * 16,
+                    dHW, dHSA_gu, inter_local, hidden, gu_kb16_tiles
+                );
+                if (algo_gu.ok) {
+                    cublasLtMatmul(g_fuego_lt, desc_gu, &alpha_gu, dHW, lA_gu, dHX4, lB_gu, &beta0,
+                                   g_hot_u, lC_gu, g_hot_u, lC_gu, &algo_gu.algo, g_fuego_lt_ws, FUEGO_LT_WS_BYTES, stream);
+                }
+                int tot_hw = c_spad * (w2_kb16_tiles * 4);
+                fuego_moe_hot_swiglu_nvfp4_swizz_kernel<<<(tot_hw + 127) / 128, 256, 0, stream>>>(
+                    g_hot_g, g_hot_u, topk_weights, g_moe_tki, g0, dHM4, dHMS,
+                    c, c_pad, c_spad, inter_local, w2_kb16_tiles, swiglu_limit
+                );
+                fuego_unpack_wnat_expert_to_row_swizz_kernel<<<(n_tiles_w2 + 3) / 4, 128, 0, stream>>>(
+                    W2u + (size_t)e * exp_tiles_w2 * 32, S2u + (size_t)e * exp_tiles_w2 * 16,
+                    dHW, dHSA_w2, hidden, inter_local, w2_kb16_tiles
+                );
+                if (algo_w2.ok) {
+                    cublasLtMatmul(g_fuego_lt, desc_w2, &alpha_w2, dHW, lA_w2, dHM4, lB_w2, &beta0,
+                                   g_hot_y, lC_w2, g_hot_y, lC_w2, &algo_w2.algo, g_fuego_lt_ws, FUEGO_LT_WS_BYTES, stream);
+                }
+                fuego_moe_hot_scatter_add_bf16_kernel<<<dim3(((hidden >> 3) + 255) / 256, c), 256, 0, stream>>>(
+                    g_hot_y, g_moe_tki, g0, c, top_k, hidden, reinterpret_cast<__nv_bfloat16*>(out_bf16)
+                );
+
+                cublasLtMatrixLayoutDestroy(lB_gu); cublasLtMatrixLayoutDestroy(lC_gu);
+                cublasLtMatrixLayoutDestroy(lB_w2); cublasLtMatrixLayoutDestroy(lC_w2);
+            }
+            cublasLtMatrixLayoutDestroy(lA_gu); cublasLtMatrixLayoutDestroy(lA_w2);
+            cublasLtMatmulDescDestroy(desc_gu); cublasLtMatmulDescDestroy(desc_w2);
+        }
+    }
     if (gu_only) {
-        // GU-only mode (plus fused_cold already joined if out_bf16 != null): caller launches 4-slice W2!
+        // GU-only mode (plus fused_cold and hot_lt already accumulated into out_bf16): caller launches 4-slice W2!
         return 1;
     }
     int n_m64 = (hidden + 63) / 64;
@@ -5201,7 +5382,7 @@ static int fuego_moe_wnat_prefill_dispatch(
             reinterpret_cast<__nv_bfloat16*>(out_bf16), top_k, hidden, inter_local
         );
     } else {
-        if (!skip_memset && !use_fused_cold) {
+        if (do_memset && !use_fused_cold) {
             cudaMemsetAsync(out_bf16, 0, out_elems * sizeof(__nv_bfloat16), stream);
         }
         if (s_use_w2_v5 && (hidden & 127) == 0) {
@@ -5224,190 +5405,6 @@ static int fuego_moe_wnat_prefill_dispatch(
         if (cold_event_pending) {
             cudaStreamWaitEvent(stream, g_moe_ev_cold_done, 0);
             cold_event_pending = false;
-        }
-        // L2-Hot 450-TFLOPS cuBLASLt MXFP4 pass for hot experts (c >= hot_lt_min)!
-        if (use_hot_lt && g_hot_offs_host && g_hot_offs_ev) {
-            cudaEventSynchronize(g_hot_offs_ev);
-            int max_c_hot = 0, n_hot_e = 0;
-            for (int e = 0; e < n_experts; ++e) {
-                int c = g_hot_offs_host[e + 1] - g_hot_offs_host[e];
-                if (c >= hot_lt_min) { if (c > max_c_hot) max_c_hot = c; n_hot_e++; }
-            }
-            if (n_hot_e > 0) {
-                auto bucket_c = [](int c) -> int {
-                    if (c <= 512) return (c + 63) & ~63;
-                    return (c + 127) & ~127;
-                };
-                int max_cpad = bucket_c(max_c_hot);
-                int max_cspad = (max_cpad + 127) & ~127;
-                int gu_kb16_tiles = ((hidden >> 4) + 3) >> 2;
-                int w2_kb16_tiles = ((inter_local >> 4) + 3) >> 2;
-                int gu_mpad = (inter_local + 127) & ~127;
-                int w2_mpad = (hidden + 127) & ~127;
-
-                static uint8_t* g_hot_w = nullptr; static size_t g_hot_w_cap = 0;
-                static uint8_t* g_hot_sa_gu = nullptr; static size_t g_hot_sa_gu_cap = 0;
-                static uint8_t* g_hot_sa_w2 = nullptr; static size_t g_hot_sa_w2_cap = 0;
-                static uint8_t* g_hot_x4 = nullptr; static size_t g_hot_x4_cap = 0;
-                static uint8_t* g_hot_sb = nullptr; static size_t g_hot_sb_cap = 0;
-                static __nv_bfloat16* g_hot_g = nullptr; static size_t g_hot_g_cap = 0;
-                static __nv_bfloat16* g_hot_u = nullptr; static size_t g_hot_u_cap = 0;
-                static __nv_bfloat16* g_hot_y = nullptr; static size_t g_hot_y_cap = 0;
-                static uint8_t* g_hot_m4 = nullptr; static size_t g_hot_m4_cap = 0;
-                static uint8_t* g_hot_ms = nullptr; static size_t g_hot_ms_cap = 0;
-
-                size_t need_w = max((size_t)inter_local * (hidden >> 1), (size_t)hidden * (inter_local >> 1));
-                size_t need_sa_gu = (size_t)gu_mpad * (gu_kb16_tiles * 4);
-                size_t need_sa_w2 = (size_t)w2_mpad * (w2_kb16_tiles * 4);
-                uint8_t* dHW = ensure_buf_u8(g_hot_w, g_hot_w_cap, need_w);
-                bool sa_gu_fresh = (need_sa_gu > g_hot_sa_gu_cap);
-                uint8_t* dHSA_gu = ensure_buf_u8(g_hot_sa_gu, g_hot_sa_gu_cap, need_sa_gu);
-                if (sa_gu_fresh) cudaMemsetAsync(dHSA_gu, 0, g_hot_sa_gu_cap, stream);
-                bool sa_w2_fresh = (need_sa_w2 > g_hot_sa_w2_cap);
-                uint8_t* dHSA_w2 = ensure_buf_u8(g_hot_sa_w2, g_hot_sa_w2_cap, need_sa_w2);
-                if (sa_w2_fresh) cudaMemsetAsync(dHSA_w2, 0, g_hot_sa_w2_cap, stream);
-                uint8_t* dHX4 = ensure_buf_u8(g_hot_x4, g_hot_x4_cap, (size_t)max_cpad * (hidden >> 1));
-                uint8_t* dHSB = ensure_buf_u8(g_hot_sb, g_hot_sb_cap, (size_t)max_cspad * (gu_kb16_tiles * 4));
-                uint8_t* dHM4 = ensure_buf_u8(g_hot_m4, g_hot_m4_cap, (size_t)max_cpad * (inter_local >> 1));
-                uint8_t* dHMS = ensure_buf_u8(g_hot_ms, g_hot_ms_cap, (size_t)max_cspad * (w2_kb16_tiles * 4));
-                size_t need_gu_bf = (size_t)max_cpad * inter_local;
-                if (need_gu_bf > g_hot_g_cap) {
-                    if (g_hot_g) { cudaFree(g_hot_g); cudaFree(g_hot_u); }
-                    g_hot_g_cap = need_gu_bf + (need_gu_bf >> 2);
-                    g_hot_u_cap = g_hot_g_cap;
-                    cudaMalloc(&g_hot_g, g_hot_g_cap * sizeof(__nv_bfloat16));
-                    cudaMalloc(&g_hot_u, g_hot_u_cap * sizeof(__nv_bfloat16));
-                }
-                size_t need_y_bf = (size_t)max_cpad * hidden;
-                if (need_y_bf > g_hot_y_cap) {
-                    if (g_hot_y) cudaFree(g_hot_y);
-                    g_hot_y_cap = need_y_bf + (need_y_bf >> 2);
-                    cudaMalloc(&g_hot_y, g_hot_y_cap * sizeof(__nv_bfloat16));
-                }
-
-                std::lock_guard<std::mutex> lk(g_lt_mu);
-                ensure_lt();
-                cublasLtMatmulDesc_t desc_gu, desc_w2;
-                cublasLtMatmulDescCreate(&desc_gu, CUBLAS_COMPUTE_32F, CUDA_R_32F);
-                cublasLtMatmulDescCreate(&desc_w2, CUBLAS_COMPUTE_32F, CUDA_R_32F);
-                cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
-                cublasLtMatmulMatrixScale_t smode = CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3;
-                for (cublasLtMatmulDesc_t dsc : {desc_gu, desc_w2}) {
-                    cublasLtMatmulDescSetAttribute(dsc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT));
-                    cublasLtMatmulDescSetAttribute(dsc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN));
-                    cublasLtMatmulDescSetAttribute(dsc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &smode, sizeof(smode));
-                    cublasLtMatmulDescSetAttribute(dsc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &smode, sizeof(smode));
-                }
-                cublasLtMatmulDescSetAttribute(desc_gu, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &dHSA_gu, sizeof(dHSA_gu));
-                cublasLtMatmulDescSetAttribute(desc_gu, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &dHSB, sizeof(dHSB));
-                cublasLtMatmulDescSetAttribute(desc_w2, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &dHSA_w2, sizeof(dHSA_w2));
-                cublasLtMatmulDescSetAttribute(desc_w2, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &dHMS, sizeof(dHMS));
-
-                cublasLtMatrixLayout_t lA_gu, lA_w2;
-                cublasLtMatrixLayoutCreate(&lA_gu, CUDA_R_4F_E2M1, hidden, inter_local, hidden);
-                cublasLtMatrixLayoutCreate(&lA_w2, CUDA_R_4F_E2M1, inter_local, hidden, inter_local);
-
-                size_t exp_tiles_gu = (size_t)(inter_local >> 4) * (hidden >> 6);
-                size_t exp_tiles_w2 = (size_t)(hidden >> 4) * (inter_local >> 6);
-                int n_tiles_gu = (int)exp_tiles_gu;
-                int n_tiles_w2 = (int)exp_tiles_w2;
-                const uint4* W1u = reinterpret_cast<const uint4*>(W1_nat);
-                const uint16_t* S1u = reinterpret_cast<const uint16_t*>(S1_nat);
-                const uint4* W3u = reinterpret_cast<const uint4*>(W3_nat);
-                const uint16_t* S3u = reinterpret_cast<const uint16_t*>(S3_nat);
-                const uint4* W2u = reinterpret_cast<const uint4*>(W2_nat);
-                const uint16_t* S2u = reinterpret_cast<const uint16_t*>(S2_nat);
-
-                auto get_algo = [&](int M, int N, int K, cublasLtMatmulDesc_t dsc, cublasLtMatrixLayout_t lA, cublasLtMatrixLayout_t lB, cublasLtMatrixLayout_t lC) -> FuegoLtAlgo {
-                    uint64_t key = algo_key(3, M, N, K, (int)CUDA_R_16BF);
-                    auto it = g_algo_cache.find(key);
-                    if (it != g_algo_cache.end()) return it->second;
-                    cublasLtMatmulPreference_t pref; cublasLtMatmulPreferenceCreate(&pref);
-                    size_t wsb = FUEGO_LT_WS_BYTES;
-                    cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &wsb, sizeof(wsb));
-                    cublasLtMatmulHeuristicResult_t res; int ret = 0;
-                    cublasStatus_t st = cublasLtMatmulAlgoGetHeuristic(g_fuego_lt, dsc, lA, lB, lC, lC, pref, 1, &res, &ret);
-                    cublasLtMatmulPreferenceDestroy(pref);
-                    FuegoLtAlgo ent{}; ent.ok = (st == CUBLAS_STATUS_SUCCESS && ret > 0);
-                    if (ent.ok) ent.algo = res.algo;
-                    g_algo_cache[key] = ent;
-                    return ent;
-                };
-
-                float alpha_gu = 1.0f / 4096.0f, alpha_w2 = 1.0f / 256.0f, beta0 = 0.0f;
-                int gather_x = max(hidden >> 5, gu_kb16_tiles * 4);
-                for (int e = 0; e < n_experts; ++e) {
-                    int g0 = g_hot_offs_host[e], g1 = g_hot_offs_host[e + 1], c = g1 - g0;
-                    if (c < hot_lt_min) continue;
-                    int c_pad = bucket_c(c);
-                    int c_spad = (c_pad + 127) & ~127;
-
-                    // 1. Gather c hot tokens -> contiguous (dHX4, dHSB)
-                    fuego_moe_hot_gather_x4_swizz_kernel<<<dim3((gather_x + 255) / 256, c_spad), 256, 0, stream>>>(
-                        dX4, dXs, g_moe_tki, g0, c, c_pad, c_spad, top_k, hidden, gu_kb16_tiles, dHX4, dHSB
-                    );
-
-                    cublasLtMatrixLayout_t lB_gu, lC_gu, lB_w2, lC_w2;
-                    cublasLtMatrixLayoutCreate(&lB_gu, CUDA_R_4F_E2M1, hidden, c_pad, hidden);
-                    cublasLtMatrixLayoutCreate(&lC_gu, CUDA_R_16BF, inter_local, c_pad, inter_local);
-                    cublasLtMatrixLayoutCreate(&lB_w2, CUDA_R_4F_E2M1, inter_local, c_pad, inter_local);
-                    cublasLtMatrixLayoutCreate(&lC_w2, CUDA_R_16BF, hidden, c_pad, hidden);
-
-                    FuegoLtAlgo algo_gu = get_algo(inter_local, c_pad, hidden, desc_gu, lA_gu, lB_gu, lC_gu);
-                    FuegoLtAlgo algo_w2 = get_algo(hidden, c_pad, inter_local, desc_w2, lA_w2, lB_w2, lC_w2);
-                    if (!algo_gu.ok || !algo_w2.ok) {
-                        static bool s_warned_hot_lt = false;
-                        if (!s_warned_hot_lt) {
-                            s_warned_hot_lt = true;
-                            fprintf(stderr, "[MOE-HOT-LT WARN] heuristic failed for c=%d c_pad=%d gu=%d w2=%d\n",
-                                c, c_pad, (int)algo_gu.ok, (int)algo_w2.ok);
-                        }
-                    }
-
-                    // 2. Unpack W1 -> L2 + cuBLASLt W1 @ X_hot -> g_hot_g
-                    fuego_unpack_wnat_expert_to_row_swizz_kernel<<<(n_tiles_gu + 3) / 4, 128, 0, stream>>>(
-                        W1u + (size_t)e * exp_tiles_gu * 32, S1u + (size_t)e * exp_tiles_gu * 16,
-                        dHW, dHSA_gu, inter_local, hidden, gu_kb16_tiles
-                    );
-                    if (algo_gu.ok) {
-                        cublasLtMatmul(g_fuego_lt, desc_gu, &alpha_gu, dHW, lA_gu, dHX4, lB_gu, &beta0,
-                                       g_hot_g, lC_gu, g_hot_g, lC_gu, &algo_gu.algo, g_fuego_lt_ws, FUEGO_LT_WS_BYTES, stream);
-                    }
-                    // 3. Unpack W3 -> L2 + cuBLASLt W3 @ X_hot -> g_hot_u
-                    fuego_unpack_wnat_expert_to_row_swizz_kernel<<<(n_tiles_gu + 3) / 4, 128, 0, stream>>>(
-                        W3u + (size_t)e * exp_tiles_gu * 32, S3u + (size_t)e * exp_tiles_gu * 16,
-                        dHW, dHSA_gu, inter_local, hidden, gu_kb16_tiles
-                    );
-                    if (algo_gu.ok) {
-                        cublasLtMatmul(g_fuego_lt, desc_gu, &alpha_gu, dHW, lA_gu, dHX4, lB_gu, &beta0,
-                                       g_hot_u, lC_gu, g_hot_u, lC_gu, &algo_gu.algo, g_fuego_lt_ws, FUEGO_LT_WS_BYTES, stream);
-                    }
-                    // 4. Weighted SwiGLU -> NVFP4 + 128x4 swizzled scales
-                    int tot_hw = c_spad * (w2_kb16_tiles * 4);
-                    fuego_moe_hot_swiglu_nvfp4_swizz_kernel<<<(tot_hw + 127) / 128, 256, 0, stream>>>(
-                        g_hot_g, g_hot_u, topk_weights, g_moe_tki, g0, dHM4, dHMS,
-                        c, c_pad, c_spad, inter_local, w2_kb16_tiles, swiglu_limit
-                    );
-                    // 5. Unpack W2 -> L2 + cuBLASLt W2 @ Mid_hot -> g_hot_y
-                    fuego_unpack_wnat_expert_to_row_swizz_kernel<<<(n_tiles_w2 + 3) / 4, 128, 0, stream>>>(
-                        W2u + (size_t)e * exp_tiles_w2 * 32, S2u + (size_t)e * exp_tiles_w2 * 16,
-                        dHW, dHSA_w2, hidden, inter_local, w2_kb16_tiles
-                    );
-                    if (algo_w2.ok) {
-                        cublasLtMatmul(g_fuego_lt, desc_w2, &alpha_w2, dHW, lA_w2, dHM4, lB_w2, &beta0,
-                                       g_hot_y, lC_w2, g_hot_y, lC_w2, &algo_w2.algo, g_fuego_lt_ws, FUEGO_LT_WS_BYTES, stream);
-                    }
-                    // 6. Vectorized bf16x8 atomic scatter-add -> out_bf16
-                    fuego_moe_hot_scatter_add_bf16_kernel<<<dim3(((hidden >> 3) + 255) / 256, c), 256, 0, stream>>>(
-                        g_hot_y, g_moe_tki, g0, c, top_k, hidden, reinterpret_cast<__nv_bfloat16*>(out_bf16)
-                    );
-
-                    cublasLtMatrixLayoutDestroy(lB_gu); cublasLtMatrixLayoutDestroy(lC_gu);
-                    cublasLtMatrixLayoutDestroy(lB_w2); cublasLtMatrixLayoutDestroy(lC_w2);
-                }
-                cublasLtMatrixLayoutDestroy(lA_gu); cublasLtMatrixLayoutDestroy(lA_w2);
-                cublasLtMatmulDescDestroy(desc_gu); cublasLtMatmulDescDestroy(desc_w2);
-            }
         }
     }
     return 1;
@@ -6213,6 +6210,7 @@ struct MlaFp8Scratch {
     int woa_t = 0;
     int last_c_tot = 0;
     int last_win = 128;
+    int last_win_slots = 0;
 };
 static MlaFp8Scratch g_mla;
 
@@ -8442,13 +8440,14 @@ static int fuego_mla_prefill_hybrid_fp8_lt_impl(
     const int32_t* pos_ids,
     void* Out_bf16,
     int T_total, int T_contig, int win, int compress_ratio, int cmp_len, int total_topk_tail,
-    int rope_dim, float softmax_scale, int prequant_wo_a, int reuse_kv_cmp, int t_out_end, cudaStream_t stream
+    int rope_dim, float softmax_scale, int prequant_wo_a, int reuse_kv_cmp, int t_out_end, int win_kv_rows, cudaStream_t stream
 ) {
     if (T_total <= 0 || T_contig < 0 || T_contig > T_total) return 0;
     if (t_out_end <= 0 || t_out_end > T_total) t_out_end = T_total;
+    if (win_kv_rows <= 0) win_kv_rows = T_total;
     ensure_lt();
     constexpr int Q_CHUNK = 128;
-    int t_pad = (T_total + 15) & ~15;
+    int t_pad = (win_kv_rows + 15) & ~15;
     int c_tot = (compress_ratio > 0 && KV_cmp_bf16 && cmp_len > 0) ? cmp_len : 0;
     int c_pad = (c_tot + 15) & ~15;
 
@@ -8528,7 +8527,7 @@ static int fuego_mla_prefill_hybrid_fp8_lt_impl(
     bool skip_cmp_quant = (reuse_kv_cmp != 0 && c_tot > 0);
     cudaMemsetAsync(g_mla.d_max, 0, (skip_cmp_quant ? 2 : 4) * sizeof(float), stream);
     int q_n8 = (int)(((size_t)q_quant_t * 16 * 512) >> 3);
-    int w_n8 = (T_total * 512) >> 3;
+    int w_n8 = (win_kv_rows * 512) >> 3;
     if (q_n8 > 0) {
         mla_absmax_bf16_kernel<<<min(128, (q_n8 + 255) / 256), 256, 0, stream>>>(reinterpret_cast<const __nv_bfloat16*>(Q_bf16), q_n8, g_mla.d_max + 0);
     }
@@ -8541,7 +8540,7 @@ static int fuego_mla_prefill_hybrid_fp8_lt_impl(
     if (q_n8 > 0) {
         mla_bf16_to_e4m3_vec_kernel<<<(q_n8 + 255) / 256, 256, 0, stream>>>(reinterpret_cast<const __nv_bfloat16*>(Q_bf16), g_mla.q8, q_n8, g_mla.d_inv + 0);
     }
-    mla_kv_quant_transpose_kernel<<<dim3(32, (t_pad + 15) / 16), 256, 0, stream>>>(reinterpret_cast<const __nv_bfloat16*>(KV_win_bf16), g_mla.w8, g_mla.wt8, T_total, t_pad, g_mla.d_inv + 1);
+    mla_kv_quant_transpose_kernel<<<dim3(32, (t_pad + 15) / 16), 256, 0, stream>>>(reinterpret_cast<const __nv_bfloat16*>(KV_win_bf16), g_mla.w8, g_mla.wt8, win_kv_rows, t_pad, g_mla.d_inv + 1);
     if (c_tot > 0 && !skip_cmp_quant) {
         mla_kv_quant_transpose_kernel<<<dim3(32, (c_pad + 15) / 16), 256, 0, stream>>>(reinterpret_cast<const __nv_bfloat16*>(KV_cmp_bf16), g_mla.c8, g_mla.ct8, c_tot, c_pad, g_mla.d_inv + 2);
     }
@@ -8600,8 +8599,9 @@ static int fuego_mla_prefill_hybrid_fp8_lt_impl(
     // 2b. Sparse tail [T_contig..t_out_end]: 400-TFLOPS cuBLASLt FP8 Masked-Sparse MLA (c_tot <= 4608)!
     g_mla.last_c_tot = c_tot;
     g_mla.last_win = win;
+    g_mla.last_win_slots = win_kv_rows;
     bool tail_fused_epilogue = false;
-    if (use_lt_sparse) {
+    if (use_lt_sparse && win_kv_rows == T_total) {
         for (int q0 = T_contig; q0 < t_out_end; q0 += Q_CHUNK_SP) {
             int qc = min(Q_CHUNK_SP, t_out_end - q0);
             int qrows = qc * 16;
@@ -8661,7 +8661,7 @@ static int fuego_mla_prefill_hybrid_fp8_lt_impl(
                 cos_tab, sin_tab, pos_ids + T_contig,
                 reinterpret_cast<__nv_bfloat16*>(Out_bf16) + (size_t)T_contig * 16 * 512,
                 g_mla.woa_xb[0], g_mla.woa_sb[0], g_mla.woa_xb[1], g_mla.woa_sb[1],
-                T_contig, t_tail, total_topk_tail, T_total, rope_dim, softmax_scale, prequant_wo_a
+                T_contig, t_tail, total_topk_tail, win_kv_rows, rope_dim, softmax_scale, prequant_wo_a
             );
         } else if (s_mla_union >= 4 && t_tail >= 4 && c_tot > 0 && c_tot <= 8192) {
             mla_sparse_tail_union4_fp8_kernel<<<(t_tail + 3) / 4, 256, 0, stream>>>(
@@ -8674,7 +8674,7 @@ static int fuego_mla_prefill_hybrid_fp8_lt_impl(
                 cos_tab, sin_tab, pos_ids + T_contig,
                 reinterpret_cast<__nv_bfloat16*>(Out_bf16) + (size_t)T_contig * 16 * 512,
                 g_mla.woa_xb[0], g_mla.woa_sb[0], g_mla.woa_xb[1], g_mla.woa_sb[1],
-                T_contig, t_tail, total_topk_tail, T_total, c_tot, win, rope_dim, softmax_scale, prequant_wo_a
+                T_contig, t_tail, total_topk_tail, win_kv_rows, c_tot, win, rope_dim, softmax_scale, prequant_wo_a
             );
         } else if (s_mla_union >= 2 && t_tail >= 2 && c_tot > 0 && c_tot <= 8192) {
             mla_sparse_tail_union2_fp8_kernel<<<(t_tail + 1) / 2, 256, 0, stream>>>(
@@ -8687,7 +8687,7 @@ static int fuego_mla_prefill_hybrid_fp8_lt_impl(
                 cos_tab, sin_tab, pos_ids + T_contig,
                 reinterpret_cast<__nv_bfloat16*>(Out_bf16) + (size_t)T_contig * 16 * 512,
                 g_mla.woa_xb[0], g_mla.woa_sb[0], g_mla.woa_xb[1], g_mla.woa_sb[1],
-                T_contig, t_tail, total_topk_tail, T_total, c_tot, win, rope_dim, softmax_scale, prequant_wo_a
+                T_contig, t_tail, total_topk_tail, win_kv_rows, c_tot, win, rope_dim, softmax_scale, prequant_wo_a
             );
         } else if (s_mla_k64) {
             mla_sparse_tail_fp8_v3_k64_kernel<<<t_tail, 128, 0, stream>>>(
@@ -8700,7 +8700,7 @@ static int fuego_mla_prefill_hybrid_fp8_lt_impl(
                 cos_tab, sin_tab, pos_ids + T_contig,
                 reinterpret_cast<__nv_bfloat16*>(Out_bf16) + (size_t)T_contig * 16 * 512,
                 g_mla.woa_xb[0], g_mla.woa_sb[0], g_mla.woa_xb[1], g_mla.woa_sb[1],
-                T_contig, t_tail, total_topk_tail, T_total, rope_dim, softmax_scale, prequant_wo_a
+                T_contig, t_tail, total_topk_tail, win_kv_rows, rope_dim, softmax_scale, prequant_wo_a
             );
         } else {
             mla_sparse_tail_fp8_v2_kernel<<<t_tail, 256, 0, stream>>>(
@@ -8713,7 +8713,7 @@ static int fuego_mla_prefill_hybrid_fp8_lt_impl(
                 cos_tab, sin_tab, pos_ids + T_contig,
                 reinterpret_cast<__nv_bfloat16*>(Out_bf16) + (size_t)T_contig * 16 * 512,
                 g_mla.woa_xb[0], g_mla.woa_sb[0], g_mla.woa_xb[1], g_mla.woa_sb[1],
-                T_contig, t_tail, total_topk_tail, T_total, rope_dim, softmax_scale, prequant_wo_a
+                T_contig, t_tail, total_topk_tail, win_kv_rows, rope_dim, softmax_scale, prequant_wo_a
             );
         }
     }
@@ -8754,7 +8754,7 @@ extern "C" int fuego_launch_ds_mla_prefill_hybrid_fp8_lt(
 ) {
     return fuego_mla_prefill_hybrid_fp8_lt_impl(
         Q_bf16, KV_win_bf16, KV_cmp_bf16, attn_sink, topk_tail_idxs, cos_tab, sin_tab, pos_ids,
-        Out_bf16, T_total, T_contig, win, compress_ratio, cmp_len, total_topk_tail, rope_dim, softmax_scale, 0, 0, T_total, stream
+        Out_bf16, T_total, T_contig, win, compress_ratio, cmp_len, total_topk_tail, rope_dim, softmax_scale, 0, 0, T_total, T_total, stream
     );
 }
 
@@ -8768,7 +8768,7 @@ extern "C" int fuego_launch_ds_mla_prefill_hybrid_fp8_lt_prequant(
 ) {
     return fuego_mla_prefill_hybrid_fp8_lt_impl(
         Q_bf16, KV_win_bf16, KV_cmp_bf16, attn_sink, topk_tail_idxs, cos_tab, sin_tab, pos_ids,
-        Out_bf16, T_total, T_contig, win, compress_ratio, cmp_len, total_topk_tail, rope_dim, softmax_scale, 1, 0, T_total, stream
+        Out_bf16, T_total, T_contig, win, compress_ratio, cmp_len, total_topk_tail, rope_dim, softmax_scale, 1, 0, T_total, T_total, stream
     );
 }
 
@@ -8782,7 +8782,21 @@ extern "C" int fuego_launch_ds_mla_prefill_hybrid_fp8_lt_prequant_ex(
 ) {
     return fuego_mla_prefill_hybrid_fp8_lt_impl(
         Q_bf16, KV_win_bf16, KV_cmp_bf16, attn_sink, topk_tail_idxs, cos_tab, sin_tab, pos_ids,
-        Out_bf16, T_total, T_contig, win, compress_ratio, cmp_len, total_topk_tail, rope_dim, softmax_scale, 1, reuse_kv_cmp, t_out_end, stream
+        Out_bf16, T_total, T_contig, win, compress_ratio, cmp_len, total_topk_tail, rope_dim, softmax_scale, 1, reuse_kv_cmp, t_out_end, T_total, stream
+    );
+}
+
+extern "C" int fuego_launch_ds_mla_prefill_hybrid_fp8_lt_chunked(
+    const void* Q_bf16, const void* KV_win_bf16, const void* KV_cmp_bf16,
+    const float* attn_sink, const int32_t* topk_tail_idxs,
+    const float* cos_tab, const float* sin_tab, const int32_t* pos_ids,
+    void* Out_bf16,
+    int T_total, int T_contig, int win, int compress_ratio, int cmp_len, int total_topk_tail,
+    int rope_dim, float softmax_scale, int prequant_wo_a, int reuse_kv_cmp, int t_out_end, int win_kv_rows, cudaStream_t stream
+) {
+    return fuego_mla_prefill_hybrid_fp8_lt_impl(
+        Q_bf16, KV_win_bf16, KV_cmp_bf16, attn_sink, topk_tail_idxs, cos_tab, sin_tab, pos_ids,
+        Out_bf16, T_total, T_contig, win, compress_ratio, cmp_len, total_topk_tail, rope_dim, softmax_scale, prequant_wo_a, reuse_kv_cmp, t_out_end, win_kv_rows, stream
     );
 }
 
@@ -8811,6 +8825,7 @@ extern "C" int fuego_launch_ds_mla_prefill_tail_range_prequant(
         const char* e = getenv("FUEGO_MLA_TAIL_V4");
         s_mla_v4_tr = (e && e[0] == '0') ? 0 : 1;
     }
+    int win_slots_tr = (g_mla.last_win_slots > 0) ? g_mla.last_win_slots : T_total;
     if (s_mla_v4_tr) {
         mla_sparse_tail_fp8_v4_nosplitk_kernel<<<q_count, 256, 0, stream>>>(
             reinterpret_cast<const __nv_bfloat16*>(Q_bf16) + (size_t)q_start * 16 * 512,
@@ -8822,7 +8837,7 @@ extern "C" int fuego_launch_ds_mla_prefill_tail_range_prequant(
             cos_tab, sin_tab, pos_ids + q_start,
             nullptr,
             g_mla.woa_xb[0], g_mla.woa_sb[0], g_mla.woa_xb[1], g_mla.woa_sb[1],
-            0, q_count, total_topk_tail, T_total, rope_dim, softmax_scale, 1
+            0, q_count, total_topk_tail, win_slots_tr, rope_dim, softmax_scale, 1
         );
     } else if (s_mla_union_tr >= 4 && q_count >= 4 && has_cmp && g_mla.last_c_tot > 0 && g_mla.last_c_tot <= 8192) {
         mla_sparse_tail_union4_fp8_kernel<<<(q_count + 3) / 4, 256, 0, stream>>>(
