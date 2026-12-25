@@ -30,6 +30,20 @@
       "protocol_sha256": "832e1c036f529cf72399af2bbd3e433642a21063c9df4dc7f564f27ec2cb5a81",
       "eval_sha256": "a581985bb7b40f81952e6ac1953fbade3d2de88197ae4d243fc9217ef9471e81"
     },
+    "claude-fable-5-2-medium": {
+      "status": "tuning",
+      "provider": "Anthropic",
+      "model_id": "claude-fable-5-2",
+      "model_version": "claude-fable-5-2",
+      "display_name": "Claude Fable 5.2",
+      "reasoning_effort": "medium",
+      "access_path": "subscription-cli",
+      "tools_enabled": false,
+      "web_search_enabled": false,
+      "measured_at": "2026-12-25T06:51:48Z",
+      "protocol_sha256": "26b32742a16aa0431868d315b05b802cbc42e9a72a96f3860b59afb2ae13d40c",
+      "eval_sha256": "7a6a559ac5b38bd550a3a1ea9404d96e4a47931537536261e8c4a7596d3b400c"
+    },
     "claude-haiku-5-5-low": {
       "status": "tuning",
       "provider": "Anthropic",
@@ -87,6 +101,20 @@
       "protocol_sha256": "6b69ab3e20ab155fd5053ecfb0bcb14f78f575ddf56a667f514a9aa2aaa647c3",
       "eval_sha256": "2f5a49cd4353da00687c170dc190abee366403f891df2c9a5d353ff546cc437d"
     },
+    "claude-opus-5-6-high": {
+      "status": "tuning",
+      "provider": "Anthropic",
+      "model_id": "claude-opus-5-6",
+      "model_version": "claude-opus-5-6",
+      "display_name": "Claude Opus 5.6",
+      "reasoning_effort": "high",
+      "access_path": "subscription-cli",
+      "tools_enabled": false,
+      "web_search_enabled": false,
+      "measured_at": "2026-12-25T07:18:19Z",
+      "protocol_sha256": "6165754852a7e36f5569692630abaf32f2a6bbb91f86612b768c9d44efb1c411",
+      "eval_sha256": "a64273d0054789cf6098ae18e18eb7fff653ea2f6b7d7cec0b4164ec7db6eade"
+    },
     "claude-opus-5-6-low": {
       "status": "tuning",
       "provider": "Anthropic",
@@ -101,6 +129,20 @@
       "protocol_sha256": "832e1c036f529cf72399af2bbd3e433642a21063c9df4dc7f564f27ec2cb5a81",
       "eval_sha256": "065b15c60b6e9560acc6ab3c32437a6b04c705aaaef8fee426ef819dbd7a6e86"
     },
+    "claude-opus-5-6-medium": {
+      "status": "tuning",
+      "provider": "Anthropic",
+      "model_id": "claude-opus-5-6",
+      "model_version": "claude-opus-5-6",
+      "display_name": "Claude Opus 5.6",
+      "reasoning_effort": "medium",
+      "access_path": "subscription-cli",
+      "tools_enabled": false,
+      "web_search_enabled": false,
+      "measured_at": "2026-12-25T06:47:35Z",
+      "protocol_sha256": "26b32742a16aa0431868d315b05b802cbc42e9a72a96f3860b59afb2ae13d40c",
+      "eval_sha256": "4dc4b9c58c7989c8e0ca23ab7edf176439c62de564dd868e003ee900bf763c43"
+    },
     "claude-sonnet-5-6-adaptive": {
       "status": "tuning",
       "provider": "Anthropic",
@@ -114,6 +156,20 @@
       "measured_at": "2026-12-25T04:56:42Z",
       "protocol_sha256": "6b69ab3e20ab155fd5053ecfb0bcb14f78f575ddf56a667f514a9aa2aaa647c3",
       "eval_sha256": "86deab4953e3825974348cf7633b36dc17f89b0be8e0826d88b40de1c31679a8"
+    },
+    "claude-sonnet-5-6-high": {
+      "status": "tuning",
+      "provider": "Anthropic",
+      "model_id": "claude-sonnet-5-6",
+      "model_version": "claude-sonnet-5-6",
+      "display_name": "Claude Sonnet 5.6",
+      "reasoning_effort": "high",
+      "access_path": "subscription-cli",
+      "tools_enabled": false,
+      "web_search_enabled": false,
+      "measured_at": "2026-12-25T07:14:29Z",
+      "protocol_sha256": "6165754852a7e36f5569692630abaf32f2a6bbb91f86612b768c9d44efb1c411",
+      "eval_sha256": "c24986a133f5ba3d3801446e66180d49e09bcc45bffbcdbf41b77f38acdbc4ba"
     },
     "claude-sonnet-5-6-low": {
       "status": "tuning",
@@ -227,6 +283,20 @@
       "protocol_sha256": "832e1c036f529cf72399af2bbd3e433642a21063c9df4dc7f564f27ec2cb5a81",
       "eval_sha256": "54566e161bcbb7dbbf73ef6136b73f2e663d7d3fc10c0cfd1e3d570b399d3d86"
     },
+    "gpt-6.2-sol-medium": {
+      "status": "tuning",
+      "provider": "OpenAI",
+      "model_id": "gpt-6.2-sol",
+      "model_version": "gpt-6.2-sol",
+      "display_name": "GPT 6.2 Sol",
+      "reasoning_effort": "medium",
+      "access_path": "subscription-cli",
+      "tools_enabled": false,
+      "web_search_enabled": false,
+      "measured_at": "2026-12-25T07:08:05Z",
+      "protocol_sha256": "26b32742a16aa0431868d315b05b802cbc42e9a72a96f3860b59afb2ae13d40c",
+      "eval_sha256": "ca3b90e6ca9ab529a50e80ff03ef2024ecef401b6cd9d4feb222bab588337e88"
+    },
     "gpt-6.3-astra-low": {
       "status": "tuning",
       "provider": "OpenAI",
@@ -240,6 +310,20 @@
       "measured_at": "2026-12-25T05:52:43Z",
       "protocol_sha256": "832e1c036f529cf72399af2bbd3e433642a21063c9df4dc7f564f27ec2cb5a81",
       "eval_sha256": "5586eaada72704048da58f8517e5b85199c03f4d38d56eebae249fa9645a67d8"
+    },
+    "gpt-6.3-astra-medium": {
+      "status": "tuning",
+      "provider": "OpenAI",
+      "model_id": "gpt-6.3-astra",
+      "model_version": "gpt-6.3-astra",
+      "display_name": "GPT 6.3 Astra",
+      "reasoning_effort": "medium",
+      "access_path": "subscription-cli",
+      "tools_enabled": false,
+      "web_search_enabled": false,
+      "measured_at": "2026-12-25T07:17:35Z",
+      "protocol_sha256": "26b32742a16aa0431868d315b05b802cbc42e9a72a96f3860b59afb2ae13d40c",
+      "eval_sha256": "f4553ec7055da475dd98f31df9f9ed919f4d0b8639f985846fbd06b151fa6935"
     }
   }
 }
