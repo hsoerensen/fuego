@@ -181,9 +181,9 @@ static float* g_v3_l   = nullptr;
 
 static void ensure_v3_fgqa_workspace() {
     if (!g_v3_out) {
-        cudaMalloc(&g_v3_out, (size_t)16 * 32 * 32 * 128 * sizeof(float));
-        cudaMalloc(&g_v3_m,   (size_t)16 * 32 * 32 * sizeof(float));
-        cudaMalloc(&g_v3_l,   (size_t)16 * 32 * 32 * sizeof(float));
+        cudaMalloc(&g_v3_out, (size_t)16 * 128 * 32 * 128 * sizeof(float));
+        cudaMalloc(&g_v3_m,   (size_t)16 * 128 * 32 * sizeof(float));
+        cudaMalloc(&g_v3_l,   (size_t)16 * 128 * 32 * sizeof(float));
     }
 }
 
@@ -1471,9 +1471,9 @@ extern "C" void spark_launch_flash_gqa_swa_v3(
     int T, int n_q, int n_kv, int sliding_window, float attn_scale, cudaStream_t stream
 ) {
     float scale_log2 = attn_scale * 1.4426950408889634f;
-    if (T <= 32) {
+    if (T <= 32 || (d_seq_prefix_lens != nullptr && T <= 128)) {
         ensure_v3_fgqa_workspace();
-        int sp = 4;
+        int sp = (T <= 32) ? 4 : 2;
         flash_gqa_swa_v3_kernel<false><<<dim3(T, n_q / 8, sp), 256, 0, stream>>>(
             reinterpret_cast<const __nv_bfloat16*>(Q),
             reinterpret_cast<const __nv_bfloat16*>(K_cache),
@@ -1517,9 +1517,9 @@ extern "C" void spark_launch_flash_gqa_nvfp4_v3(
     int T, int n_q, int n_kv, int max_seq_stride, float attn_scale, cudaStream_t stream
 ) {
     float scale_log2 = attn_scale * 1.4426950408889634f;
-    if (T <= 32) {
+    if (T <= 32 || (d_seq_prefix_lens != nullptr && T <= 128)) {
         ensure_v3_fgqa_workspace();
-        int sp = 16; // 16 splits gives high SM occupancy on GB10 up to 128k+ context!
+        int sp = (T <= 32) ? 16 : 8; // High SM occupancy on GB10 for both solo and batched multi-user decode!
         flash_gqa_nvfp4_v3_kernel<false><<<dim3(T, n_q / 8, sp), 256, 0, stream>>>(
             reinterpret_cast<const __nv_bfloat16*>(Q),
             K_q, reinterpret_cast<const __nv_fp8_e4m3*>(K_s),

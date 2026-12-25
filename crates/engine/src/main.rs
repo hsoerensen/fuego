@@ -188,7 +188,7 @@ pub fn send_batch_ctrl(
         return;
     }
     let b = tok_ids.len();
-    assert!(b <= 32);
+    assert!(b <= 128);
     let mut c = TpCtrl {
         cmd: 4,
         count: b as u32,
@@ -198,10 +198,10 @@ pub fn send_batch_ctrl(
     };
     for i in 0..b {
         c.tokens[i] = tok_ids[i];
-        c.tokens[32 + i] = pos_ids[i] as u32;
-        c.tokens[64 + i] = seq_ids[i] as u32;
-        c.tokens[96 + i] = seq_prefix_lens[i] as u32;
-        c.tokens[128 + i] = seq_local_idx[i] as u32;
+        c.tokens[128 + i] = pos_ids[i] as u32;
+        c.tokens[256 + i] = seq_ids[i] as u32;
+        c.tokens[384 + i] = seq_prefix_lens[i] as u32;
+        c.tokens[512 + i] = seq_local_idx[i] as u32;
     }
     send_ctrl_target(target, &c);
 }
@@ -380,7 +380,8 @@ fn run_tp2(
         .expect("RDMA TP2 connect failed");
     println!("[TP2 rank {}] Dual-rail 200GbE RoCEv2 connected ({} + {})!", rank, dev0, dev1);
 
-    let mut target = MuseGlimmerRunner::load_tp_group(model_dir, max_seq, 1024, 8, rank, 2, Some(peer), None)
+    let muse_slots: usize = std::env::var("FUEGO_MUSE_SLOTS").ok().and_then(|s| s.parse().ok()).unwrap_or(16).clamp(1, 16);
+    let mut target = MuseGlimmerRunner::load_tp_group(model_dir, max_seq, 1024, muse_slots, rank, 2, Some(peer), None)
         .expect("load TP2 target");
     target.capture_t1_graph();
     target.capture_t16_block_graph();
@@ -417,10 +418,10 @@ fn run_tp2(
                 4 => {
                     let b = ctrl.count as usize;
                     let tok_ids: Vec<u32> = (0..b).map(|i| ctrl.tokens[i]).collect();
-                    let pos_ids: Vec<i32> = (0..b).map(|i| ctrl.tokens[32 + i] as i32).collect();
-                    let seq_ids: Vec<i32> = (0..b).map(|i| ctrl.tokens[64 + i] as i32).collect();
-                    let seq_pfxs: Vec<i32> = (0..b).map(|i| ctrl.tokens[96 + i] as i32).collect();
-                    let seq_locs: Vec<i32> = (0..b).map(|i| ctrl.tokens[128 + i] as i32).collect();
+                    let pos_ids: Vec<i32> = (0..b).map(|i| ctrl.tokens[128 + i] as i32).collect();
+                    let seq_ids: Vec<i32> = (0..b).map(|i| ctrl.tokens[256 + i] as i32).collect();
+                    let seq_pfxs: Vec<i32> = (0..b).map(|i| ctrl.tokens[384 + i] as i32).collect();
+                    let seq_locs: Vec<i32> = (0..b).map(|i| ctrl.tokens[512 + i] as i32).collect();
                     let _ = target.decode_batch_greedy(&tok_ids, &pos_ids, &seq_ids, &seq_pfxs, &seq_locs, (ctrl.capture_dflash & 1) != 0);
                 }
                 99 => break,
@@ -820,7 +821,8 @@ fn run_tp3(model_dir: &str, draft_dir: &str, rank: usize, prompt: &[u32], n_gen:
     let grp = connect_tp3_group(rank, max_payload);
     println!("[TP3 rank {}] Dual-rail 196Gbps 3-Spark group connected!", rank);
 
-    let mut target = MuseGlimmerRunner::load_tp_group(model_dir, max_seq, 384, 8, rank, 3, None, Some(grp))
+    let muse_slots: usize = std::env::var("FUEGO_MUSE_SLOTS").ok().and_then(|s| s.parse().ok()).unwrap_or(16).clamp(1, 16);
+    let mut target = MuseGlimmerRunner::load_tp_group(model_dir, max_seq, 384, muse_slots, rank, 3, None, Some(grp))
         .expect("load TP3 target");
     target.capture_t1_graph();
     target.capture_t16_block_graph();
@@ -857,10 +859,10 @@ fn run_tp3(model_dir: &str, draft_dir: &str, rank: usize, prompt: &[u32], n_gen:
                 4 => {
                     let b = ctrl.count as usize;
                     let tok_ids: Vec<u32> = (0..b).map(|i| ctrl.tokens[i]).collect();
-                    let pos_ids: Vec<i32> = (0..b).map(|i| ctrl.tokens[32 + i] as i32).collect();
-                    let seq_ids: Vec<i32> = (0..b).map(|i| ctrl.tokens[64 + i] as i32).collect();
-                    let seq_pfxs: Vec<i32> = (0..b).map(|i| ctrl.tokens[96 + i] as i32).collect();
-                    let seq_locs: Vec<i32> = (0..b).map(|i| ctrl.tokens[128 + i] as i32).collect();
+                    let pos_ids: Vec<i32> = (0..b).map(|i| ctrl.tokens[128 + i] as i32).collect();
+                    let seq_ids: Vec<i32> = (0..b).map(|i| ctrl.tokens[256 + i] as i32).collect();
+                    let seq_pfxs: Vec<i32> = (0..b).map(|i| ctrl.tokens[384 + i] as i32).collect();
+                    let seq_locs: Vec<i32> = (0..b).map(|i| ctrl.tokens[512 + i] as i32).collect();
                     let _ = target.decode_batch_greedy(&tok_ids, &pos_ids, &seq_ids, &seq_pfxs, &seq_locs, (ctrl.capture_dflash & 1) != 0);
                 }
                 99 => break,
@@ -999,7 +1001,8 @@ fn run_tp4(model_dir: &str, draft_dir: &str, rank: usize, prompt: &[u32], n_gen:
     let grp = connect_tp4_switch_group(rank, max_payload);
     println!("[TP4 rank {}] Full-mesh 4-Spark Switch 1-Hop Direct (dual-rail 200GbE GID 5) connected!", rank);
 
-    let mut target = MuseGlimmerRunner::load_tp_group(model_dir, max_seq, 1024, 8, rank, 4, None, Some(grp))
+    let muse_slots: usize = std::env::var("FUEGO_MUSE_SLOTS").ok().and_then(|s| s.parse().ok()).unwrap_or(16).clamp(1, 16);
+    let mut target = MuseGlimmerRunner::load_tp_group(model_dir, max_seq, 1024, muse_slots, rank, 4, None, Some(grp))
         .expect("load TP4 target");
     target.capture_t1_graph();
     target.capture_t16_block_graph();
@@ -1036,10 +1039,10 @@ fn run_tp4(model_dir: &str, draft_dir: &str, rank: usize, prompt: &[u32], n_gen:
                 4 => {
                     let b = ctrl.count as usize;
                     let tok_ids: Vec<u32> = (0..b).map(|i| ctrl.tokens[i]).collect();
-                    let pos_ids: Vec<i32> = (0..b).map(|i| ctrl.tokens[32 + i] as i32).collect();
-                    let seq_ids: Vec<i32> = (0..b).map(|i| ctrl.tokens[64 + i] as i32).collect();
-                    let seq_pfxs: Vec<i32> = (0..b).map(|i| ctrl.tokens[96 + i] as i32).collect();
-                    let seq_locs: Vec<i32> = (0..b).map(|i| ctrl.tokens[128 + i] as i32).collect();
+                    let pos_ids: Vec<i32> = (0..b).map(|i| ctrl.tokens[128 + i] as i32).collect();
+                    let seq_ids: Vec<i32> = (0..b).map(|i| ctrl.tokens[256 + i] as i32).collect();
+                    let seq_pfxs: Vec<i32> = (0..b).map(|i| ctrl.tokens[384 + i] as i32).collect();
+                    let seq_locs: Vec<i32> = (0..b).map(|i| ctrl.tokens[512 + i] as i32).collect();
                     let _ = target.decode_batch_greedy(&tok_ids, &pos_ids, &seq_ids, &seq_pfxs, &seq_locs, (ctrl.capture_dflash & 1) != 0);
                 }
                 99 => break,
@@ -1153,9 +1156,10 @@ fn run_serve(
     gid1: i32,
     saguaro_cfg: Option<(&str, u16, &str, i32, &str, i32)>,
 ) {
+    let muse_slots: usize = std::env::var("FUEGO_MUSE_SLOTS").ok().and_then(|s| s.parse().ok()).unwrap_or(16).clamp(1, 16);
     let target = if tp_size == 4 {
         let grp = connect_tp4_switch_group(0, 16 * 1024 * 1024);
-        let mut t = MuseGlimmerRunner::load_tp_group(model_dir, max_seq, 1024, 8, 0, 4, None, Some(grp)).expect("load TP4");
+        let mut t = MuseGlimmerRunner::load_tp_group(model_dir, max_seq, 1024, muse_slots, 0, 4, None, Some(grp)).expect("load TP4");
         t.capture_t1_graph();
         t.capture_t16_block_graph();
         t.capture_batch_graph(16, true);
@@ -1166,7 +1170,7 @@ fn run_serve(
         t
     } else if tp_size == 3 {
         let grp = connect_tp3_group(0, 16 * 1024 * 1024);
-        let mut t = MuseGlimmerRunner::load_tp_group(model_dir, max_seq, 1024, 8, 0, 3, None, Some(grp)).expect("load TP3");
+        let mut t = MuseGlimmerRunner::load_tp_group(model_dir, max_seq, 1024, muse_slots, 0, 3, None, Some(grp)).expect("load TP3");
         t.capture_t1_graph();
         t.capture_t16_block_graph();
         t.capture_batch_graph(16, true);
@@ -1178,7 +1182,7 @@ fn run_serve(
     } else if tp_size == 2 {
         let peer = RdmaPeer::connect(true, addr, port, dev0, gid0, Some((dev1, gid1)), 16 * 1024 * 1024)
             .expect("RDMA TP2 connect failed");
-        let mut t = MuseGlimmerRunner::load_tp_group(model_dir, max_seq, 1024, 8, 0, 2, Some(peer), None).expect("load TP2");
+        let mut t = MuseGlimmerRunner::load_tp_group(model_dir, max_seq, 1024, muse_slots, 0, 2, Some(peer), None).expect("load TP2");
         t.capture_t1_graph();
         t.capture_t16_block_graph();
         t.capture_batch_graph(16, true);
@@ -1188,7 +1192,7 @@ fn run_serve(
         assert_eq!(tok_p, 13796);
         t
     } else {
-        let mut t = MuseGlimmerRunner::load_with_slots(model_dir, max_seq, 1024, 8).expect("load TP1");
+        let mut t = MuseGlimmerRunner::load_with_slots(model_dir, max_seq, 1024, muse_slots).expect("load TP1");
         t.capture_t1_graph();
         t.capture_t16_block_graph();
         t.capture_t16_tree_graph();
@@ -1196,7 +1200,7 @@ fn run_serve(
         t
     };
 
-    let mut d = DFlash2Runner::load_with_slots(draft_dir, max_seq, 1024, 8).expect("load dflash2");
+    let mut d = DFlash2Runner::load_with_slots(draft_dir, max_seq, 1024, muse_slots).expect("load dflash2");
     let lm = if tp_size >= 2 {
         Some(Nvfp4Linear::load(&SafetensorsStore::open(model_dir).unwrap(), "lm_head").expect("load full lm_head"))
     } else {
@@ -1739,6 +1743,8 @@ fn run_ds1214_parity(model_dir: &str, layers_csv: &str, prompt: &[u32], out_bin:
 }
 
 fn main() {
+    // Enable zero-futex GPU spin-sync before any CUDA context initialization (-1.0 to -1.5 ms/step!)
+    unsafe { let _ = fuego_kernels::spark_cuda_init_spin(); }
     let args: Vec<String> = std::env::args().collect();
     let mut model_dir = std::env::var("FUEGO_MODEL_DIR").unwrap_or_else(|_| "./models/muse-glimmer-1.5-nvfp4".to_string());
     let mut draft_dir = std::env::var("FUEGO_DRAFT_DIR").unwrap_or_else(|_| "./models/muse-glimmer-1.5-dflash2".to_string());

@@ -881,6 +881,11 @@ impl MuseGlimmerRunner {
                         self.d_h.ptr, p_src, std::ptr::null(), std::ptr::null(), std::ptr::null(),
                         prev.post_ffn_ln.ptr, t, h, 1e-8, self.stream,
                     );
+                } else if self.tp_size == 4 && t >= 33 {
+                    spark_launch_fused_tp_post_norm_residual(
+                        self.d_h.ptr, self.d_o_out.ptr, std::ptr::null(), std::ptr::null(), std::ptr::null(),
+                        prev.post_ffn_ln.ptr, t, h, 1e-8, self.stream,
+                    );
                 } else {
                     let (_, rxs) = self.group_peer_slots(1);
                     let rx1 = *rxs.get(0).unwrap_or(&std::ptr::null());
@@ -914,6 +919,8 @@ impl MuseGlimmerRunner {
                     let tx0 = self.rdma_group.as_ref().unwrap().peers[0].as_ref().unwrap().tx_slot(0);
                     layer.o_proj.matmul(self.d_attn_out.ptr, tx0, t, self.stream);
                 }
+            } else if self.tp_size == 4 && t >= 33 {
+                layer.o_proj.matmul(self.d_attn_out.ptr, self.d_o_out.ptr, t, self.stream);
             } else {
                 layer.o_proj.matmul(self.d_attn_out.ptr, self.d_o_out.ptr, t, self.stream);
                 let (txs, _) = self.group_peer_slots(0);
@@ -947,6 +954,11 @@ impl MuseGlimmerRunner {
                     self.d_h.ptr, p_src, std::ptr::null(), std::ptr::null(), std::ptr::null(),
                     layer.post_attn_ln.ptr, t, h, 1e-8, self.stream,
                 );
+            } else if self.tp_size == 4 && t >= 33 {
+                spark_launch_fused_tp_post_norm_residual(
+                    self.d_h.ptr, self.d_o_out.ptr, std::ptr::null(), std::ptr::null(), std::ptr::null(),
+                    layer.post_attn_ln.ptr, t, h, 1e-8, self.stream,
+                );
             } else {
                 let (_, rxs) = self.group_peer_slots(0);
                 let rx1 = *rxs.get(0).unwrap_or(&std::ptr::null());
@@ -972,6 +984,8 @@ impl MuseGlimmerRunner {
                     let tx1 = self.rdma_group.as_ref().unwrap().peers[0].as_ref().unwrap().tx_slot(1);
                     layer.mlp_down.matmul(self.d_mlp_act.ptr, tx1, t, self.stream);
                 }
+            } else if self.tp_size == 4 && t >= 33 {
+                layer.mlp_down.matmul(self.d_mlp_act.ptr, self.d_o_out.ptr, t, self.stream);
             } else {
                 layer.mlp_down.matmul(self.d_mlp_act.ptr, self.d_o_out.ptr, t, self.stream);
                 let (txs, _) = self.group_peer_slots(1);
@@ -1004,6 +1018,11 @@ impl MuseGlimmerRunner {
                 };
                 spark_launch_fused_tp_post_norm_residual(
                     self.d_h.ptr, p_src, std::ptr::null(), std::ptr::null(), std::ptr::null(),
+                    last_layer.post_ffn_ln.ptr, t, h, 1e-8, self.stream,
+                );
+            } else if self.tp_size == 4 && t >= 33 {
+                spark_launch_fused_tp_post_norm_residual(
+                    self.d_h.ptr, self.d_o_out.ptr, std::ptr::null(), std::ptr::null(), std::ptr::null(),
                     last_layer.post_ffn_ln.ptr, t, h, 1e-8, self.stream,
                 );
             } else {
@@ -1124,14 +1143,26 @@ impl MuseGlimmerRunner {
         compute_all_logits: bool,
         batched: bool,
     ) {
+        let use_ring4_ar = self.tp_size == 4 && !self.is_hub_group() && t >= 33;
+        let total_elems = (t as usize) * self.cfg.hidden_size;
         for l in 0..self.layers.len() {
             self.enqueue_tp_attn_half(l, t, use_tree_mask, capture_dflash, batched);
-            unsafe { assert_eq!(spark_cuda_stream_sync(self.stream), 0); }
-            self.tp_exchange_slot(0, t);
+            if use_ring4_ar {
+                let grp = self.rdma_group.as_mut().unwrap();
+                crate::tp::uma_allreduce_4_ring_bw_inplace(grp, self.d_o_out.ptr, total_elems, self.stream);
+            } else {
+                unsafe { assert_eq!(spark_cuda_stream_sync(self.stream), 0); }
+                self.tp_exchange_slot(0, t);
+            }
 
             self.enqueue_tp_mlp_half(l, t);
-            unsafe { assert_eq!(spark_cuda_stream_sync(self.stream), 0); }
-            self.tp_exchange_slot(1, t);
+            if use_ring4_ar {
+                let grp = self.rdma_group.as_mut().unwrap();
+                crate::tp::uma_allreduce_4_ring_bw_inplace(grp, self.d_o_out.ptr, total_elems, self.stream);
+            } else {
+                unsafe { assert_eq!(spark_cuda_stream_sync(self.stream), 0); }
+                self.tp_exchange_slot(1, t);
+            }
         }
         self.enqueue_tp_head(t, compute_all_logits);
     }
@@ -1657,7 +1688,7 @@ impl MuseGlimmerRunner {
         capture_dflash: bool,
     ) -> Vec<u32> {
         let b = tok_ids.len();
-        assert!(b >= 1 && b <= 32);
+        assert!(b >= 1 && b <= 128);
         unsafe {
             spark_cuda_memcpy_h2d_async(self.d_tok_ids.ptr, tok_ids.as_ptr() as *const c_void, b * 4, self.stream);
             spark_cuda_memcpy_h2d_async(self.d_pos_ids.ptr, pos_ids.as_ptr() as *const c_void, b * 4, self.stream);

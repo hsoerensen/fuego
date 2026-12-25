@@ -19,17 +19,19 @@ __global__ void dflash2_concat5_kernel(
     dst[idx] = src[(size_t)l * T * H + (size_t)t * H + c];
 }
 
-// 2. Simple fast BF16 linear Y[T, M] = X[T, K] @ W[M, K]^T (for small DFlash2 BF16 conv/selector projections)
+// 2. Fast BF16 linear Y[T, M] = X[T, K] @ W[M, K]^T (arbitrary T via 16-row Y-tiles!)
 __global__ void __launch_bounds__(128) bf16_gemm_kernel(
     const __nv_bfloat16* __restrict__ W, // [M, K] (K multiple of 8)
-    const __nv_bfloat16* __restrict__ X, // [T, K] (T <= 16)
+    const __nv_bfloat16* __restrict__ X, // [T, K]
     __nv_bfloat16* __restrict__ Y,       // [T, M]
     int M, int K, int T
 ) {
     int warp_id = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
     int m = blockIdx.x * 4 + warp_id;
-    if (m >= M) return;
+    int t_base = blockIdx.y * 16;
+    if (m >= M || t_base >= T) return;
+    int tc = min(16, T - t_base);
     const uint4* w_row = reinterpret_cast<const uint4*>(W + (size_t)m * K);
     int n_vec = K >> 3; // 8 bf16 per uint4
     float acc[16];
@@ -42,8 +44,8 @@ __global__ void __launch_bounds__(128) bf16_gemm_kernel(
         float2 wf[4];
         #pragma unroll
         for (int j = 0; j < 4; ++j) wf[j] = __bfloat1622float2(wb[j]);
-        for (int t = 0; t < T; ++t) {
-            uint4 xv = __ldg(reinterpret_cast<const uint4*>(X + (size_t)t * K) + v);
+        for (int t = 0; t < tc; ++t) {
+            uint4 xv = __ldg(reinterpret_cast<const uint4*>(X + (size_t)(t_base + t) * K) + v);
             const __nv_bfloat162* xb = reinterpret_cast<const __nv_bfloat162*>(&xv);
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
@@ -53,10 +55,10 @@ __global__ void __launch_bounds__(128) bf16_gemm_kernel(
             }
         }
     }
-    for (int t = 0; t < T; ++t) {
+    for (int t = 0; t < tc; ++t) {
         float val = acc[t];
         for (int off = 16; off > 0; off >>= 1) val += __shfl_down_sync(0xFFFFFFFFu, val, off);
-        if (lane == 0) Y[(size_t)t * M + m] = __float2bfloat16(val);
+        if (lane == 0) Y[(size_t)(t_base + t) * M + m] = __float2bfloat16(val);
     }
 }
 
@@ -284,7 +286,8 @@ void spark_launch_dflash2_concat5(const void* src, void* dst, int T, int H, cuda
     );
 }
 void spark_launch_bf16_gemm(const void* W, const void* X, void* Y, int M, int K, int T, cudaStream_t s) {
-    bf16_gemm_kernel<<<(M + 3) / 4, 128, 0, s>>>(
+    dim3 grid((M + 3) / 4, (T + 15) / 16);
+    bf16_gemm_kernel<<<grid, 128, 0, s>>>(
         reinterpret_cast<const __nv_bfloat16*>(W), reinterpret_cast<const __nv_bfloat16*>(X),
         reinterpret_cast<__nv_bfloat16*>(Y), M, K, T
     );

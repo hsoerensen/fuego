@@ -73,6 +73,13 @@ extern "C" {
     fn fuego_rdma_peer_tx_slot(p: *mut SparkRdmaPeerRaw, slot: i32) -> *mut c_void;
     fn fuego_rdma_peer_rx_slot(p: *mut SparkRdmaPeerRaw, slot: i32) -> *mut c_void;
     fn fuego_rdma_peer_write(p: *mut SparkRdmaPeerRaw, slot: i32, payload_bytes: usize, seq: u64) -> i32;
+    fn fuego_rdma_peer_write_sub(p: *mut SparkRdmaPeerRaw, slot: i32, offset: usize, len: usize, seq: u64) -> i32;
+    fn fuego_rdma_peer_register_fwd(dst: *mut SparkRdmaPeerRaw, src: *mut SparkRdmaPeerRaw) -> i32;
+    fn fuego_rdma_peer_write_fwd(
+        dst: *mut SparkRdmaPeerRaw, dst_slot: i32,
+        src: *mut SparkRdmaPeerRaw, src_slot: i32,
+        payload_bytes: usize, seq: u64,
+    ) -> i32;
     fn fuego_rdma_peer_wait(p: *mut SparkRdmaPeerRaw, slot: i32, payload_bytes: usize, seq: u64);
     fn fuego_rdma_peer_poll(p: *mut SparkRdmaPeerRaw, slot: i32, expect_striped: i32, seq: u64) -> i32;
     fn fuego_rdma_peer_destroy(p: *mut SparkRdmaPeerRaw);
@@ -161,6 +168,29 @@ impl RdmaPeer {
     pub fn write_slot(&self, slot: usize, payload_bytes: usize, seq: u64) {
         let rc = unsafe { fuego_rdma_peer_write(self.raw, slot as i32, payload_bytes, seq) };
         assert_eq!(rc, 0, "RDMA write failed rc={}", rc);
+    }
+
+    #[inline]
+    pub fn write_slot_sub(&self, slot: usize, offset: usize, len: usize, seq: u64) {
+        let rc = unsafe { fuego_rdma_peer_write_sub(self.raw, slot as i32, offset, len, seq) };
+        assert_eq!(rc, 0, "RDMA write_sub failed rc={}", rc);
+    }
+
+    pub fn register_fwd(&self, src: &RdmaPeer) -> Result<(), String> {
+        let rc = unsafe { fuego_rdma_peer_register_fwd(self.raw, src.raw) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(format!("fuego_rdma_peer_register_fwd failed rc={}", rc))
+        }
+    }
+
+    #[inline]
+    pub fn write_slot_from_rx(&self, dst_slot: usize, src: &RdmaPeer, src_slot: usize, payload_bytes: usize, seq: u64) {
+        let rc = unsafe {
+            fuego_rdma_peer_write_fwd(self.raw, dst_slot as i32, src.raw, src_slot as i32, payload_bytes, seq)
+        };
+        assert_eq!(rc, 0, "RDMA write_fwd failed rc={}", rc);
     }
 
     #[inline]
@@ -787,6 +817,96 @@ impl RdmaGroup {
             let p = self.peers[root_rank].as_ref().unwrap();
             p.wait_slot(slot, bytes, s);
             unsafe { std::ptr::copy_nonoverlapping(p.rx_slot(slot) as *const u8, buf.as_mut_ptr(), bytes); }
+        }
+    }
+
+    /// Scatter disjoint per-rank buffers from `root_rank` to all 4 ranks (4x less RDMA than broadcast!).
+    /// Uses 1-Hop Direct Switch on Switch topology and 2-Hop relay via `right` on DirectRing.
+    pub fn scatter_bytes_4(
+        &mut self,
+        root_rank: usize,
+        send_slices: Option<&[&[u8]; 4]>,
+        recv_buf: &mut [u8],
+        slot: usize,
+        use_1hop: bool,
+    ) {
+        let bytes = recv_buf.len();
+        if bytes == 0 || self.world_size <= 1 {
+            return;
+        }
+        assert_eq!(self.world_size, 4);
+        if use_1hop {
+            let s = self.seq;
+            self.seq += 1;
+            if self.rank == root_rank {
+                let slices = send_slices.expect("root must provide send_slices");
+                recv_buf.copy_from_slice(slices[root_rank]);
+                for r in 0..4 {
+                    if r != root_rank {
+                        let p = self.peers[r].as_ref().unwrap();
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(slices[r].as_ptr(), p.tx_slot(slot) as *mut u8, bytes);
+                        }
+                        p.write_slot(slot, bytes, s);
+                    }
+                }
+            } else {
+                let p_root = self.peers[root_rank].as_ref().unwrap();
+                p_root.wait_slot(slot, bytes, s);
+                unsafe {
+                    std::ptr::copy_nonoverlapping(p_root.rx_slot(slot) as *const u8, recv_buf.as_mut_ptr(), bytes);
+                }
+            }
+            return;
+        }
+        // DirectRing 2-hop scatter: root sends left on slot, opp on slot2 (via right), right on slot!
+        let left = (root_rank + 3) % 4;
+        let right = (root_rank + 1) % 4;
+        let opp = (root_rank + 2) % 4;
+        let slot2 = (slot + 1) & 7;
+        let s1 = self.seq;
+        self.seq += 1;
+        let s2 = self.seq;
+        self.seq += 1;
+        let s3 = self.seq;
+        self.seq += 1;
+        if self.rank == root_rank {
+            let slices = send_slices.expect("root must provide send_slices");
+            recv_buf.copy_from_slice(slices[root_rank]);
+            let pl = self.peers[left].as_ref().unwrap();
+            let pr = self.peers[right].as_ref().unwrap();
+            unsafe {
+                std::ptr::copy_nonoverlapping(slices[left].as_ptr(), pl.tx_slot(slot) as *mut u8, bytes);
+                std::ptr::copy_nonoverlapping(slices[right].as_ptr(), pr.tx_slot(slot) as *mut u8, bytes);
+                std::ptr::copy_nonoverlapping(slices[opp].as_ptr(), pr.tx_slot(slot2) as *mut u8, bytes);
+            }
+            pl.write_slot(slot, bytes, s1);
+            pr.write_slot(slot, bytes, s1);
+            pr.write_slot(slot2, bytes, s2);
+        } else if self.rank == left {
+            let p_root = self.peers[root_rank].as_ref().unwrap();
+            p_root.wait_slot(slot, bytes, s1);
+            unsafe {
+                std::ptr::copy_nonoverlapping(p_root.rx_slot(slot) as *const u8, recv_buf.as_mut_ptr(), bytes);
+            }
+        } else if self.rank == right {
+            let p_root = self.peers[root_rank].as_ref().unwrap();
+            let p_opp = self.peers[opp].as_ref().unwrap();
+            p_root.wait_slot(slot, bytes, s1);
+            unsafe {
+                std::ptr::copy_nonoverlapping(p_root.rx_slot(slot) as *const u8, recv_buf.as_mut_ptr(), bytes);
+            }
+            p_root.wait_slot(slot2, bytes, s2);
+            unsafe {
+                std::ptr::copy_nonoverlapping(p_root.rx_slot(slot2) as *const u8, p_opp.tx_slot(slot2) as *mut u8, bytes);
+            }
+            p_opp.write_slot(slot2, bytes, s3);
+        } else if self.rank == opp {
+            let p_right = self.peers[right].as_ref().unwrap();
+            p_right.wait_slot(slot2, bytes, s3);
+            unsafe {
+                std::ptr::copy_nonoverlapping(p_right.rx_slot(slot2) as *const u8, recv_buf.as_mut_ptr(), bytes);
+            }
         }
     }
 }

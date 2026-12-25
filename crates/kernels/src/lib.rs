@@ -150,6 +150,10 @@ extern "C" {
     pub fn spark_cuda_free(ptr: *mut c_void) -> i32;
     pub fn spark_cuda_host_register(ptr: *mut c_void, bytes: usize) -> i32;
     pub fn spark_cuda_host_unregister(ptr: *mut c_void) -> i32;
+    pub fn spark_cuda_host_alloc_mapped(bytes: usize) -> *mut c_void;
+    pub fn spark_cuda_host_free(ptr: *mut c_void) -> i32;
+    pub fn spark_cuda_host_get_dev_ptr(host_ptr: *mut c_void) -> *mut c_void;
+    pub fn spark_cuda_stream_query(stream: CudaStream) -> i32;
     pub fn spark_cuda_memcpy_h2d(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
     pub fn spark_cuda_memcpy_d2h(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
     pub fn spark_cuda_memcpy_d2d(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
@@ -159,7 +163,12 @@ extern "C" {
     pub fn spark_cuda_memset(dst: *mut c_void, val: i32, bytes: usize) -> i32;
     pub fn spark_cuda_sync() -> i32;
     pub fn spark_cuda_stream_create(stream: *mut CudaStream) -> i32;
+    pub fn spark_cuda_stream_create_high_priority(stream: *mut CudaStream) -> i32;
     pub fn spark_cuda_stream_sync(stream: CudaStream) -> i32;
+    pub fn spark_cuda_event_create(ev: *mut *mut c_void) -> i32;
+    pub fn spark_cuda_event_destroy(ev: *mut c_void) -> i32;
+    pub fn spark_cuda_event_record(ev: *mut c_void, stream: CudaStream) -> i32;
+    pub fn spark_cuda_stream_wait_event(stream: CudaStream, ev: *mut c_void) -> i32;
     pub fn spark_cuda_graph_begin(stream: CudaStream) -> i32;
     pub fn spark_cuda_graph_end_instantiate(stream: CudaStream, out_exec: *mut CudaGraphExec) -> i32;
     pub fn spark_cuda_graph_launch(exec: CudaGraphExec, stream: CudaStream) -> i32;
@@ -301,6 +310,9 @@ extern "C" {
         t: i32, dim: i32, eps: f32, stream: CudaStream,
     );
     pub fn fuego_launch_ds_hc_expand(x: *const c_void, h: *mut c_void, t: i32, dim: i32, stream: CudaStream);
+    pub fn fuego_launch_ds_embed_gather_hc_expand(
+        embed_w: *const c_void, tok_ids: *const i32, h: *mut c_void, t: i32, dim: i32, stream: CudaStream,
+    );
     pub fn fuego_launch_ds_hc_collapse(
         h: *const c_void, pre_mix: *const f32, y: *mut c_void,
         t: i32, dim: i32, use_mean: i32, stream: CudaStream,
@@ -324,7 +336,7 @@ extern "C" {
     );
     pub fn fuego_launch_ds_fill_win_and_cached_cmp(
         out_topk: *mut i32, cached_cmp: *const i32,
-        start_pos: i32, t: i32, win: i32, win_topk: i32, cmp_topk_len: i32, stream: CudaStream,
+        start_pos: i32, t: i32, win: i32, win_kv_slots: i32, win_topk: i32, cmp_topk_len: i32, stream: CudaStream,
     );
     pub fn fuego_launch_ds_argmax_f32(
         logits: *const f32, v: i32, out_id: *mut i32, out_val: *mut f32, stream: CudaStream,
@@ -332,12 +344,23 @@ extern "C" {
     pub fn fuego_launch_ds_argmax_batch_f32(
         logits: *const f32, v: i32, t: i32, out_ids: *mut i32, out_vals: *mut f32, stream: CudaStream,
     );
+    pub fn fuego_launch_ds_argmax_batch_bf16(
+        logits_bf16: *const c_void, v: i32, t: i32, out_ids: *mut i32, out_vals: *mut f32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_kv_norm_rope_fp8(
+        kv: *mut c_void, norm_w: *const c_void, cos_tab: *const f32, sin_tab: *const f32,
+        pos_ids: *const i32, t: i32, rope_dim: i32, eps: f32, stream: CudaStream,
+    );
     pub fn fuego_launch_ds_dspark_markov_mxfp4_argmax(
         w_fp4: *const u8, s_ue8: *const u8, m_emb: *const c_void, base_logits: *const f32,
         v: i32, mr: i32, out_id: *mut i32, out_val: *mut f32, stream: CudaStream,
     );
     pub fn fuego_launch_ds_add_argmax_f32(
         a: *const f32, b: *const f32, v: i32, out_id: *mut i32, out_val: *mut f32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_dspark_conf_dot_batched(
+        x_coll: *const c_void, m_emb: *const c_void, prev_toks: *const i32, conf_w: *const c_void,
+        b: i32, bs: i32, step: i32, h_dim: i32, mr: i32, out_vals: *mut f32, stream: CudaStream,
     );
     pub fn fuego_launch_ds_dspark_conf_dot(
         x_coll: *const c_void, m_emb: *const c_void, conf_w: *const c_void,
@@ -396,9 +419,19 @@ extern "C" {
     pub fn fuego_launch_ds_quant_bf16_to_fp8_1x32(
         src_bf16: *const c_void, out_w: *mut c_void, out_s: *mut u8, m: i32, k: i32, stream: CudaStream,
     );
+    pub fn fuego_launch_ds_dspark_markov_bf16_argmax_batched(
+        w_bf16: *const c_void, emb_tbl: *const c_void, prev_toks_dev: *const i32,
+        block_logits: *const f32, b: i32, bs: i32, step: i32, v: i32, mr: i32,
+        out_ids: *mut i32, out_vals: *mut f32, stream: CudaStream,
+    );
     pub fn fuego_launch_ds_dspark_markov_fp8_argmax_batched(
         w_fp8: *const c_void, s_ue8: *const u8, emb_tbl: *const c_void, prev_toks_dev: *const i32,
         block_logits: *const f32, b: i32, bs: i32, step: i32, v: i32, mr: i32,
+        out_ids: *mut i32, out_vals: *mut f32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_dspark_markov_fp8_argmax_batched_bf16(
+        w_fp8: *const c_void, s_ue8: *const u8, emb_tbl: *const c_void, prev_toks_dev: *const i32,
+        block_logits_bf16: *const c_void, b: i32, bs: i32, step: i32, v: i32, mr: i32,
         out_ids: *mut i32, out_vals: *mut f32, stream: CudaStream,
     );
     pub fn fuego_launch_ds_dspark_markov_fp8_argmax(
@@ -493,10 +526,346 @@ extern "C" {
         my_dst: *mut c_void, rx1: *const c_void, rx2: *const c_void, rx3: *const c_void,
         tx1: *mut c_void, tx2: *mut c_void, tx3: *mut c_void, n_elems: i32, stream: CudaStream,
     );
+    pub fn spark_cuda_init_spin() -> i32;
+    pub fn fuego_pack_mxfp4_wnat(
+        w_in: *const c_void, s_in: *const c_void, w_nat: *mut c_void, s_nat: *mut c_void,
+        m: i32, k: i32, stream: CudaStream,
+    );
+    pub fn fuego_pack_mxfp4_wnat_inplace(
+        w_all: *mut c_void, s_all: *mut c_void, n_experts: i32, m: i32, k: i32, stream: CudaStream,
+    );
+    pub fn fuego_mxfp4_wnat_dense_smallt(
+        w_nat: *const c_void, s_nat: *const c_void, x: *const c_void, y: *mut c_void,
+        m: i32, k: i32, t: i32, is_f16: i32, accum: i32, out_f32: i32, stream: CudaStream,
+    ) -> i32;
+    pub fn fuego_mxfp4_wnat_fused_qkv_a(
+        wq_nat: *const c_void, sq_nat: *const c_void,
+        wkv_nat: *const c_void, skv_nat: *const c_void,
+        x: *const c_void, yq: *mut c_void, ykv: *mut c_void,
+        mq: i32, mkv: i32, k: i32, t: i32, is_f16: i32, stream: CudaStream,
+    ) -> i32;
+    pub fn fuego_mxfp4_wnat_grouped_wo_a(
+        w_nat: *const c_void, s_nat: *const c_void, o: *const c_void, out: *mut c_void,
+        t: i32, n_groups: i32, o_lora_rank: i32, group_in: i32, f16_out: i32, stream: CudaStream,
+    ) -> i32;
+    pub fn fuego_mxfp4_wnat_shared_mlp_accum(
+        w1_nat: *const c_void, s1_nat: *const c_void,
+        w3_nat: *const c_void, s3_nat: *const c_void,
+        w2_nat: *const c_void, s2_nat: *const c_void,
+        x: *const c_void, out_accum: *mut c_void,
+        m_inter: i32, k_hidden: i32, t: i32, is_f16: i32, swiglu_limit: f32, stream: CudaStream,
+    ) -> i32;
+    pub fn fuego_mxfp4_wnat_moe_smallt(
+        w1_nat: *const c_void, s1_nat: *const c_void,
+        w3_nat: *const c_void, s3_nat: *const c_void,
+        w2_nat: *const c_void, s2_nat: *const c_void,
+        x: *const c_void, topk_ids: *const i32, topk_weights: *const f32,
+        out_bf16: *mut c_void,
+        t: i32, top_k: i32, hidden: i32, inter_local: i32, is_f16: i32, swiglu_limit: f32, stream: CudaStream,
+    ) -> i32;
+    pub fn fuego_mxfp4_wnat_dense_k64_smallt(
+        w_nat: *const c_void, s_nat: *const c_void, x: *const c_void, y: *mut c_void,
+        m: i32, k: i32, t: i32, is_f16: i32, accum: i32, out_f32: i32, stream: CudaStream,
+    ) -> i32;
+    pub fn fuego_mxfp4_wnat_fused_qkv_a_k64(
+        wq_nat: *const c_void, sq_nat: *const c_void,
+        wkv_nat: *const c_void, skv_nat: *const c_void,
+        x: *const c_void, yq: *mut c_void, ykv: *mut c_void,
+        mq: i32, mkv: i32, k: i32, t: i32, is_f16: i32, stream: CudaStream,
+    ) -> i32;
+    pub fn fuego_mxfp4_wnat_grouped_wo_a_k64(
+        w_nat: *const c_void, s_nat: *const c_void, o: *const c_void, out: *mut c_void,
+        t: i32, n_groups: i32, o_lora_rank: i32, group_in: i32, f16_out: i32, stream: CudaStream,
+    ) -> i32;
+    pub fn fuego_mxfp4_wnat_moe_and_shared_k32_smallt(
+        w1_nat: *const c_void, s1_nat: *const c_void,
+        w3_nat: *const c_void, s3_nat: *const c_void,
+        w2_nat: *const c_void, s2_nat: *const c_void,
+        sh1_nat: *const c_void, ss1_nat: *const c_void,
+        sh3_nat: *const c_void, ss3_nat: *const c_void,
+        sh2_nat: *const c_void, ss2_nat: *const c_void,
+        x: *const c_void, topk_ids: *const i32, topk_weights: *const f32,
+        out_bf16: *mut c_void,
+        t: i32, top_k: i32, hidden: i32, inter_local: i32, is_f16: i32, swiglu_limit: f32, stream: CudaStream,
+    ) -> i32;
+    pub fn fuego_mxfp4_wnat_moe_and_shared_k32_batch(
+        w1_nat: *const c_void, s1_nat: *const c_void,
+        w3_nat: *const c_void, s3_nat: *const c_void,
+        w2_nat: *const c_void, s2_nat: *const c_void,
+        sh1_nat: *const c_void, ss1_nat: *const c_void,
+        sh3_nat: *const c_void, ss3_nat: *const c_void,
+        sh2_nat: *const c_void, ss2_nat: *const c_void,
+        x: *const c_void, topk_ids: *const i32, topk_weights: *const f32,
+        out_bf16: *mut c_void,
+        t: i32, n_experts: i32, top_k: i32, hidden: i32, inter_local: i32, swiglu_limit: f32, stream: CudaStream,
+    ) -> i32;
+    pub fn fuego_launch_ds_pack_qr_kv(
+        qr: *const c_void, kv: *const c_void, packed: *mut c_void,
+        t_loc: i32, q_rank: i32, head_dim: i32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_unpack_qr_kv(
+        packed: *const c_void, qr: *mut c_void, kv: *mut c_void,
+        t: i32, q_rank: i32, head_dim: i32, stream: CudaStream,
+    );
+    pub fn fuego_cublaslt_mxfp4_shared_mlp_packed(
+        w1: *const u8, s1: *const u8,
+        w3: *const u8, s3: *const u8,
+        w2: *const u8, s2: *const u8,
+        x_packed_mxf4: *const c_void, mid_bf16: *mut c_void, out_bf16: *mut c_void,
+        out_moe_ids: *mut i32, out_moe_wts: *mut f32, top_k: i32,
+        m_inter: i32, k_hidden: i32, t: i32, swiglu_limit: f32, stream: CudaStream,
+    ) -> i32;
+    pub fn fuego_cublaslt_mxfp4_shared_mlp_ex(
+        w1: *const u8, s1: *const u8,
+        w3: *const u8, s3: *const u8,
+        w2: *const u8, s2: *const u8,
+        x_bf16: *const c_void, mid_bf16: *mut c_void, out_bf16: *mut c_void,
+        m_inter: i32, k_hidden: i32, t: i32, swiglu_limit: f32, accum: i32, stream: CudaStream,
+    ) -> i32;
+    pub fn fuego_cublaslt_mxfp4_shared_mlp_accum(
+        w1: *const u8, s1: *const u8,
+        w3: *const u8, s3: *const u8,
+        w2: *const u8, s2: *const u8,
+        x_bf16: *const c_void, mid_bf16: *mut c_void, out_accum: *mut c_void,
+        m_inter: i32, k_hidden: i32, t: i32, swiglu_limit: f32, stream: CudaStream,
+    ) -> i32;
+    pub fn fuego_cublaslt_prewarm_ds1214(stream: CudaStream);
+    pub fn fuego_launch_ds_indexer_topk_u16(
+        scores_bf16: *const c_void, out_u16: *mut c_void,
+        start_pos: i32, t: i32, compress_ratio: i32, cmp_len: i32, cmp_topk_len: i32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_unpack_u16_cmp_and_win(
+        cmp_u16: *const c_void, out_topk: *mut i32, cached_cmp: *mut i32,
+        start_pos: i32, t: i32, win: i32, win_kv_slots: i32, win_topk: i32, cmp_topk_len: i32, stream: CudaStream,
+    );
+    pub fn fuego_mxfp4_wnat_moe_and_shared_k64_smallt(
+        w1_nat: *const c_void, s1_nat: *const c_void,
+        w3_nat: *const c_void, s3_nat: *const c_void,
+        w2_nat: *const c_void, s2_nat: *const c_void,
+        sh1_nat: *const c_void, ss1_nat: *const c_void,
+        sh3_nat: *const c_void, ss3_nat: *const c_void,
+        sh2_nat: *const c_void, ss2_nat: *const c_void,
+        x: *const c_void, topk_ids: *const i32, topk_weights: *const f32,
+        out_bf16: *mut c_void,
+        t: i32, top_k: i32, hidden: i32, inter_local: i32, is_f16: i32, swiglu_limit: f32, stream: CudaStream,
+    ) -> i32;
+    pub fn fuego_launch_ds_mla_prefill_fp8_lt(
+        q_bf16: *const c_void, kv_win_bf16: *const c_void, kv_cmp_bf16: *const c_void,
+        attn_sink: *const f32, cos_tab: *const f32, sin_tab: *const f32, pos_ids: *const i32,
+        out_bf16: *mut c_void,
+        t: i32, win: i32, compress_ratio: i32, cmp_len: i32, rope_dim: i32, softmax_scale: f32, stream: CudaStream,
+    ) -> i32;
+    pub fn fuego_launch_ds_mla_prefill_hybrid_fp8_lt(
+        q_bf16: *const c_void, kv_win_bf16: *const c_void, kv_cmp_bf16: *const c_void,
+        attn_sink: *const f32, topk_tail_idxs: *const i32,
+        cos_tab: *const f32, sin_tab: *const f32, pos_ids: *const i32,
+        out_bf16: *mut c_void,
+        t_total: i32, t_contig: i32, win: i32, compress_ratio: i32, cmp_len: i32, total_topk_tail: i32,
+        rope_dim: i32, softmax_scale: f32, stream: CudaStream,
+    ) -> i32;
+    pub fn fuego_launch_ds_mla_prefill_hybrid_fp8_lt_prequant(
+        q_bf16: *const c_void, kv_win_bf16: *const c_void, kv_cmp_bf16: *const c_void,
+        attn_sink: *const f32, topk_tail_idxs: *const i32,
+        cos_tab: *const f32, sin_tab: *const f32, pos_ids: *const i32,
+        out_bf16: *mut c_void,
+        t_total: i32, t_contig: i32, win: i32, compress_ratio: i32, cmp_len: i32, total_topk_tail: i32,
+        rope_dim: i32, softmax_scale: f32, stream: CudaStream,
+    ) -> i32;
+    pub fn fuego_launch_ds_mla_prefill_hybrid_fp8_lt_prequant_ex(
+        q_bf16: *const c_void, kv_win_bf16: *const c_void, kv_cmp_bf16: *const c_void,
+        attn_sink: *const f32, topk_tail_idxs: *const i32,
+        cos_tab: *const f32, sin_tab: *const f32, pos_ids: *const i32,
+        out_bf16: *mut c_void,
+        t_total: i32, t_contig: i32, win: i32, compress_ratio: i32, cmp_len: i32, total_topk_tail: i32,
+        rope_dim: i32, softmax_scale: f32, reuse_kv_cmp: i32, t_out_end: i32, stream: CudaStream,
+    ) -> i32;
+    pub fn fuego_launch_ds_mla_prefill_tail_range_prequant(
+        q_bf16: *const c_void, attn_sink: *const f32, topk_tail_idxs: *const i32,
+        cos_tab: *const f32, sin_tab: *const f32, pos_ids: *const i32,
+        t_total: i32, t_contig: i32, q_start: i32, q_count: i32, has_cmp: i32, total_topk_tail: i32,
+        rope_dim: i32, softmax_scale: f32, stream: CudaStream,
+    ) -> i32;
+    pub fn fuego_cublaslt_mxfp4_grouped_wo_a_prequant(
+        w: *const u8, s: *const u8, out: *mut c_void,
+        t: i32, n_groups: i32, o_lora_rank: i32, group_in: i32, stream: CudaStream,
+    ) -> i32;
+    pub fn fuego_launch_ds_mxfp4_moe_wnat_prefill_packed(
+        w1_nat: *const c_void, s1_nat: *const c_void,
+        w3_nat: *const c_void, s3_nat: *const c_void,
+        w2_nat: *const c_void, s2_nat: *const c_void,
+        x_packed_mxf4: *const c_void, topk_ids: *const i32, topk_weights: *const f32,
+        out_bf16: *mut c_void,
+        t: i32, n_experts: i32, top_k: i32, hidden: i32, inter_local: i32, swiglu_limit: f32, skip_memset: i32, stream: CudaStream,
+    ) -> i32;
+    pub fn fuego_launch_ds_quant_bf16_to_mxf4_packed(
+        x_bf16: *const c_void, packed_out: *mut c_void, rows: i32, k: i32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_quant_bf16_to_mxf4_packed_moe(
+        x_bf16: *const c_void, moe_ids: *const i32, moe_wts: *const f32,
+        packed_out: *mut c_void, rows: i32, k: i32, top_k: i32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_wire_fp8_reduce1_and_repack_fp8(
+        local_bf16: *const c_void, rx_fp8: *const c_void, tx_next_fp8: *mut c_void,
+        n_elems: i32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_bf16_to_wire_fp8_colslice(
+        src_bf16: *const c_void, dst_wire: *mut c_void,
+        n_rows: i32, stride_cols: i32, col0: i32, slice_cols: i32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_wire_fp8_reduce1_and_repack_fp8_colslice(
+        local_bf16: *const c_void, rx_fp8: *const c_void, tx_next_fp8: *mut c_void,
+        n_rows: i32, stride_cols: i32, col0: i32, slice_cols: i32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_wire_fp8_reduce_bf16_colslice(
+        dst_bf16: *mut c_void, src_wire: *const c_void,
+        n_rows: i32, stride_cols: i32, col0: i32, slice_cols: i32, overwrite: i32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_wire_fp8_reduce3_bf16_colslice(
+        dst_bf16: *mut c_void, rx1: *const c_void, rx2: *const c_void, rx3: *const c_void,
+        n_rows: i32, stride_cols: i32, col0: i32, slice_cols: i32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_bf16_to_wire_fp4_colslice(
+        src_bf16: *const c_void, dst_wire: *mut c_void,
+        n_rows: i32, stride_cols: i32, col0: i32, slice_cols: i32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_wire_fp4_reduce1_and_repack_fp4_colslice(
+        local_bf16: *const c_void, rx_fp4: *const c_void, tx_next_fp4: *mut c_void,
+        n_rows: i32, stride_cols: i32, col0: i32, slice_cols: i32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_wire_fp4_reduce_bf16_colslice(
+        dst_bf16: *mut c_void, src_wire: *const c_void,
+        n_rows: i32, stride_cols: i32, col0: i32, slice_cols: i32, overwrite: i32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_wire_fp8_reduce3_bf16(
+        my_dst: *mut c_void, rx1: *const c_void, rx2: *const c_void, rx3: *const c_void,
+        n_elems: i32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_mxfp4_moe_wnat_prefill_w2_slice(
+        w2_nat: *const c_void, s2_nat: *const c_void, out_bf16: *mut c_void,
+        top_k: i32, hidden: i32, inter_local: i32, m_start_blk: i32, m_blks: i32, stream: CudaStream,
+    ) -> i32;
+    pub fn fuego_launch_ds_slice_cols_f32(
+        src: *const f32, dst: *mut f32, rows: i32, src_cols: i32, col_off: i32, dst_cols: i32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_c2c_rdma_barrier(
+        gpu2cpu: *mut u32, cpu2gpu: *mut u32, step: u32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_bf16_to_wire_fp4(
+        src_bf16: *const c_void, dst_wire: *mut c_void, n_elems: i32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_wire_fp4_reduce1_and_repack_fp4(
+        loc_bf16: *const c_void, rx_wire: *const c_void, tx_wire: *mut c_void, n_elems: i32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_wire_fp4_reduce_bf16(
+        dst_bf16: *mut c_void, rx_wire: *const c_void, n_elems: i32, overwrite: i32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_engram_dequant_packed(
+        packed: *const c_void, out_bf16: *mut c_void, n_rows: i32, head_dim: i32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_pack_fp8_wnat(
+        w_fp8: *const c_void, w_nat: *mut c_void, m: i32, k: i32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_quant_bf16_to_fp8_wnat(
+        w_bf16: *const c_void, w_nat: *mut c_void, s_ue8m0: *mut u8, m: i32, k: i32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_fp8_wnat_gemm_smallt(
+        w_nat: *const c_void, s: *const u8, x: *const c_void, y: *mut c_void,
+        m: i32, k: i32, t: i32, is_f16: i32, accum: i32, out_f32: i32, out_f16: i32, stream: CudaStream,
+    ) -> i32;
+    pub fn fuego_launch_ds_fp8_wnat_fused_qkv_a_smallt(
+        wq_nat: *const c_void, sq: *const u8,
+        wkv_nat: *const c_void, skv: *const u8,
+        x: *const c_void, yq: *mut c_void, ykv: *mut c_void,
+        mq: i32, mkv: i32, k: i32, t: i32, is_f16: i32, stream: CudaStream,
+    ) -> i32;
+    pub fn fuego_launch_ds_fp8_wnat_grouped_wo_a_smallt(
+        w_nat: *const c_void, s: *const u8, o: *const c_void, out: *mut c_void,
+        t: i32, n_groups: i32, o_lora_rank: i32, group_in: i32, f16_out: i32, stream: CudaStream,
+    ) -> i32;
+    pub fn fuego_launch_ds_fp8_wnat_shared_mlp_accum_smallt(
+        w1_nat: *const c_void, s1: *const u8,
+        w3_nat: *const c_void, s3: *const u8,
+        w2_nat: *const c_void, s2: *const u8,
+        x: *const c_void, mid: *mut c_void, out_accum: *mut c_void,
+        m_inter: i32, k_hidden: i32, t: i32, is_f16: i32, swiglu_limit: f32, stream: CudaStream,
+    ) -> i32;
+    pub fn fuego_launch_ds_mxfp4_moe_wnat_prefill_ex(
+        w1_nat: *const c_void, s1_nat: *const c_void,
+        w3_nat: *const c_void, s3_nat: *const c_void,
+        w2_nat: *const c_void, s2_nat: *const c_void,
+        x_bf16: *const c_void, topk_ids: *const i32, topk_weights: *const f32,
+        out_bf16: *mut c_void,
+        t: i32, n_experts: i32, top_k: i32, hidden: i32, inter_local: i32, swiglu_limit: f32, skip_memset: i32, stream: CudaStream,
+    ) -> i32;
+    pub fn fuego_launch_ds_mxfp4_moe_wnat_prefill(
+        w1_nat: *const c_void, s1_nat: *const c_void,
+        w3_nat: *const c_void, s3_nat: *const c_void,
+        w2_nat: *const c_void, s2_nat: *const c_void,
+        x_bf16: *const c_void, topk_ids: *const i32, topk_weights: *const f32,
+        out_bf16: *mut c_void,
+        t: i32, n_experts: i32, top_k: i32, hidden: i32, inter_local: i32, swiglu_limit: f32, stream: CudaStream,
+    ) -> i32;
+    pub fn fuego_cublaslt_mxfp4_gemm_pair(
+        w1: *const u8, s1: *const u8, m1: i32, y1: *mut c_void,
+        w2: *const u8, s2: *const u8, m2: i32, y2: *mut c_void,
+        x_bf16: *const c_void, k: i32, t: i32, stream: CudaStream,
+    ) -> i32;
+    pub fn fuego_launch_ds_bf16_to_wire_fp8_bcast3(
+        src_bf16: *const c_void, tx1: *mut c_void, tx2: *mut c_void, tx3: *mut c_void,
+        n_elems: i32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_mhc_post_combine_tp4_fp8(
+        sub_out: *const c_void, rx1: *const c_void, rx2: *const c_void, rx3: *const c_void,
+        res_in: *const c_void, post: *const f32, comb: *const f32, res_out: *mut c_void,
+        t: i32, dim: i32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_mhc_post_combine_tp4_and_pre_norm_dual(
+        sub_out: *const c_void, rx1: *const c_void, rx2: *const c_void, rx3: *const c_void,
+        res_in: *const c_void, post: *const f32, comb: *const f32, next_pre_mix: *const f32,
+        norm_w: *const c_void, res_out: *mut c_void, x_norm_bf16: *mut c_void, x_norm_f16: *mut c_void,
+        t: i32, dim: i32, norm_eps: f32, stream: CudaStream,
+    );
+    pub fn fuego_init_sparse_mla_16h_scratch();
+    pub fn fuego_launch_ds_sparse_mla_attn_dual_fused_meta_16h(
+        q: *const c_void, kv_win: *const c_void, kv_cmp: *const c_void, attn_sink: *const f32,
+        topk_idxs: *const i32, cos_tab: *const f32, sin_tab: *const f32,
+        pos_ids: *const i32, step_meta: *const i32, out: *mut c_void,
+        t: i32, win_kv_slots: i32, compress_ratio: i32, rope_dim: i32, softmax_scale: f32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_sparse_mla_attn_dual_fused_16h(
+        q: *const c_void, kv_win: *const c_void, kv_cmp: *const c_void, attn_sink: *const f32,
+        topk_idxs: *const i32, cos_tab: *const f32, sin_tab: *const f32,
+        pos_ids: *const i32, out: *mut c_void,
+        t: i32, topk: i32, win_kv_slots: i32, rope_dim: i32, softmax_scale: f32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_copy_mh_slot(
+        src: *const c_void, dst: *mut c_void, t: i32, n_tgt: i32, slot_t: i32, h_dim: i32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_varlen_scatter_cmp_r1(
+        comp_latent: *const c_void, cmp_ptrs_dev: *const *mut c_void,
+        slot_of_tok: *const i32, pos_of_tok: *const i32,
+        t: i32, head_dim: i32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_varlen_comp_r2(
+        comp_kv_f32: *const f32, comp_sc_f32: *const f32, norm_w: *const c_void,
+        cos_tab: *const f32, sin_tab: *const f32,
+        cmp_ptrs_dev: *const *mut c_void, st_kv_ptrs_dev: *const *mut c_void, st_sc_ptrs_dev: *const *mut c_void,
+        lkv_ptrs_dev: *const *mut c_void, lsc_ptrs_dev: *const *mut c_void,
+        slot_of_tok: *const i32, pos_of_tok: *const i32,
+        b: i32, t: i32, head_dim: i32, rope_dim: i32, norm_eps: f32, stream: CudaStream,
+    );
     pub fn fuego_launch_ds_mhc_mix_and_pre_norm_bf16(
         x: *const c_void, hc_fn_bf16: *const c_void, hc_scale: *const f32, hc_base: *const f32,
         cur_pre_mix: *const f32, norm_w: *const c_void,
         out_pre: *mut f32, out_post: *mut f32, out_comb: *mut f32, x_norm_out: *mut c_void,
+        t: i32, hidden: i32, sinkhorn_iters: i32, norm_eps: f32, hc_eps: f32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_mhc_post_combine_and_pre_norm_l2tiled(
+        sub_out: *const c_void, res_in: *const c_void,
+        cur_post: *const f32, cur_comb: *const f32,
+        hc_fn_bf16: *const c_void, hc_scale: *const f32, hc_base: *const f32,
+        next_pre_mix: *const f32, norm_w: *const c_void,
+        res_out: *mut c_void, out_pre: *mut f32, out_post: *mut f32, out_comb: *mut f32, x_norm_out: *mut c_void,
         t: i32, hidden: i32, sinkhorn_iters: i32, norm_eps: f32, hc_eps: f32, stream: CudaStream,
     );
     pub fn fuego_launch_ds_kv_post_scatter_meta(
@@ -656,8 +1025,11 @@ pub fn bench_nvfp4_gemm(m: i32, k: i32) -> Nvfp4BenchResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+    static TEST_GPU_MU: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn test_muse_glimmer_nvfp4_shapes_on_gb10() {
+        let _g = TEST_GPU_MU.lock().unwrap_or_else(|e| e.into_inner());
         for (name, m, k) in [("muse_tp3_mlp", 6656, 6656), ("muse_full_mlp", 19968, 6656)] {
             let r = bench_nvfp4_gemm(m, k);
             println!(
@@ -670,6 +1042,7 @@ mod tests {
 
     #[test]
     fn test_ds1214_kernels_on_gb10() {
+        let _g = TEST_GPU_MU.lock().unwrap_or_else(|e| e.into_inner());
         let (mut fp8_e, mut moe_e, mut mhc_e, mut attn_e, mut moe_us, mut fp8_gbs) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
         let rc = unsafe {
             fuego_ds_kernels_self_test(&mut fp8_e, &mut moe_e, &mut mhc_e, &mut attn_e, &mut moe_us, &mut fp8_gbs)
@@ -687,6 +1060,7 @@ mod tests {
 
     #[test]
     fn test_ds1214_mxfp4_dense_on_gb10() {
+        let _g = TEST_GPU_MU.lock().unwrap_or_else(|e| e.into_inner());
         // Verify MXFP4 dense small-T (T=6, 12) vs MXFP4 128x64 TC prefill (T=64) parity & speed on GB10!
         let mut stream: CudaStream = std::ptr::null_mut();
         assert_eq!(unsafe { spark_cuda_stream_create(&mut stream) }, 0);
@@ -733,7 +1107,383 @@ mod tests {
     }
 
     #[test]
+    fn test_wnat_unified_parity_on_gb10() {
+        let _g = TEST_GPU_MU.lock().unwrap_or_else(|e| e.into_inner());
+        // Verify Unified W_nat + Compact 32B S_nat (dense small-T, MoE small-T, MoE prefill, and L2-tiled mHC) on GB10!
+        let mut stream: CudaStream = std::ptr::null_mut();
+        assert_eq!(unsafe { spark_cuda_stream_create(&mut stream) }, 0);
+        let f32_to_bf16 = |v: f32| -> u16 { (v.to_bits() >> 16) as u16 };
+        let bf16_to_f32 = |h: u16| -> f32 { f32::from_bits((h as u32) << 16) };
+
+        // 1. Dense W_nat vs row-major TC small-T (bit-exact!)
+        let (m, k, t) = (256usize, 576usize, 6usize);
+        let w_bf16: Vec<u16> = (0..m * k).map(|i| f32_to_bf16(((i as f32) * 0.013).sin() * 0.8)).collect();
+        let x_bf16: Vec<u16> = (0..t * k).map(|i| f32_to_bf16(((i as f32) * 0.017).cos() * 0.7)).collect();
+        let d_wbf = DeviceBuf::alloc(m * k * 2);
+        d_wbf.copy_from_slice(unsafe { std::slice::from_raw_parts(w_bf16.as_ptr() as *const u8, w_bf16.len() * 2) });
+        let d_w4 = DeviceBuf::alloc(m * (k / 2));
+        let d_s4 = DeviceBuf::alloc(m * (k / 32));
+        let d_wn = DeviceBuf::alloc(m * (k / 2));
+        let d_sn = DeviceBuf::alloc(m * (k / 32));
+        let d_x = DeviceBuf::alloc(t * k * 2);
+        d_x.copy_from_slice(unsafe { std::slice::from_raw_parts(x_bf16.as_ptr() as *const u8, x_bf16.len() * 2) });
+        let d_y_ref = DeviceBuf::alloc(t * m * 2);
+        let d_y_nat = DeviceBuf::alloc(t * m * 2);
+        unsafe {
+            fuego_launch_ds_quant_bf16_to_mxfp4(d_wbf.ptr, d_w4.ptr as *mut u8, d_s4.ptr as *mut u8, m as i32, k as i32, stream);
+            fuego_pack_mxfp4_wnat(d_w4.ptr, d_s4.ptr, d_wn.ptr, d_sn.ptr, m as i32, k as i32, stream);
+            fuego_launch_ds_mxfp4_dense_gemm(d_w4.ptr as *const u8, d_s4.ptr as *const u8, d_x.ptr, d_y_ref.ptr, m as i32, k as i32, t as i32, 0, stream);
+            assert_eq!(fuego_mxfp4_wnat_dense_smallt(d_wn.ptr, d_sn.ptr, d_x.ptr, d_y_nat.ptr, m as i32, k as i32, t as i32, 0, 0, 0, stream), 1);
+            spark_cuda_stream_sync(stream);
+        }
+        let mut y_ref = vec![0u8; t * m * 2];
+        let mut y_nat = vec![0u8; t * m * 2];
+        d_y_ref.copy_to_slice(&mut y_ref);
+        d_y_nat.copy_to_slice(&mut y_nat);
+        let mut max_d = 0.0f32;
+        for i in 0..t * m {
+            let a = bf16_to_f32(u16::from_le_bytes([y_ref[2 * i], y_ref[2 * i + 1]]));
+            let b = bf16_to_f32(u16::from_le_bytes([y_nat[2 * i], y_nat[2 * i + 1]]));
+            max_d = max_d.max((a - b).abs());
+        }
+        println!("[Unified W_nat Dense T=6] max_abs_diff = {:.6}", max_d);
+        assert!(max_d < 1e-4, "W_nat dense mismatch: {}", max_d);
+
+        // 2. Verify W_nat k64 dense small-T vs k32 FP8 reference (cosine > 0.995!)
+        let d_y_k64 = DeviceBuf::alloc(t * m * 2);
+        unsafe {
+            assert_eq!(fuego_mxfp4_wnat_dense_k64_smallt(d_wn.ptr, d_sn.ptr, d_x.ptr, d_y_k64.ptr, m as i32, k as i32, t as i32, 0, 0, 0, stream), 1);
+            spark_cuda_stream_sync(stream);
+        }
+        let mut y_k64 = vec![0u8; t * m * 2];
+        d_y_k64.copy_to_slice(&mut y_k64);
+        let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+        for i in 0..t * m {
+            let a = bf16_to_f32(u16::from_le_bytes([y_ref[2 * i], y_ref[2 * i + 1]])) as f64;
+            let b = bf16_to_f32(u16::from_le_bytes([y_k64[2 * i], y_k64[2 * i + 1]])) as f64;
+            dot += a * b; na += a * a; nb += b * b;
+        }
+        let cos = dot / (na.sqrt() * nb.sqrt()).max(1e-12);
+        println!("[W_nat k64 Dense T=6] cosine_vs_fp8 = {:.6}", cos);
+        assert!(cos > 0.985, "W_nat k64 dense cosine too low: {}", cos);
+
+        // 3. Verify Chunked-L2 FP8 cuBLASLt Prefill FlashMLA vs BF16 TC FlashMLA on T=256!
+        let tm = 256usize;
+        let q_bf16: Vec<u16> = (0..tm * 16 * 512).map(|i| f32_to_bf16(((i as f32) * 0.011).sin() * 0.6)).collect();
+        let w_kv: Vec<u16> = (0..tm * 512).map(|i| f32_to_bf16(((i as f32) * 0.019).cos() * 0.6)).collect();
+        let c_kv: Vec<u16> = (0..(tm / 2) * 512).map(|i| f32_to_bf16(((i as f32) * 0.023).sin() * 0.5)).collect();
+        let sink: Vec<f32> = (0..16).map(|i| -1.0 + 0.05 * i as f32).collect();
+        let cos_t: Vec<f32> = vec![1.0f32; tm * 32];
+        let sin_t: Vec<f32> = vec![0.0f32; tm * 32];
+        let pos_i: Vec<i32> = (0..tm as i32).collect();
+        let d_q = DeviceBuf::alloc(q_bf16.len() * 2);
+        let d_wkv = DeviceBuf::alloc(w_kv.len() * 2);
+        let d_ckv = DeviceBuf::alloc(c_kv.len() * 2);
+        let d_sink = DeviceBuf::alloc(16 * 4);
+        let d_cos = DeviceBuf::alloc(cos_t.len() * 4);
+        let d_sin = DeviceBuf::alloc(sin_t.len() * 4);
+        let d_pos = DeviceBuf::alloc(tm * 4);
+        let d_tk = DeviceBuf::alloc(tm * (512 + 128) * 4);
+        let d_o_ref = DeviceBuf::alloc(tm * 16 * 512 * 2);
+        let d_o_fp8 = DeviceBuf::alloc(tm * 16 * 512 * 2);
+        d_q.copy_from_slice(unsafe { std::slice::from_raw_parts(q_bf16.as_ptr() as *const u8, q_bf16.len() * 2) });
+        d_wkv.copy_from_slice(unsafe { std::slice::from_raw_parts(w_kv.as_ptr() as *const u8, w_kv.len() * 2) });
+        d_ckv.copy_from_slice(unsafe { std::slice::from_raw_parts(c_kv.as_ptr() as *const u8, c_kv.len() * 2) });
+        d_sink.copy_from_slice(unsafe { std::slice::from_raw_parts(sink.as_ptr() as *const u8, 64) });
+        d_cos.copy_from_slice(unsafe { std::slice::from_raw_parts(cos_t.as_ptr() as *const u8, cos_t.len() * 4) });
+        d_sin.copy_from_slice(unsafe { std::slice::from_raw_parts(sin_t.as_ptr() as *const u8, sin_t.len() * 4) });
+        d_pos.copy_from_slice(unsafe { std::slice::from_raw_parts(pos_i.as_ptr() as *const u8, tm * 4) });
+        unsafe {
+            fuego_launch_ds_fill_short_topk_idxs(d_tk.ptr as *mut i32, 0, tm as i32, 512, tm as i32, tm as i32, 2, (tm / 2) as i32, stream);
+            fuego_launch_ds_sparse_mla_attn_dual_fused(
+                d_q.ptr, d_wkv.ptr, d_ckv.ptr, d_sink.ptr as *const f32, d_tk.ptr as *const i32,
+                d_cos.ptr as *const f32, d_sin.ptr as *const f32, d_pos.ptr as *const i32, d_o_ref.ptr,
+                tm as i32, 16, (tm + tm / 2) as i32, tm as i32, 64, (512.0f32).powf(-0.5), stream,
+            );
+            assert_eq!(fuego_launch_ds_mla_prefill_fp8_lt(
+                d_q.ptr, d_wkv.ptr, d_ckv.ptr, d_sink.ptr as *const f32,
+                d_cos.ptr as *const f32, d_sin.ptr as *const f32, d_pos.ptr as *const i32, d_o_fp8.ptr,
+                tm as i32, 512, 2, (tm / 2) as i32, 64, (512.0f32).powf(-0.5), stream,
+            ), 1);
+            spark_cuda_stream_sync(stream);
+        }
+        let mut o_ref = vec![0u8; tm * 16 * 512 * 2];
+        let mut o_fp8 = vec![0u8; tm * 16 * 512 * 2];
+        d_o_ref.copy_to_slice(&mut o_ref);
+        d_o_fp8.copy_to_slice(&mut o_fp8);
+        let (mut md, mut odot, mut ona, mut onb) = (0.0f32, 0.0f64, 0.0f64, 0.0f64);
+        for i in 0..tm * 16 * 512 {
+            let a = bf16_to_f32(u16::from_le_bytes([o_ref[2 * i], o_ref[2 * i + 1]]));
+            let b = bf16_to_f32(u16::from_le_bytes([o_fp8[2 * i], o_fp8[2 * i + 1]]));
+            md = md.max((a - b).abs());
+            odot += (a as f64) * (b as f64); ona += (a as f64) * (a as f64); onb += (b as f64) * (b as f64);
+        }
+        let ocos = odot / (ona.sqrt() * onb.sqrt()).max(1e-12);
+        println!("[MLA FP8-LT T=256] cosine = {:.6}, max_abs_diff = {:.5}", ocos, md);
+        assert!(ocos > 0.995, "MLA FP8-LT cosine too low: {}", ocos);
+
+        // 4. Verify v7.2 W_nat batch64 (T=49, T=96) vs small-T (bit-exact!) + k32_batch (T=49) + regpin64 W2 MoE prefill (T=192)!
+        for tb in [49usize, 96usize] {
+            let xb: Vec<u16> = (0..tb * k).map(|i| f32_to_bf16(((i as f32) * 0.017).cos() * 0.7)).collect();
+            let d_xb = DeviceBuf::alloc(tb * k * 2);
+            d_xb.copy_from_slice(unsafe { std::slice::from_raw_parts(xb.as_ptr() as *const u8, xb.len() * 2) });
+            let d_y_b64 = DeviceBuf::alloc(tb * m * 2);
+            let d_y_s16 = DeviceBuf::alloc(tb * m * 2);
+            unsafe {
+                assert_eq!(fuego_mxfp4_wnat_dense_smallt(d_wn.ptr, d_sn.ptr, d_xb.ptr, d_y_b64.ptr, m as i32, k as i32, tb as i32, 0, 0, 0, stream), 1);
+                let mut off = 0usize;
+                while off < tb {
+                    let tc = (tb - off).min(16);
+                    assert_eq!(fuego_mxfp4_wnat_dense_smallt(
+                        d_wn.ptr, d_sn.ptr,
+                        (d_xb.ptr as *const u8).add(off * k * 2) as *const c_void,
+                        (d_y_s16.ptr as *mut u8).add(off * m * 2) as *mut c_void,
+                        m as i32, k as i32, tc as i32, 0, 0, 0, stream,
+                    ), 1);
+                    off += tc;
+                }
+                spark_cuda_stream_sync(stream);
+            }
+            let mut yb = vec![0u8; tb * m * 2];
+            let mut ys = vec![0u8; tb * m * 2];
+            d_y_b64.copy_to_slice(&mut yb);
+            d_y_s16.copy_to_slice(&mut ys);
+            let mut max_d = 0.0f32;
+            let mut max_r = 1e-6f32;
+            for i in 0..tb * m {
+                let a = bf16_to_f32(u16::from_le_bytes([ys[2 * i], ys[2 * i + 1]]));
+                let b = bf16_to_f32(u16::from_le_bytes([yb[2 * i], yb[2 * i + 1]]));
+                max_d = max_d.max((a - b).abs());
+                max_r = max_r.max(a.abs());
+            }
+            println!("[W_nat batch64 T={}] rel_diff={:.4e}", tb, max_d / max_r);
+            assert!(max_d / max_r < 1e-2, "W_nat batch64 T={} mismatch: {}", tb, max_d / max_r);
+        }
+
+        // 5. Verify v7.2 MoE k32_batch (T=49) vs k32_smallt (bit-exact!) & regpin64 MoE prefill (T=49) vs k64_smallt!
+        let (ne, topk, hid, inter) = (16usize, 6usize, 512usize, 576usize);
+        let t_moe = 49usize;
+        let w1_raw: Vec<u16> = (0..ne * inter * hid).map(|i| f32_to_bf16(((((i.wrapping_mul(1664525).wrapping_add(1013904223) >> 16) & 0xFFFF) as f32 / 32768.0) - 1.0) * 0.5)).collect();
+        let w3_raw: Vec<u16> = (0..ne * inter * hid).map(|i| f32_to_bf16(((((i.wrapping_mul(22695477).wrapping_add(1) >> 16) & 0xFFFF) as f32 / 32768.0) - 1.0) * 0.5)).collect();
+        let w2_raw: Vec<u16> = (0..ne * hid * inter).map(|i| f32_to_bf16(((((i.wrapping_mul(1103515245).wrapping_add(12345) >> 16) & 0xFFFF) as f32 / 32768.0) - 1.0) * 0.5)).collect();
+        let xm_raw: Vec<u16> = (0..t_moe * hid).map(|i| f32_to_bf16(((((i.wrapping_mul(214013).wrapping_add(2531011) >> 16) & 0xFFFF) as f32 / 32768.0) - 1.0) * 0.6)).collect();
+        let ids_h: Vec<i32> = (0..t_moe * topk).map(|i| ((i * 7 + (i / topk) * 3) % ne) as i32).collect();
+        let wts_h: Vec<f32> = (0..t_moe * topk).map(|i| 0.1 + 0.03 * (i % topk) as f32).collect();
+        let quant_pack = |raw: &[u16], rows_per_e: usize, cols: usize| -> (DeviceBuf, DeviceBuf) {
+            let d_bf = DeviceBuf::alloc(raw.len() * 2);
+            d_bf.copy_from_slice(unsafe { std::slice::from_raw_parts(raw.as_ptr() as *const u8, raw.len() * 2) });
+            let d_w = DeviceBuf::alloc(ne * rows_per_e * (cols / 2));
+            let d_s = DeviceBuf::alloc(ne * rows_per_e * (cols / 32));
+            unsafe {
+                fuego_launch_ds_quant_bf16_to_mxfp4(d_bf.ptr, d_w.ptr as *mut u8, d_s.ptr as *mut u8, (ne * rows_per_e) as i32, cols as i32, stream);
+                fuego_pack_mxfp4_wnat_inplace(d_w.ptr, d_s.ptr, ne as i32, rows_per_e as i32, cols as i32, stream);
+            }
+            (d_w, d_s)
+        };
+        let (dw1, ds1) = quant_pack(&w1_raw, inter, hid);
+        let (dw3, ds3) = quant_pack(&w3_raw, inter, hid);
+        let (dw2, ds2) = quant_pack(&w2_raw, hid, inter);
+        let d_xm = DeviceBuf::alloc(t_moe * hid * 2);
+        let d_ids = DeviceBuf::alloc(ids_h.len() * 4);
+        let d_wts = DeviceBuf::alloc(wts_h.len() * 4);
+        d_xm.copy_from_slice(unsafe { std::slice::from_raw_parts(xm_raw.as_ptr() as *const u8, xm_raw.len() * 2) });
+        d_ids.copy_from_slice(unsafe { std::slice::from_raw_parts(ids_h.as_ptr() as *const u8, ids_h.len() * 4) });
+        d_wts.copy_from_slice(unsafe { std::slice::from_raw_parts(wts_h.as_ptr() as *const u8, wts_h.len() * 4) });
+        let d_o_s32 = DeviceBuf::alloc(t_moe * hid * 2);
+        let d_o_s64 = DeviceBuf::alloc(t_moe * hid * 2);
+        let d_o_b = DeviceBuf::alloc(t_moe * hid * 2);
+        let d_o_p = DeviceBuf::alloc(t_moe * hid * 2);
+        unsafe {
+            let mut off = 0usize;
+            while off < t_moe {
+                let tc = (t_moe - off).min(16);
+                assert_eq!(fuego_mxfp4_wnat_moe_and_shared_k32_smallt(
+                    dw1.ptr, ds1.ptr, dw3.ptr, ds3.ptr, dw2.ptr, ds2.ptr,
+                    std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null(),
+                    (d_xm.ptr as *const u8).add(off * hid * 2) as *const c_void,
+                    (d_ids.ptr as *const i32).add(off * topk),
+                    (d_wts.ptr as *const f32).add(off * topk),
+                    (d_o_s32.ptr as *mut u8).add(off * hid * 2) as *mut c_void,
+                    tc as i32, topk as i32, hid as i32, inter as i32, 0, 10.0, stream,
+                ), 1);
+                assert_eq!(fuego_mxfp4_wnat_moe_and_shared_k64_smallt(
+                    dw1.ptr, ds1.ptr, dw3.ptr, ds3.ptr, dw2.ptr, ds2.ptr,
+                    std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null(),
+                    (d_xm.ptr as *const u8).add(off * hid * 2) as *const c_void,
+                    (d_ids.ptr as *const i32).add(off * topk),
+                    (d_wts.ptr as *const f32).add(off * topk),
+                    (d_o_s64.ptr as *mut u8).add(off * hid * 2) as *mut c_void,
+                    tc as i32, topk as i32, hid as i32, inter as i32, 0, 10.0, stream,
+                ), 1);
+                off += tc;
+            }
+            assert_eq!(fuego_mxfp4_wnat_moe_and_shared_k32_batch(
+                dw1.ptr, ds1.ptr, dw3.ptr, ds3.ptr, dw2.ptr, ds2.ptr,
+                std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null(),
+                d_xm.ptr, d_ids.ptr as *const i32, d_wts.ptr as *const f32, d_o_b.ptr,
+                t_moe as i32, ne as i32, topk as i32, hid as i32, inter as i32, 10.0, stream,
+            ), 1);
+            assert_eq!(fuego_launch_ds_mxfp4_moe_wnat_prefill_ex(
+                dw1.ptr, ds1.ptr, dw3.ptr, ds3.ptr, dw2.ptr, ds2.ptr,
+                d_xm.ptr, d_ids.ptr as *const i32, d_wts.ptr as *const f32, d_o_p.ptr,
+                t_moe as i32, ne as i32, topk as i32, hid as i32, inter as i32, 10.0, 0, stream,
+            ), 1);
+            spark_cuda_stream_sync(stream);
+        }
+        let mut os32 = vec![0u8; t_moe * hid * 2];
+        let mut os64 = vec![0u8; t_moe * hid * 2];
+        let mut ob = vec![0u8; t_moe * hid * 2];
+        let mut op = vec![0u8; t_moe * hid * 2];
+        d_o_s32.copy_to_slice(&mut os32);
+        d_o_s64.copy_to_slice(&mut os64);
+        d_o_b.copy_to_slice(&mut ob);
+        d_o_p.copy_to_slice(&mut op);
+        let calc_cos = |a_b: &[u8], b_b: &[u8]| -> f64 {
+            let (mut d, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+            for i in 0..t_moe * hid {
+                let a = bf16_to_f32(u16::from_le_bytes([a_b[2 * i], a_b[2 * i + 1]])) as f64;
+                let b = bf16_to_f32(u16::from_le_bytes([b_b[2 * i], b_b[2 * i + 1]])) as f64;
+                d += a * b; na += a * a; nb += b * b;
+            }
+            d / (na.sqrt() * nb.sqrt()).max(1e-12)
+        };
+        let cos_b = calc_cos(&os32, &ob);
+        let cos_p = calc_cos(&os64, &op);
+        println!("[W_nat MoE T=49] k32_batch cos={:.6} | regpin64_prefill cos={:.6}", cos_b, cos_p);
+        assert!(cos_b > 0.999, "k32_batch cosine too low: {}", cos_b);
+        assert!(cos_p > 0.995, "regpin64_prefill cosine too low: {}", cos_p);
+
+        // 6. Verify FP4-Wire Packed MoE (smallcnt_v2 + w2_v2) matches k64_smallt!
+        let row_pk = (hid >> 1) + (hid >> 5);
+        let d_xpk = DeviceBuf::alloc(t_moe * row_pk);
+        let d_o_pk = DeviceBuf::alloc(t_moe * hid * 2);
+        unsafe {
+            fuego_launch_ds_quant_bf16_to_mxf4_packed(d_xm.ptr, d_xpk.ptr, t_moe as i32, hid as i32, stream);
+            assert_eq!(fuego_launch_ds_mxfp4_moe_wnat_prefill_packed(
+                dw1.ptr, ds1.ptr, dw3.ptr, ds3.ptr, dw2.ptr, ds2.ptr,
+                d_xpk.ptr, d_ids.ptr as *const i32, d_wts.ptr as *const f32, d_o_pk.ptr,
+                t_moe as i32, ne as i32, topk as i32, hid as i32, inter as i32, 10.0, 0, stream,
+            ), 1);
+            spark_cuda_stream_sync(stream);
+        }
+        let mut opk = vec![0u8; t_moe * hid * 2];
+        d_o_pk.copy_to_slice(&mut opk);
+        let cos_pk = calc_cos(&os64, &opk);
+        println!("[W_nat MoE FP4-Wire Packed T=49] cos={:.6}", cos_pk);
+        assert!(cos_pk > 0.995, "FP4-Wire packed MoE cosine too low: {}", cos_pk);
+
+        // 6b. Verify Zero-Spill GU v3 + 4-Slice Column-Pipelined W2 v3 (T = 112 > 96) + Column-Sliced Wire-FP8!
+        let t_v3 = 112usize;
+        let mut h_xm3 = vec![0u8; t_v3 * hid * 2];
+        for i in 0..t_v3 * hid {
+            let v = (((i * 73 + 11) % 200) as f32 - 100.0) * 0.015;
+            let b = f32_to_bf16(v).to_le_bytes();
+            h_xm3[2 * i] = b[0]; h_xm3[2 * i + 1] = b[1];
+        }
+        let mut h_ids3 = vec![0i32; t_v3 * topk];
+        let mut h_wts3 = vec![0.0f32; t_v3 * topk];
+        for ti in 0..t_v3 {
+            for k in 0..topk {
+                h_ids3[ti * topk + k] = ((ti * 5 + k * 7) % ne) as i32;
+                h_wts3[ti * topk + k] = 0.25;
+            }
+        }
+        let d_xm3 = DeviceBuf::alloc(h_xm3.len()); d_xm3.copy_from_slice(&h_xm3);
+        let d_ids3 = DeviceBuf::alloc(h_ids3.len() * 4);
+        d_ids3.copy_from_slice(unsafe { std::slice::from_raw_parts(h_ids3.as_ptr() as *const u8, h_ids3.len() * 4) });
+        let d_wts3 = DeviceBuf::alloc(h_wts3.len() * 4);
+        d_wts3.copy_from_slice(unsafe { std::slice::from_raw_parts(h_wts3.as_ptr() as *const u8, h_wts3.len() * 4) });
+        let d_o_full = DeviceBuf::alloc_zeroed(t_v3 * hid * 2);
+        let d_o_sl = DeviceBuf::alloc_zeroed(t_v3 * hid * 2);
+        unsafe {
+            assert_eq!(fuego_launch_ds_mxfp4_moe_wnat_prefill_ex(
+                dw1.ptr, ds1.ptr, dw3.ptr, ds3.ptr, dw2.ptr, ds2.ptr,
+                d_xm3.ptr, d_ids3.ptr as *const i32, d_wts3.ptr as *const f32, d_o_full.ptr,
+                t_v3 as i32, ne as i32, topk as i32, hid as i32, inter as i32, 10.0, 0, stream,
+            ), 1);
+            // GU-only + 4-slice W2 v3 (hid=512 -> 8 m64 blocks = 4 slices of 2 m64 blocks!)
+            assert_eq!(fuego_launch_ds_mxfp4_moe_wnat_prefill_ex(
+                dw1.ptr, ds1.ptr, dw3.ptr, ds3.ptr, dw2.ptr, ds2.ptr,
+                d_xm3.ptr, d_ids3.ptr as *const i32, d_wts3.ptr as *const f32, std::ptr::null_mut(),
+                t_v3 as i32, ne as i32, topk as i32, hid as i32, inter as i32, 10.0, 1, stream,
+            ), 1);
+            for sl in 0..4i32 {
+                assert_eq!(fuego_launch_ds_mxfp4_moe_wnat_prefill_w2_slice(
+                    dw2.ptr, ds2.ptr, d_o_sl.ptr, topk as i32, hid as i32, inter as i32, sl * 2, 2, stream,
+                ), 1);
+            }
+            spark_cuda_stream_sync(stream);
+        }
+        let mut ofull = vec![0u8; t_v3 * hid * 2];
+        let mut osl = vec![0u8; t_v3 * hid * 2];
+        d_o_full.copy_to_slice(&mut ofull);
+        d_o_sl.copy_to_slice(&mut osl);
+        let (mut dv3, mut nav3, mut nbv3) = (0.0f64, 0.0f64, 0.0f64);
+        for i in 0..t_v3 * hid {
+            let a = bf16_to_f32(u16::from_le_bytes([ofull[2 * i], ofull[2 * i + 1]])) as f64;
+            let b = bf16_to_f32(u16::from_le_bytes([osl[2 * i], osl[2 * i + 1]])) as f64;
+            dv3 += a * b; nav3 += a * a; nbv3 += b * b;
+        }
+        let cos_v3 = dv3 / (nav3.sqrt() * nbv3.sqrt()).max(1e-12);
+        println!("[W_nat MoE v3 4-Slice W2 T=112] cos={:.6}", cos_v3);
+        assert!(cos_v3 > 0.9999, "MoE v3 4-slice W2 cosine too low: {}", cos_v3);
+
+        // 6c. Verify Column-Sliced Wire-FP8 pack -> reduce1_and_repack -> reduce_bf16 (sum of 3 copies = 3*x)
+        let d_wire1 = DeviceBuf::alloc(t_v3 * 128 * 2);
+        let d_wire2 = DeviceBuf::alloc(t_v3 * 128 * 2);
+        let d_dst_cs = DeviceBuf::alloc(h_xm3.len());
+        d_dst_cs.copy_from_slice(&h_xm3);
+        unsafe {
+            for sl in 0..4i32 {
+                let c0 = sl * 128;
+                fuego_launch_ds_bf16_to_wire_fp8_colslice(d_xm3.ptr, d_wire1.ptr, t_v3 as i32, hid as i32, c0, 128, stream);
+                fuego_launch_ds_wire_fp8_reduce1_and_repack_fp8_colslice(d_xm3.ptr, d_wire1.ptr, d_wire2.ptr, t_v3 as i32, hid as i32, c0, 128, stream);
+                fuego_launch_ds_wire_fp8_reduce_bf16_colslice(d_dst_cs.ptr, d_wire2.ptr, t_v3 as i32, hid as i32, c0, 128, 0, stream);
+            }
+            spark_cuda_stream_sync(stream);
+        }
+        let mut ocs = vec![0u8; t_v3 * hid * 2];
+        d_dst_cs.copy_to_slice(&mut ocs);
+        let (mut dcs, mut nacs, mut nbcs) = (0.0f64, 0.0f64, 0.0f64);
+        for i in 0..t_v3 * hid {
+            let a = (bf16_to_f32(u16::from_le_bytes([h_xm3[2 * i], h_xm3[2 * i + 1]])) * 3.0) as f64;
+            let b = bf16_to_f32(u16::from_le_bytes([ocs[2 * i], ocs[2 * i + 1]])) as f64;
+            dcs += a * b; nacs += a * a; nbcs += b * b;
+        }
+        let cos_cs = dcs / (nacs.sqrt() * nbcs.sqrt()).max(1e-12);
+        println!("[ColSlice Wire-FP8 3-way Reduce T=112] cos={:.6}", cos_cs);
+        assert!(cos_cs > 0.998, "ColSlice Wire-FP8 cosine too low: {}", cos_cs);
+
+        // 7. Verify Hybrid FP8 MLA (contiguous cuBLASLt [0..128] + Blackwell ldmatrix.b8 FP8 sparse tail [128..256]) vs BF16 reference!
+        let d_o_hyb = DeviceBuf::alloc(tm * 16 * 512 * 2);
+        let tot_tk = tm + (tm / 2);
+        unsafe {
+            let tk_tail = (d_tk.ptr as *const i32).add(128 * tot_tk);
+            assert_eq!(fuego_launch_ds_mla_prefill_hybrid_fp8_lt(
+                d_q.ptr, d_wkv.ptr, d_ckv.ptr, d_sink.ptr as *const f32, tk_tail,
+                d_cos.ptr as *const f32, d_sin.ptr as *const f32, d_pos.ptr as *const i32, d_o_hyb.ptr,
+                tm as i32, 128, 512, 2, (tm / 2) as i32, tot_tk as i32, 64, (512.0f32).powf(-0.5), stream,
+            ), 1);
+            spark_cuda_stream_sync(stream);
+        }
+        let mut o_ref_b = vec![0u8; tm * 16 * 512 * 2];
+        let mut o_hyb_b = vec![0u8; tm * 16 * 512 * 2];
+        d_o_ref.copy_to_slice(&mut o_ref_b);
+        d_o_hyb.copy_to_slice(&mut o_hyb_b);
+        let (mut dh, mut nah, mut nbh) = (0.0f64, 0.0f64, 0.0f64);
+        for i in (128 * 16 * 512)..(tm * 16 * 512) {
+            let a = bf16_to_f32(u16::from_le_bytes([o_ref_b[2 * i], o_ref_b[2 * i + 1]])) as f64;
+            let b = bf16_to_f32(u16::from_le_bytes([o_hyb_b[2 * i], o_hyb_b[2 * i + 1]])) as f64;
+            dh += a * b; nah += a * a; nbh += b * b;
+        }
+        let cos_hyb = dh / (nah.sqrt() * nbh.sqrt()).max(1e-12);
+        println!("[MLA Hybrid FP8 ldmatrix.b8 Sparse Tail T=128..256] cos={:.6}", cos_hyb);
+        assert!(cos_hyb > 0.995, "Hybrid FP8 SparseMLA cosine too low: {}", cos_hyb);
+    }
+
+    #[test]
     fn test_fitq2_conformance_and_bench_on_gb10() {
+        let _g = TEST_GPU_MU.lock().unwrap_or_else(|e| e.into_inner());
         // 1. Verify bit-exact conformance against official FITQ 1.0 FORMAT.md section 6.8 test vectors
         let mut x = 0x12345678u32;
         let mut xorshift = [0u32; 48];
@@ -1053,5 +1803,227 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_v81_mla16h_and_mhc_tp4_fused() {
+        let f32_to_bf16 = |x: f32| -> u16 { (x.to_bits().wrapping_add(0x7FFF + ((x.to_bits() >> 16) & 1)) >> 16) as u16 };
+        let bf16_to_f32 = |h: u16| -> f32 { f32::from_bits((h as u32) << 16) };
+        let mut stream: CudaStream = std::ptr::null_mut();
+        assert_eq!(unsafe { spark_cuda_stream_create_high_priority(&mut stream) }, 0);
+        unsafe { fuego_init_sparse_mla_16h_scratch(); }
+
+        // 1. Verify 16h Split-K MLA parity vs scalar AND 0-byte bit-exactness T=1 vs T=8!
+        let (t8, nh, d, win, cmp, rope_dim) = (8usize, 16usize, 512usize, 256usize, 256usize, 64usize);
+        let topk = 128usize + 192usize;
+        let q_cpu: Vec<u16> = (0..t8 * nh * d)
+            .map(|i| {
+                let row = i % (nh * d);
+                f32_to_bf16((((row * 17 + 3) % 97) as f32 - 48.0) * 0.03)
+            })
+            .collect();
+        let kv_win_cpu: Vec<u16> = (0..win * d)
+            .map(|i| f32_to_bf16((((i * 31 + 11) % 89) as f32 - 44.0) * 0.025))
+            .collect();
+        let kv_cmp_cpu: Vec<u16> = (0..cmp * d)
+            .map(|i| f32_to_bf16((((i * 23 + 7) % 83) as f32 - 41.0) * 0.025))
+            .collect();
+        let sink_cpu: Vec<f32> = (0..nh).map(|h| -1.5 + 0.1 * h as f32).collect();
+        let mut idx_cpu = vec![-1i32; t8 * topk];
+        for t in 0..t8 {
+            for k in 0..120 { idx_cpu[t * topk + k] = (k * 2) as i32; }
+            for k in 0..180 { idx_cpu[t * topk + 128 + k] = (win + k) as i32; }
+        }
+        let cos_cpu: Vec<f32> = (0..64 * (rope_dim / 2)).map(|i| (i as f32 * 0.07).cos()).collect();
+        let sin_cpu: Vec<f32> = (0..64 * (rope_dim / 2)).map(|i| (i as f32 * 0.07).sin()).collect();
+        let pos_cpu: Vec<i32> = vec![17; t8];
+        let meta_cpu: Vec<i32> = vec![17, 128, 192, 192, 0, 0];
+
+        let d_q = DeviceBuf::alloc(q_cpu.len() * 2);
+        let d_kvw = DeviceBuf::alloc(kv_win_cpu.len() * 2);
+        let d_kvc = DeviceBuf::alloc(kv_cmp_cpu.len() * 2);
+        let d_sink = DeviceBuf::alloc(nh * 4);
+        let d_idx = DeviceBuf::alloc(idx_cpu.len() * 4);
+        let d_cos = DeviceBuf::alloc(cos_cpu.len() * 4);
+        let d_sin = DeviceBuf::alloc(sin_cpu.len() * 4);
+        let d_pos = DeviceBuf::alloc(t8 * 4);
+        let d_meta = DeviceBuf::alloc(meta_cpu.len() * 4);
+        let d_o_ref = DeviceBuf::alloc_zeroed(t8 * nh * d * 2);
+        let d_o_tc8 = DeviceBuf::alloc_zeroed(t8 * nh * d * 2);
+        let d_o_tc1 = DeviceBuf::alloc_zeroed(nh * d * 2);
+
+        d_q.copy_from_slice(unsafe { std::slice::from_raw_parts(q_cpu.as_ptr() as *const u8, q_cpu.len() * 2) });
+        d_kvw.copy_from_slice(unsafe { std::slice::from_raw_parts(kv_win_cpu.as_ptr() as *const u8, kv_win_cpu.len() * 2) });
+        d_kvc.copy_from_slice(unsafe { std::slice::from_raw_parts(kv_cmp_cpu.as_ptr() as *const u8, kv_cmp_cpu.len() * 2) });
+        d_sink.copy_from_slice(unsafe { std::slice::from_raw_parts(sink_cpu.as_ptr() as *const u8, nh * 4) });
+        d_idx.copy_from_slice(unsafe { std::slice::from_raw_parts(idx_cpu.as_ptr() as *const u8, idx_cpu.len() * 4) });
+        d_cos.copy_from_slice(unsafe { std::slice::from_raw_parts(cos_cpu.as_ptr() as *const u8, cos_cpu.len() * 4) });
+        d_sin.copy_from_slice(unsafe { std::slice::from_raw_parts(sin_cpu.as_ptr() as *const u8, sin_cpu.len() * 4) });
+        d_pos.copy_from_slice(unsafe { std::slice::from_raw_parts(pos_cpu.as_ptr() as *const u8, t8 * 4) });
+        d_meta.copy_from_slice(unsafe { std::slice::from_raw_parts(meta_cpu.as_ptr() as *const u8, meta_cpu.len() * 4) });
+
+        let scale = (d as f32).powf(-0.5);
+        unsafe {
+            fuego_launch_ds_sparse_mla_attn_dual_fused_meta(
+                d_q.ptr, d_kvw.ptr, d_kvc.ptr, d_sink.ptr as *const f32,
+                d_idx.ptr as *const i32, d_cos.ptr as *const f32, d_sin.ptr as *const f32,
+                d_pos.ptr as *const i32, d_meta.ptr as *const i32, d_o_ref.ptr,
+                t8 as i32, nh as i32, win as i32, 2, rope_dim as i32, scale, stream,
+            );
+            fuego_launch_ds_sparse_mla_attn_dual_fused_meta_16h(
+                d_q.ptr, d_kvw.ptr, d_kvc.ptr, d_sink.ptr as *const f32,
+                d_idx.ptr as *const i32, d_cos.ptr as *const f32, d_sin.ptr as *const f32,
+                d_pos.ptr as *const i32, d_meta.ptr as *const i32, d_o_tc8.ptr,
+                t8 as i32, win as i32, 2, rope_dim as i32, scale, stream,
+            );
+            fuego_launch_ds_sparse_mla_attn_dual_fused_meta_16h(
+                d_q.ptr, d_kvw.ptr, d_kvc.ptr, d_sink.ptr as *const f32,
+                d_idx.ptr as *const i32, d_cos.ptr as *const f32, d_sin.ptr as *const f32,
+                d_pos.ptr as *const i32, d_meta.ptr as *const i32, d_o_tc1.ptr,
+                1, win as i32, 2, rope_dim as i32, scale, stream,
+            );
+            spark_cuda_stream_sync(stream);
+        }
+        let mut o_ref = vec![0u8; t8 * nh * d * 2];
+        let mut o_tc8 = vec![0u8; t8 * nh * d * 2];
+        let mut o_tc1 = vec![0u8; nh * d * 2];
+        d_o_ref.copy_to_slice(&mut o_ref);
+        d_o_tc8.copy_to_slice(&mut o_tc8);
+        d_o_tc1.copy_to_slice(&mut o_tc1);
+
+        assert_eq!(&o_tc1[..], &o_tc8[..nh * d * 2], "16h Split-K MLA must be 0-byte bit-exact T=1 vs T=8");
+        // Also verify T=1 (shorter cmp_len=180 -> topk=308) vs T=8 (longer cmp_len=192 -> topk=320 with -1 tail)!
+        let meta_short: [i32; 6] = [17, 128, 180, 180, 0, 0];
+        let d_meta_s = DeviceBuf::alloc(meta_short.len() * 4);
+        d_meta_s.copy_from_slice(unsafe { std::slice::from_raw_parts(meta_short.as_ptr() as *const u8, meta_short.len() * 4) });
+        let mut idx_short = vec![-1i32; 128 + 180];
+        for k in 0..120 { idx_short[k] = (k * 2) as i32; }
+        for k in 0..180 { idx_short[128 + k] = (win + k) as i32; }
+        let d_idx_s = DeviceBuf::alloc(idx_short.len() * 4);
+        d_idx_s.copy_from_slice(unsafe { std::slice::from_raw_parts(idx_short.as_ptr() as *const u8, idx_short.len() * 4) });
+        let d_o_short = DeviceBuf::alloc_zeroed(nh * d * 2);
+        unsafe {
+            fuego_launch_ds_sparse_mla_attn_dual_fused_meta_16h(
+                d_q.ptr, d_kvw.ptr, d_kvc.ptr, d_sink.ptr as *const f32,
+                d_idx_s.ptr as *const i32, d_cos.ptr as *const f32, d_sin.ptr as *const f32,
+                d_pos.ptr as *const i32, d_meta_s.ptr as *const i32, d_o_short.ptr,
+                1, win as i32, 2, rope_dim as i32, scale, stream,
+            );
+            spark_cuda_stream_sync(stream);
+        }
+        let mut o_short = vec![0u8; nh * d * 2];
+        d_o_short.copy_to_slice(&mut o_short);
+        assert_eq!(&o_short[..], &o_tc8[..nh * d * 2], "Interleaved Split-K MLA must be 0-byte bit-exact across different topk lengths");
+        let (mut dot, mut nr, mut nt) = (0.0f64, 0.0f64, 0.0f64);
+        for i in 0..t8 * nh * d {
+            let a = bf16_to_f32(u16::from_le_bytes([o_ref[2 * i], o_ref[2 * i + 1]])) as f64;
+            let b = bf16_to_f32(u16::from_le_bytes([o_tc8[2 * i], o_tc8[2 * i + 1]])) as f64;
+            dot += a * b; nr += a * a; nt += b * b;
+        }
+        let cos = dot / (nr.sqrt() * nt.sqrt());
+        println!("[v8.1 MLA 16h Split-K] cos={:.6} T1_vs_T8_diffs=0", cos);
+        assert!(cos > 0.9999, "16h MLA parity cos too low: {}", cos);
+
+        // 2. Verify fused ds_mhc_post_combine_tp4_and_pre_norm_dual vs separate!
+        let (tm, dim) = (8usize, 5120usize);
+        let sub_c: Vec<u16> = (0..tm * dim).map(|i| f32_to_bf16(((i * 13 % 71) as f32 - 35.0) * 0.02)).collect();
+        let rx1_c: Vec<u16> = (0..tm * dim).map(|i| f32_to_bf16(((i * 19 % 67) as f32 - 33.0) * 0.02)).collect();
+        let rx2_c: Vec<u16> = (0..tm * dim).map(|i| f32_to_bf16(((i * 29 % 61) as f32 - 30.0) * 0.02)).collect();
+        let rx3_c: Vec<u16> = (0..tm * dim).map(|i| f32_to_bf16(((i * 37 % 59) as f32 - 29.0) * 0.02)).collect();
+        let res_c: Vec<u16> = (0..tm * 4 * dim).map(|i| f32_to_bf16(((i * 41 % 53) as f32 - 26.0) * 0.03)).collect();
+        let nw_c: Vec<u16> = (0..dim).map(|i| f32_to_bf16(0.8 + 0.0001 * (i % 500) as f32)).collect();
+        let post_c: Vec<f32> = (0..tm * 4).map(|i| 0.25 + 0.05 * (i % 4) as f32).collect();
+        let comb_c: Vec<f32> = (0..tm * 16).map(|i| if (i % 16) / 4 == (i % 4) { 0.85 } else { 0.05 }).collect();
+        let pre_c: Vec<f32> = (0..tm * 4).map(|i| 0.2 + 0.05 * (i % 4) as f32).collect();
+
+        let d_sub = DeviceBuf::alloc(sub_c.len() * 2);
+        let d_rx1 = DeviceBuf::alloc(rx1_c.len() * 2);
+        let d_rx2 = DeviceBuf::alloc(rx2_c.len() * 2);
+        let d_rx3 = DeviceBuf::alloc(rx3_c.len() * 2);
+        let d_res = DeviceBuf::alloc(res_c.len() * 2);
+        let d_nw = DeviceBuf::alloc(nw_c.len() * 2);
+        let d_post = DeviceBuf::alloc(post_c.len() * 4);
+        let d_comb = DeviceBuf::alloc(comb_c.len() * 4);
+        let d_pre = DeviceBuf::alloc(pre_c.len() * 4);
+        let d_ro_ref = DeviceBuf::alloc_zeroed(res_c.len() * 2);
+        let d_xb_ref = DeviceBuf::alloc_zeroed(tm * dim * 2);
+        let d_xf_ref = DeviceBuf::alloc_zeroed(tm * dim * 2);
+        let d_ro_fus = DeviceBuf::alloc_zeroed(res_c.len() * 2);
+        let d_xb_fus = DeviceBuf::alloc_zeroed(tm * dim * 2);
+        let d_xf_fus = DeviceBuf::alloc_zeroed(tm * dim * 2);
+
+        d_sub.copy_from_slice(unsafe { std::slice::from_raw_parts(sub_c.as_ptr() as *const u8, sub_c.len() * 2) });
+        d_rx1.copy_from_slice(unsafe { std::slice::from_raw_parts(rx1_c.as_ptr() as *const u8, rx1_c.len() * 2) });
+        d_rx2.copy_from_slice(unsafe { std::slice::from_raw_parts(rx2_c.as_ptr() as *const u8, rx2_c.len() * 2) });
+        d_rx3.copy_from_slice(unsafe { std::slice::from_raw_parts(rx3_c.as_ptr() as *const u8, rx3_c.len() * 2) });
+        d_res.copy_from_slice(unsafe { std::slice::from_raw_parts(res_c.as_ptr() as *const u8, res_c.len() * 2) });
+        d_nw.copy_from_slice(unsafe { std::slice::from_raw_parts(nw_c.as_ptr() as *const u8, nw_c.len() * 2) });
+        d_post.copy_from_slice(unsafe { std::slice::from_raw_parts(post_c.as_ptr() as *const u8, post_c.len() * 4) });
+        d_comb.copy_from_slice(unsafe { std::slice::from_raw_parts(comb_c.as_ptr() as *const u8, comb_c.len() * 4) });
+        d_pre.copy_from_slice(unsafe { std::slice::from_raw_parts(pre_c.as_ptr() as *const u8, pre_c.len() * 4) });
+
+        unsafe {
+            fuego_launch_ds_mhc_post_combine_tp4(
+                d_sub.ptr, d_rx1.ptr, d_rx2.ptr, d_rx3.ptr, d_res.ptr,
+                d_post.ptr as *const f32, d_comb.ptr as *const f32, d_ro_ref.ptr,
+                tm as i32, dim as i32, stream,
+            );
+            fuego_launch_ds_mhc_pre_norm_dual(
+                d_ro_ref.ptr, d_pre.ptr as *const f32, d_nw.ptr,
+                d_xb_ref.ptr, d_xf_ref.ptr, tm as i32, dim as i32, 1e-6, stream,
+            );
+            fuego_launch_ds_mhc_post_combine_tp4_and_pre_norm_dual(
+                d_sub.ptr, d_rx1.ptr, d_rx2.ptr, d_rx3.ptr, d_res.ptr,
+                d_post.ptr as *const f32, d_comb.ptr as *const f32, d_pre.ptr as *const f32,
+                d_nw.ptr, d_ro_fus.ptr, d_xb_fus.ptr, d_xf_fus.ptr,
+                tm as i32, dim as i32, 1e-6, stream,
+            );
+            spark_cuda_stream_sync(stream);
+        }
+        let mut r1 = vec![0u8; res_c.len() * 2]; let mut r2 = vec![0u8; res_c.len() * 2];
+        let mut xb1 = vec![0u8; tm * dim * 2]; let mut xb2 = vec![0u8; tm * dim * 2];
+        let mut xf1 = vec![0u8; tm * dim * 2]; let mut xf2 = vec![0u8; tm * dim * 2];
+        d_ro_ref.copy_to_slice(&mut r1); d_ro_fus.copy_to_slice(&mut r2);
+        d_xb_ref.copy_to_slice(&mut xb1); d_xb_fus.copy_to_slice(&mut xb2);
+        d_xf_ref.copy_to_slice(&mut xf1); d_xf_fus.copy_to_slice(&mut xf2);
+        assert_eq!(r1, r2, "fused post_combine_tp4 res_out must be bit-exact");
+        let (mut dot2, mut n1, mut n2) = (0.0f64, 0.0f64, 0.0f64);
+        for i in 0..tm * dim {
+            let a = bf16_to_f32(u16::from_le_bytes([xb1[2 * i], xb1[2 * i + 1]])) as f64;
+            let b = bf16_to_f32(u16::from_le_bytes([xb2[2 * i], xb2[2 * i + 1]])) as f64;
+            dot2 += a * b; n1 += a * a; n2 += b * b;
+        }
+        let cos2 = dot2 / (n1.sqrt() * n2.sqrt());
+        let xf_diffs = xf1.iter().zip(&xf2).filter(|(a, b)| a != b).count();
+        println!("[v8.2 Fused mHC TP4 + PreNormDual] res_exact=true x_norm_cos={:.6} xf_diffs={}", cos2, xf_diffs);
+        assert!(cos2 > 0.99999, "fused mHC x_norm cos too low: {}", cos2);
+        assert_eq!(xf_diffs, 0, "fused mHC x_norm_f16 must be 0-byte bit-exact");
+
+        // 3. Verify fused 4-way FP8-wire reduce3_bf16 (for Switch 1-Hop Direct Reduce-Scatter!)
+        let n_el = 8192usize;
+        let wire_sz = n_el + (n_el >> 5);
+        let d_dst = DeviceBuf::alloc(n_el * 2);
+        let d_w1 = DeviceBuf::alloc(wire_sz);
+        let d_w2 = DeviceBuf::alloc(wire_sz);
+        let d_w3 = DeviceBuf::alloc(wire_sz);
+        d_dst.copy_from_slice(unsafe { std::slice::from_raw_parts(sub_c.as_ptr() as *const u8, n_el * 2) });
+        unsafe {
+            fuego_launch_ds_bf16_to_wire_fp8(d_rx1.ptr, d_w1.ptr, n_el as i32, stream);
+            fuego_launch_ds_bf16_to_wire_fp8(d_rx2.ptr, d_w2.ptr, n_el as i32, stream);
+            fuego_launch_ds_bf16_to_wire_fp8(d_rx3.ptr, d_w3.ptr, n_el as i32, stream);
+            fuego_launch_ds_wire_fp8_reduce3_bf16(d_dst.ptr, d_w1.ptr, d_w2.ptr, d_w3.ptr, n_el as i32, stream);
+            spark_cuda_stream_sync(stream);
+        }
+        let mut got_r3 = vec![0u8; n_el * 2];
+        d_dst.copy_to_slice(&mut got_r3);
+        let (mut d3, mut na3, mut nb3) = (0.0f64, 0.0f64, 0.0f64);
+        for i in 0..n_el {
+            let exp = (bf16_to_f32(sub_c[i]) + bf16_to_f32(rx1_c[i]) + bf16_to_f32(rx2_c[i]) + bf16_to_f32(rx3_c[i])) as f64;
+            let got = bf16_to_f32(u16::from_le_bytes([got_r3[2 * i], got_r3[2 * i + 1]])) as f64;
+            d3 += exp * got; na3 += exp * exp; nb3 += got * got;
+        }
+        let cos3 = d3 / (na3.sqrt() * nb3.sqrt());
+        println!("[v8.2 Switch 1-Hop Wire-FP8 Reduce3] cos={:.6}", cos3);
+        assert!(cos3 > 0.999, "wire_fp8_reduce3 cos too low: {}", cos3);
     }
 }

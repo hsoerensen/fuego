@@ -16,6 +16,11 @@ extern "C" int fuego_cublaslt_nvfp4_gemm(
     const uint8_t* W_fp4, const void* S_e4m3, float scale2, const void* X_bf16, void* Y_bf16,
     int M, int K, int T, int accum, cudaStream_t stream
 );
+extern "C" int fuego_cublaslt_nvfp4_seg_gemm(
+    const uint8_t* W_fp4, const void* S_e4m3,
+    int n_seg, const int* m_start, const int* m_end, const float* s2, void* const* y_ptrs,
+    const void* X_bf16, int K, int T, cudaStream_t stream
+);
 
 struct SegDesc {
     int n_seg;
@@ -713,12 +718,24 @@ static void launch_nvfp4_seg_internal(
         nvfp4_w4a16_gemv_t1_seg_kernel<<<blocks, 256, 0, stream>>>(W, S, seg, X, M, K);
         return;
     }
-    // Fast native Blackwell FP4xFP4 cuBLASLt (297 TFLOPS/Spark) for single-segment prefill,
-    // falling back to L2-tiled FP8xFP8 cuBLASLt (177 TFLOPS) for fused multi-segment projections!
-    if (T >= 64) {
-        if (seg.n_seg == 1 && (M & 15) == 0 && (K & 63) == 0) {
-            if (fuego_cublaslt_nvfp4_gemm(W, S, seg.s2[0], X, seg.y[0], M, K, T, 0, stream)) {
-                return;
+    // Fast native Blackwell FP4xFP4 cuBLASLt (297 TFLOPS/Spark) for ALL single- and multi-segment T >= 33,
+    // quantizing X once across QKV+Gate (n_seg=4) and Gate+Up (n_seg=2)!
+    if (T >= 33) {
+        static int s_nvfp4_seg_lt = -1;
+        if (s_nvfp4_seg_lt < 0) {
+            const char* e = getenv("FUEGO_MUSE_NVFP4_SEG_LT");
+            s_nvfp4_seg_lt = (e && e[0] == '0') ? 0 : 1;
+        }
+        if ((K & 63) == 0) {
+            if (seg.n_seg == 1 && (M & 15) == 0) {
+                if (fuego_cublaslt_nvfp4_gemm(W, S, seg.s2[0], X, seg.y[0], M, K, T, 0, stream)) {
+                    return;
+                }
+            } else if (s_nvfp4_seg_lt && seg.n_seg >= 2 && seg.n_seg <= 4) {
+                void* y_ptrs[4] = { seg.y[0], seg.y[1], seg.y[2], seg.y[3] };
+                if (fuego_cublaslt_nvfp4_seg_gemm(W, S, seg.n_seg, seg.m_start, seg.m_end, seg.s2, y_ptrs, X, K, T, stream)) {
+                    return;
+                }
             }
         }
         int m_tile = (K > 10000) ? 512 : 1024;

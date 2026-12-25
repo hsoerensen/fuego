@@ -30,6 +30,8 @@ typedef struct {
     struct ibv_qp *qp;
     struct ibv_mr *mr_tx;
     struct ibv_mr *mr_rx;
+    struct ibv_mr *mr_fwd;
+    uint8_t *fwd_base;
     int gid_idx;
     qp_info_t local;
     qp_info_t remote;
@@ -249,9 +251,9 @@ static inline void drain_one_cq(rail_t *R) {
     R->inflight_signaled--;
 }
 
-static inline int post_chunk_and_flag(
+static inline int post_chunk_and_flag_lkey(
     rail_t *R,
-    uint8_t *local_payload, uint64_t remote_payload, size_t payload_len,
+    uint8_t *local_payload, uint32_t payload_lkey, uint64_t remote_payload, size_t payload_len,
     uint64_t *local_flag_ptr, uint64_t remote_flag_addr, uint64_t seq
 ) {
     // Keep SQ comfortably bounded: signal every 16th write pair, drain previous before next signaled
@@ -265,7 +267,7 @@ static inline int post_chunk_and_flag(
     struct ibv_sge sge_data;
     sge_data.addr = (uint64_t)(uintptr_t)local_payload;
     sge_data.length = (uint32_t)payload_len;
-    sge_data.lkey = R->mr_tx->lkey;
+    sge_data.lkey = payload_lkey;
 
     struct ibv_sge sge_flag;
     sge_flag.addr = (uint64_t)(uintptr_t)local_flag_ptr;
@@ -306,6 +308,17 @@ static inline int post_chunk_and_flag(
         R->unsignaled_wrs += 2;
     }
     return 0;
+}
+
+static inline int post_chunk_and_flag(
+    rail_t *R,
+    uint8_t *local_payload, uint64_t remote_payload, size_t payload_len,
+    uint64_t *local_flag_ptr, uint64_t remote_flag_addr, uint64_t seq
+) {
+    return post_chunk_and_flag_lkey(
+        R, local_payload, R->mr_tx->lkey, remote_payload, payload_len,
+        local_flag_ptr, remote_flag_addr, seq
+    );
 }
 
 fuego_rdma_peer_t *fuego_rdma_peer_connect(
@@ -467,6 +480,44 @@ void fuego_rdma_peer_wait(fuego_rdma_peer_t *P, int slot, size_t payload_bytes, 
     }
 }
 
+int fuego_rdma_peer_write_sub(
+    fuego_rdma_peer_t *P, int slot, size_t offset, size_t len, uint64_t seq
+) {
+    int s = slot & (N_SLOTS - 1);
+    size_t slot_off = (size_t)s * P->slot_stride;
+    uint8_t *tx = P->tx_buf + slot_off;
+    uint64_t *flag0 = (uint64_t *)(tx + P->max_payload);
+    uint64_t *flag1 = (uint64_t *)(tx + P->max_payload + 8);
+
+    if (P->n_rails == 2 && len >= STRIPE_THRESHOLD) {
+        size_t half0 = ((len / 2) + 63ULL) & ~63ULL;
+        if (half0 > len) half0 = len;
+        size_t half1 = len - half0;
+
+        int rc = post_chunk_and_flag(
+            &P->rails[0],
+            tx + offset, P->rails[0].remote.rx_addr + slot_off + offset, half0,
+            flag0, P->rails[0].remote.rx_addr + slot_off + P->max_payload, seq
+        );
+        if (rc != 0) return rc;
+        if (half1 > 0) {
+            rc = post_chunk_and_flag(
+                &P->rails[1],
+                tx + offset + half0, P->rails[1].remote.rx_addr + slot_off + offset + half0, half1,
+                flag1, P->rails[1].remote.rx_addr + slot_off + P->max_payload + 8, seq
+            );
+            if (rc != 0) return rc;
+        }
+        return 0;
+    } else {
+        return post_chunk_and_flag(
+            &P->rails[0],
+            tx + offset, P->rails[0].remote.rx_addr + slot_off + offset, len,
+            flag0, P->rails[0].remote.rx_addr + slot_off + P->max_payload, seq
+        );
+    }
+}
+
 int fuego_rdma_peer_poll(fuego_rdma_peer_t *P, int slot, int expect_striped, uint64_t seq) {
     int s = slot & (N_SLOTS - 1);
     size_t slot_off = (size_t)s * P->slot_stride;
@@ -480,11 +531,81 @@ int fuego_rdma_peer_poll(fuego_rdma_peer_t *P, int slot, int expect_striped, uin
     return 1;
 }
 
+int fuego_rdma_peer_register_fwd(fuego_rdma_peer_t *dst, fuego_rdma_peer_t *src) {
+    if (!dst || !src) return -1;
+    int access = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ;
+    for (int r = 0; r < dst->n_rails; ++r) {
+        rail_t *R = &dst->rails[r];
+        if (R->mr_fwd) {
+            if (R->fwd_base == src->rx_buf) continue;
+            ibv_dereg_mr(R->mr_fwd);
+            R->mr_fwd = NULL;
+            R->fwd_base = NULL;
+        }
+        R->mr_fwd = ibv_reg_mr(R->pd, src->rx_buf, src->total_buf_bytes, access);
+        if (!R->mr_fwd) {
+            fprintf(stderr, "[spark-rdma] ibv_reg_mr fwd failed: %s\n", strerror(errno));
+            return -2;
+        }
+        R->fwd_base = src->rx_buf;
+    }
+    return 0;
+}
+
+int fuego_rdma_peer_write_fwd(
+    fuego_rdma_peer_t *dst, int dst_slot,
+    fuego_rdma_peer_t *src, int src_slot,
+    size_t payload_bytes, uint64_t seq
+) {
+    int ds = dst_slot & (N_SLOTS - 1);
+    int ss = src_slot & (N_SLOTS - 1);
+    size_t dst_off = (size_t)ds * dst->slot_stride;
+    size_t src_off = (size_t)ss * src->slot_stride;
+    uint8_t *tx_flag_base = dst->tx_buf + dst_off;
+    uint64_t *flag0 = (uint64_t *)(tx_flag_base + dst->max_payload);
+    uint64_t *flag1 = (uint64_t *)(tx_flag_base + dst->max_payload + 8);
+    uint8_t *src_ptr = src->rx_buf + src_off;
+
+    if (!dst->rails[0].mr_fwd || dst->rails[0].fwd_base != src->rx_buf) {
+        memcpy(dst->tx_buf + dst_off, src_ptr, payload_bytes);
+        return fuego_rdma_peer_write(dst, dst_slot, payload_bytes, seq);
+    }
+
+    if (dst->n_rails == 2 && payload_bytes >= STRIPE_THRESHOLD) {
+        size_t half0 = ((payload_bytes / 2) + 63ULL) & ~63ULL;
+        if (half0 > payload_bytes) half0 = payload_bytes;
+        size_t half1 = payload_bytes - half0;
+
+        int rc = post_chunk_and_flag_lkey(
+            &dst->rails[0],
+            src_ptr, dst->rails[0].mr_fwd->lkey, dst->rails[0].remote.rx_addr + dst_off, half0,
+            flag0, dst->rails[0].remote.rx_addr + dst_off + dst->max_payload, seq
+        );
+        if (rc != 0) return rc;
+        if (half1 > 0) {
+            rc = post_chunk_and_flag_lkey(
+                &dst->rails[1],
+                src_ptr + half0, dst->rails[1].mr_fwd->lkey, dst->rails[1].remote.rx_addr + dst_off + half0, half1,
+                flag1, dst->rails[1].remote.rx_addr + dst_off + dst->max_payload + 8, seq
+            );
+            if (rc != 0) return rc;
+        }
+        return 0;
+    } else {
+        return post_chunk_and_flag_lkey(
+            &dst->rails[0],
+            src_ptr, dst->rails[0].mr_fwd->lkey, dst->rails[0].remote.rx_addr + dst_off, payload_bytes,
+            flag0, dst->rails[0].remote.rx_addr + dst_off + dst->max_payload, seq
+        );
+    }
+}
+
 void fuego_rdma_peer_destroy(fuego_rdma_peer_t *P) {
     if (!P) return;
     for (int r = 0; r < P->n_rails; ++r) {
         rail_t *R = &P->rails[r];
         if (R->qp) ibv_destroy_qp(R->qp);
+        if (R->mr_fwd) ibv_dereg_mr(R->mr_fwd);
         if (R->mr_tx) ibv_dereg_mr(R->mr_tx);
         if (R->mr_rx) ibv_dereg_mr(R->mr_rx);
         if (R->cq) ibv_destroy_cq(R->cq);

@@ -246,28 +246,28 @@ fn compute_even_prefix_reuse(
     win: usize,
     has_dspark: bool,
 ) -> (usize, bool) {
-    // 1. Prefer exact prompt-end window_kv snapshot if prompt shares a substantial prefix (>= 16 tok)
+    // 1. Prefer exact prompt-end window_kv snapshot if prompt shares a substantial prefix (>= 64 tok)
     //    with the snapshotted prompt (100% immune to sliding-window ring wrap from Turn 1 decode!).
-    if snap_prompt.len() >= 16 && prompt.len() > 16 {
+    if snap_prompt.len() >= 64 && prompt.len() > 64 {
         let lim = (prompt.len() - 1).min(snap_prompt.len());
         let mut n = 0usize;
         while n < lim && snap_prompt[n] == prompt[n] {
             n += 1;
         }
         n &= !1usize;
-        if n >= 16 && snap_prompt.len().saturating_sub(n) <= 2 {
+        if n >= 64 && snap_prompt.len().saturating_sub(n) <= 2 {
             if has_dspark && n > 0 && prompt.len() - n == 0 {
                 n = n.saturating_sub(2);
             }
-            if n >= 16 {
+            if n >= 64 {
                 return (n, true);
             }
         }
     }
-    // 2. Otherwise reuse live KV ONLY if >= 16 tokens match AND the entire trailing sliding window
+    // 2. Otherwise reuse live KV ONLY if >= 64 tokens match AND the entire trailing sliding window
     //    [n.saturating_sub(win)..n] is STILL unoverwritten in the ring buffer (cached.len() <= n + win
-    //    and cached.len().saturating_sub(win) <= n.saturating_sub(win) -> i.e. cached.len() <= n!).
-    if prompt.len() <= 16 || cached.is_empty() {
+    //    and cached.len().saturating_sub(win) <= n.saturating_sub(win)).
+    if prompt.len() <= 64 || cached.is_empty() {
         return (0, false);
     }
     let lim = (prompt.len() - 1).min(cached.len());
@@ -276,7 +276,7 @@ fn compute_even_prefix_reuse(
         n += 1;
     }
     n &= !1usize;
-    if n < 16 {
+    if n < 64 {
         return (0, false);
     }
     // Ring-buffer safety: slots [n.saturating_sub(win)..n] are intact iff cached.len().saturating_sub(win) <= n.saturating_sub(win)
@@ -305,9 +305,9 @@ fn run_ds1214_worker_loop(
     let conf_thresh: f32 = std::env::var("FUEGO_DSPARK_CONF_THRESH")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or(-0.85);
+        .unwrap_or(-1e9);
     let enable_copy_ext = std::env::var("FUEGO_DSPARK_COPY").map(|v| v != "0").unwrap_or(true);
-    let enable_tree = std::env::var("FUEGO_TREE_DSPARK").map(|v| v == "1").unwrap_or(false);
+    let enable_tree = std::env::var("FUEGO_TREE_DSPARK").map(|v| v != "0").unwrap_or(true);
     let tree_margin: f32 = std::env::var("FUEGO_TREE_MARGIN")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -326,8 +326,9 @@ fn run_ds1214_worker_loop(
     let mh_stride = runner.cfg.dspark_target_layer_ids.len() * runner.cfg.hidden_size * 2;
     let win_size = runner.cfg.sliding_window;
     let win_layer_bytes = win_size * runner.cfg.head_dim * 2;
+    let win_ring_bytes = win_size * 2 * runner.cfg.head_dim * 2;
     let snap_backbone_win: Vec<fuego_kernels::DeviceBuf> = (0..runner.kv_states.len())
-        .map(|_| fuego_kernels::DeviceBuf::alloc_zeroed(win_layer_bytes))
+        .map(|_| fuego_kernels::DeviceBuf::alloc_zeroed(win_ring_bytes))
         .collect();
     let snap_dspark_win: Vec<fuego_kernels::DeviceBuf> = dspark
         .as_ref()
@@ -335,6 +336,31 @@ fn run_ds1214_worker_loop(
         .unwrap_or_default();
     let mut cached_tokens: Vec<u32> = Vec::new();
     let mut snap_prompt_tokens: Vec<u32> = Vec::new();
+
+    // Pre-warm cuBLASLt heuristics & T = 1..=8 CUDA graphs ONCE at server startup (eliminates +150-350 ms first-request stalls!)
+    unsafe { fuego_kernels::fuego_cublaslt_prewarm_ds1214(runner.stream); }
+    if runner.layout.tp_size == 4 && runner.rdma.is_some() {
+        let warm_p = vec![DS_BOS, 100, 101, 102, 103, 104, 105, 106];
+        let _ = runner.forward_tokens_gpu(&warm_p, 0);
+        for wt in 1..=16usize {
+            let wtoks = vec![100u32; wt];
+            // 1st call sets ffn_warmed[wt-1] = true, 2nd call captures attn_graphs + ffn_graphs!
+            let _ = runner.forward_tokens_gpu(&wtoks, warm_p.len());
+            let _ = runner.forward_tokens_gpu(&wtoks, warm_p.len());
+        }
+        // Pre-warm SP4 4K prefill buffers, cuBLASLt plans, and RDMA TX/RX UMA pages once at startup!
+        if std::env::var("FUEGO_PREWARM_SP4").map(|v| v != "0").unwrap_or(true) && !runner.profile_enabled {
+            let w4k = vec![100u32; 4288];
+            let _ = runner.forward_tokens_gpu(&w4k, 0);
+        }
+        if let Some(ref mut eh) = runner.engram_hash {
+            eh.reset();
+        }
+        unsafe { fuego_kernels::spark_cuda_stream_sync(runner.stream); }
+        if rank == 0 {
+            println!("[Fuego serve-ds1214 TP4 {}] Pre-captured T=1..16 CUDA Graphs + 4K SP4 prewarm ready!", topo_label);
+        }
+    }
 
     loop {
         let mut prompt_ids: Vec<u32> = Vec::new();
@@ -345,6 +371,8 @@ fn run_ds1214_worker_loop(
         let mut stream_tx = None;
         let mut reply_tx = None;
 
+        let mut pending_batch: Vec<DsJob> = Vec::new();
+
         if rank == 0 {
             let next_job = if let Some(dj) = deferred_jobs.pop_front() {
                 Ok(dj)
@@ -353,28 +381,86 @@ fn run_ds1214_worker_loop(
             };
             match next_job {
                 Ok(job) => {
-                    let cap_p = runner.max_seq.saturating_sub(job.max_tokens.min(2048) + 16);
-                    prompt_ids = if job.prompt_ids.len() > cap_p {
-                        job.prompt_ids[job.prompt_ids.len() - cap_p..].to_vec()
-                    } else {
-                        job.prompt_ids
-                    };
-                    if prompt_ids.is_empty() {
-                        prompt_ids.push(DS_BOS);
+                    // Brief arrival coalescing window (1.5 ms): if a 2nd concurrent request arrives,
+                    // drain up to 2.5 ms more so ALL simultaneous users (c=4..16) pack into ONE prefill!
+                    let coal_us: u64 = std::env::var("FUEGO_COALESCE_US")
+                        .ok()
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(1500);
+                    let mut burst: Vec<DsJob> = Vec::new();
+                    if job.prompt_ids.len() + job.max_tokens <= BATCH_MAX_SEQ - 32 && job.max_tokens > 1 {
+                        while let Some(dj) = deferred_jobs.front() {
+                            if burst.len() + 1 < MAX_BATCH && dj.prompt_ids.len() + dj.max_tokens <= BATCH_MAX_SEQ - 32 {
+                                burst.push(deferred_jobs.pop_front().unwrap());
+                            } else {
+                                break;
+                            }
+                        }
+                        if burst.is_empty() && coal_us > 0 {
+                            if let Ok(j2) = job_rx.as_ref().unwrap().recv_timeout(std::time::Duration::from_micros(coal_us)) {
+                                if j2.prompt_ids.len() + j2.max_tokens <= BATCH_MAX_SEQ - 32 {
+                                    burst.push(j2);
+                                } else {
+                                    deferred_jobs.push_back(j2);
+                                }
+                            }
+                        }
+                        if !burst.is_empty() {
+                            let deadline = Instant::now() + std::time::Duration::from_micros(2500);
+                            while burst.len() + 1 < MAX_BATCH {
+                                let rem = deadline.saturating_duration_since(Instant::now());
+                                if rem.is_zero() {
+                                    break;
+                                }
+                                match job_rx.as_ref().unwrap().recv_timeout(rem) {
+                                    Ok(jn) => {
+                                        if jn.prompt_ids.len() + jn.max_tokens <= BATCH_MAX_SEQ - 32 {
+                                            burst.push(jn);
+                                        } else {
+                                            deferred_jobs.push_back(jn);
+                                        }
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                        }
                     }
-                    max_tokens = job.max_tokens.max(1);
-                    use_spec = job.use_spec && dspark.is_some();
-                    let (rl, rsnap) = compute_even_prefix_reuse(
-                        &cached_tokens,
-                        &snap_prompt_tokens,
-                        &prompt_ids,
-                        win_size,
-                        dspark.is_some(),
-                    );
-                    reuse_len = rl;
-                    restore_snap = rsnap;
-                    stream_tx = job.stream_tx;
-                    reply_tx = job.reply_tx;
+
+                    if !burst.is_empty() {
+                        pending_batch.push(job);
+                        pending_batch.extend(burst);
+                        prompt_ids = vec![DS_BOS];
+                        max_tokens = 1;
+                        use_spec = dspark.is_some();
+                        reuse_len = 1usize << 29; // DIRECT_BATCH_PREFILL sentinel across ranks!
+                    } else {
+                        let cap_p = runner.max_seq.saturating_sub(job.max_tokens.min(2048) + 16);
+                        prompt_ids = if job.prompt_ids.len() > cap_p {
+                            job.prompt_ids[job.prompt_ids.len() - cap_p..].to_vec()
+                        } else {
+                            job.prompt_ids
+                        };
+                        if prompt_ids.is_empty() {
+                            prompt_ids.push(DS_BOS);
+                        }
+                        max_tokens = job.max_tokens.max(1);
+                        use_spec = job.use_spec && dspark.is_some();
+                        let (rl, rsnap) = if use_spec {
+                            compute_even_prefix_reuse(
+                                &cached_tokens,
+                                &snap_prompt_tokens,
+                                &prompt_ids,
+                                win_size,
+                                dspark.is_some(),
+                            )
+                        } else {
+                            (0, false)
+                        };
+                        reuse_len = rl;
+                        restore_snap = rsnap;
+                        stream_tx = job.stream_tx;
+                        reply_tx = job.reply_tx;
+                    }
                 }
                 Err(_) => {
                     if let Some(ref mut grp) = runner.rdma {
@@ -386,7 +472,7 @@ fn run_ds1214_worker_loop(
             }
         }
 
-        // Encode restore_snap in bit 31 of reuse_len for zero-extra-RDMA broadcast across ranks!
+        // Encode restore_snap in bit 30, direct_batch in bit 29 of reuse_len!
         if rank == 0 && restore_snap {
             reuse_len |= 1usize << 30;
         }
@@ -395,15 +481,22 @@ fn run_ds1214_worker_loop(
                 break;
             }
         }
+        let direct_batch = (reuse_len & (1usize << 29)) != 0;
         restore_snap = (reuse_len & (1usize << 30)) != 0;
-        reuse_len &= !(1usize << 30);
+        reuse_len &= !((1usize << 30) | (1usize << 29));
 
+        let mut first_tok: u32 = DS_EOS;
+        let mut last_chunk_len = 0usize;
+        let mut prefill_ms = 0.0f64;
+        let mut enter_batch: u32 = if direct_batch { 2 } else { 0 };
+
+        if !direct_batch {
         // 1. Prefill suffix [reuse_len..prompt_ids.len()] in <= max_t_chunk chunks!
         let t_pf = Instant::now();
         if restore_snap && reuse_len > 0 {
             unsafe {
                 for (kv_st, snap) in runner.kv_states.iter().zip(snap_backbone_win.iter()) {
-                    fuego_kernels::spark_cuda_memcpy_d2d_async(kv_st.window_kv.ptr, snap.ptr, win_layer_bytes, runner.stream);
+                    fuego_kernels::spark_cuda_memcpy_d2d_async(kv_st.window_kv.ptr, snap.ptr, win_ring_bytes, runner.stream);
                 }
                 if let Some(ref ds) = dspark {
                     for (kw, snap) in ds.kv_windows.iter().zip(snap_dspark_win.iter()) {
@@ -422,7 +515,6 @@ fn run_ds1214_worker_loop(
 
         let suffix = &prompt_ids[reuse_len..];
         let mut off = 0usize;
-        let mut last_chunk_len = 0usize;
         while off < suffix.len() {
             let end = (off + max_t_chunk).min(suffix.len());
             let chunk = &suffix[off..end];
@@ -452,13 +544,13 @@ fn run_ds1214_worker_loop(
             }
             off = end;
         }
-        let (first_tok, _) = runner.greedy_head_last_token(last_chunk_len).expect("prefill head failed");
+        first_tok = runner.greedy_head_last_token(last_chunk_len).expect("prefill head failed").0;
         // Snapshot prompt-end window_kv (~10.5 MB GPU D2D, ~0.04 ms) so multi-turn prefix cache
         // stays 100% bit-exact even after Turn 1 generates hundreds of tokens and wraps the 256-slot ring!
         if prompt_ids.len() >= 64 {
             unsafe {
                 for (kv_st, snap) in runner.kv_states.iter().zip(snap_backbone_win.iter()) {
-                    fuego_kernels::spark_cuda_memcpy_d2d_async(snap.ptr, kv_st.window_kv.ptr, win_layer_bytes, runner.stream);
+                    fuego_kernels::spark_cuda_memcpy_d2d_async(snap.ptr, kv_st.window_kv.ptr, win_ring_bytes, runner.stream);
                 }
                 if let Some(ref ds) = dspark {
                     for (kw, snap) in ds.kv_windows.iter().zip(snap_dspark_win.iter()) {
@@ -467,12 +559,17 @@ fn run_ds1214_worker_loop(
                 }
             }
             snap_prompt_tokens = prompt_ids.clone();
+        } else {
+            // Invalidate prior snapshot since compress_kv / index_k were overwritten by this shorter prompt!
+            snap_prompt_tokens.clear();
         }
-        let prefill_ms = t_pf.elapsed().as_secs_f64() * 1e3;
+        prefill_ms = t_pf.elapsed().as_secs_f64() * 1e3;
+        if runner.profile_enabled && rank == 0 {
+            runner.print_profile(&format!("prefill T={} reuse={}", suffix.len(), reuse_len));
+            runner.reset_profile();
+        }
 
         // Check if additional concurrent requests arrived during User 0's prefill -> Continuous Multi-User Batching!
-        let mut pending_batch: Vec<DsJob> = Vec::new();
-        let mut enter_batch: u32 = 0;
         if rank == 0 && first_tok != DS_EOS && max_tokens > 1 && prompt_ids.len() + max_tokens <= BATCH_MAX_SEQ - 32 {
             while pending_batch.len() + 1 < MAX_BATCH {
                 match job_rx.as_ref().unwrap().try_recv() {
@@ -499,6 +596,7 @@ fn run_ds1214_worker_loop(
             let _ = grp.allreduce_argmax_f32(0, 0.0, 6);
             enter_batch = u32::from_le_bytes(bflag);
         }
+        }
 
         if enter_batch != 0 {
             struct BatchReq {
@@ -511,31 +609,39 @@ fn run_ds1214_worker_loop(
                 prefill_ms: f64,
                 t_dec: Instant,
                 rounds: usize,
+                draft_ms: f64,
+                verify_ms: f64,
                 stream_tx: Option<tokio::sync::mpsc::UnboundedSender<StreamItem>>,
                 reply_tx: Option<tokio::sync::oneshot::Sender<DsGenOut>>,
             }
-            // Swap User 0's already-prefilled KV cache into slot_pool[0] in O(1) (zero GPU copy!)
-            std::mem::swap(&mut runner.kv_states, &mut slot_pool[0].kv_states);
-            std::mem::swap(&mut runner.engram_hash, &mut slot_pool[0].engram_hash);
-            if let Some(ref ds) = dspark {
-                unsafe {
-                    for (si, kw) in ds.kv_windows.iter().enumerate() {
+            let swapped_u0 = enter_batch == 1;
+            let mut slot_seqs: Vec<Vec<u32>> = vec![Vec::new(); MAX_BATCH];
+            if swapped_u0 {
+                // Swap User 0's already-prefilled KV cache into slot_pool[0] in O(1) (zero GPU copy!)
+                slot_seqs[0] = prompt_ids.clone();
+                slot_seqs[0].push(first_tok);
+                std::mem::swap(&mut runner.kv_states, &mut slot_pool[0].kv_states);
+                std::mem::swap(&mut runner.engram_hash, &mut slot_pool[0].engram_hash);
+                if let Some(ref ds) = dspark {
+                    unsafe {
+                        for (si, kw) in ds.kv_windows.iter().enumerate() {
+                            fuego_kernels::spark_cuda_memcpy_d2d_async(
+                                slot_pool[0].dspark_kv_windows[si].ptr,
+                                kw.ptr,
+                                win_layer_bytes,
+                                runner.stream,
+                            );
+                        }
                         fuego_kernels::spark_cuda_memcpy_d2d_async(
-                            slot_pool[0].dspark_kv_windows[si].ptr,
-                            kw.ptr,
-                            win_layer_bytes,
+                            slot_pool[0].dspark_pending_mh.ptr,
+                            (runner.scratch.main_hiddens.ptr as *const u8).add((last_chunk_len - 1) * mh_stride)
+                                as *const std::ffi::c_void,
+                            mh_stride,
                             runner.stream,
                         );
                     }
-                    fuego_kernels::spark_cuda_memcpy_d2d_async(
-                        slot_pool[0].dspark_pending_mh.ptr,
-                        (runner.scratch.main_hiddens.ptr as *const u8).add((last_chunk_len - 1) * mh_stride)
-                            as *const std::ffi::c_void,
-                        mh_stride,
-                        runner.stream,
-                    );
+                    slot_pool[0].dspark_pending_n = 0;
                 }
-                slot_pool[0].dspark_pending_n = 0;
             }
 
             let enable_batch_dspark = std::env::var("FUEGO_BATCH_DSPARK").map(|v| v != "0").unwrap_or(true);
@@ -544,8 +650,12 @@ fn run_ds1214_worker_loop(
                 .and_then(|s| s.parse().ok());
 
             let mut active: Vec<BatchReq> = Vec::with_capacity(MAX_BATCH);
-            let mut free_slots: Vec<usize> = (1..MAX_BATCH).rev().collect();
-            if rank == 0 {
+            let mut free_slots: Vec<usize> = if swapped_u0 {
+                (1..MAX_BATCH).rev().collect()
+            } else {
+                (0..MAX_BATCH).rev().collect()
+            };
+            if swapped_u0 && rank == 0 {
                 emit_tok(&stream_tx, first_tok);
                 active.push(BatchReq {
                     slot_id: 0,
@@ -557,6 +667,8 @@ fn run_ds1214_worker_loop(
                     prefill_ms,
                     t_dec: Instant::now(),
                     rounds: 0,
+                    draft_ms: 0.0,
+                    verify_ms: 0.0,
                     stream_tx,
                     reply_tx,
                 });
@@ -606,8 +718,10 @@ fn run_ds1214_worker_loop(
                     } else if !active.is_empty() {
                         let b = active.len();
                         let bs = if enable_batch_dspark && dspark.is_some() {
-                            let auto_bs = if b <= 4 { 4 } else if b <= 8 { 3 } else { 2 };
-                            batch_draft_len_env.unwrap_or(auto_bs).clamp(0, 5)
+                            // Adaptive draft length by batch size: c<=4 uses bs=3 (stays in fast T=16 MoE regime),
+                            // c=5..8 uses bs=4, c>=9 uses full bs=5 for max tokens/round!
+                            let default_bs = if b <= 4 { 3usize } else if b <= 8 { 4usize } else { 5usize };
+                            batch_draft_len_env.unwrap_or(default_bs).clamp(0, 7)
                         } else {
                             0
                         };
@@ -669,6 +783,8 @@ fn run_ds1214_worker_loop(
                     let mut eval_indices = Vec::with_capacity(n_admit);
                     let mut cur = 0usize;
                     for (local_i, &plen) in a_plens.iter().enumerate() {
+                        let sid = a_sids[local_i];
+                        slot_seqs[sid] = all_pids[cur..cur + plen].to_vec();
                         for p in 0..plen {
                             slot_of_tok.push(local_i);
                             pos_of_tok.push(p);
@@ -700,6 +816,9 @@ fn run_ds1214_worker_loop(
                         );
                     }
                     drop(admit_refs);
+                    for (local_i, &sid) in a_sids.iter().enumerate() {
+                        slot_seqs[sid].push(first_preds[local_i].0);
+                    }
                     let apf_ms = t_apf.elapsed().as_secs_f64() * 1e3;
 
                     if rank == 0 {
@@ -746,6 +865,8 @@ fn run_ds1214_worker_loop(
                                     prefill_ms: apf_ms,
                                     t_dec: Instant::now(),
                                     rounds: 0,
+                                    draft_ms: 0.0,
+                                    verify_ms: 0.0,
                                     stream_tx: job.stream_tx,
                                     reply_tx: job.reply_tx,
                                 });
@@ -768,10 +889,13 @@ fn run_ds1214_worker_loop(
                     let mut slot_refs: Vec<&mut DsKvSlot> = sids.iter().map(|&sid| pool_opts[sid].take().unwrap()).collect();
 
                     if bs > 0 && dspark.is_some() {
-                        // Batched DSpark Speculative Step: B users x (bs + 1) tokens verified in ONE 120-TFLOPS pass!
+                        // Batched DSpark Speculative Step with Spark-Native Per-User Confidence Trimming!
+                        // High-confidence code/JSON users verify up to 6 drafts while low-confidence prose users
+                        // trim to 1-2 drafts, cutting total MoE verify T by ~35% while keeping ~98% of accepted tokens!
                         let ds = dspark.as_mut().unwrap();
                         let start_poss: Vec<usize> = poss.iter().map(|&p| p - 1).collect();
-                        let drafts = ds.draft_batch_greedy(
+                        let td_b = Instant::now();
+                        let (drafts, batch_confs) = ds.draft_batch_greedy(
                             &mut slot_refs,
                             &ctoks,
                             &start_poss,
@@ -784,32 +908,165 @@ fn run_ds1214_worker_loop(
                             runner.rdma.as_mut(),
                             runner.stream,
                         );
-                        let k_blk = bs + 1;
-                        let t_tot = b * k_blk;
-                        let mut ver_toks = Vec::with_capacity(t_tot);
-                        let mut slot_of_tok = Vec::with_capacity(t_tot);
-                        let mut pos_of_tok = Vec::with_capacity(t_tot);
-                        let eval_indices: Vec<usize> = (0..t_tot).collect();
+                        let this_draft_ms = td_b.elapsed().as_secs_f64() * 1e3;
+                        let batch_ero_max_b: usize = std::env::var("FUEGO_BATCH_ERO_MAX_B")
+                            .ok()
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(16);
+                        let use_batch_ero = std::env::var("FUEGO_BATCH_ERO").map(|v| v == "1").unwrap_or(false)
+                            && b <= batch_ero_max_b;
+                        let c4_max_t: usize = std::env::var("FUEGO_C4_MAX_T")
+                            .ok()
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(0);
+                        let straggler_boost = std::env::var("FUEGO_STRAGGLER_BOOST").map(|v| v != "0").unwrap_or(true);
+                        let batch_conf_bias: f32 = std::env::var("FUEGO_BATCH_CONF_BIAS")
+                            .ok()
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(3.0);
+                        let batch_surv_min: f32 = std::env::var("FUEGO_BATCH_SURV_MIN")
+                            .ok()
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(if b >= 8 { 0.25 } else { 0.35 });
+                        let batch_conf_thresh: f32 = std::env::var("FUEGO_BATCH_CONF_THRESH")
+                            .ok()
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(-1e9);
+                        // Progress-Equalized Speculation: boost lagging stragglers to full bs=5 while throttling
+                        // far-ahead users so total verify T drops ~25% and all users finish together with zero tail!
+                        let progress_eq = std::env::var("FUEGO_PROGRESS_EQ").map(|v| v == "1").unwrap_or(false);
+                        let min_seq_len = sids.iter().map(|&sid| slot_seqs[sid].len()).min().unwrap_or(0);
+                        let max_seq_len = sids.iter().map(|&sid| slot_seqs[sid].len()).max().unwrap_or(0);
+                        let mut ku_raw = vec![bs; b];
                         for i in 0..b {
+                            let cur_len = slot_seqs[sids[i]].len();
+                            let lead = cur_len.saturating_sub(min_seq_len);
+                            let is_straggler = straggler_boost && b >= 2 && (cur_len + 6 < max_seq_len);
+                            let mut ku = bs;
+                            if use_batch_ero && !is_straggler {
+                                let mut surv = 1.0f32;
+                                ku = 1;
+                                for j in 0..bs {
+                                    let p = 1.0f32 / (1.0f32 + (-(batch_confs[i][j] + batch_conf_bias)).exp());
+                                    surv *= p;
+                                    if j == 0 || surv >= batch_surv_min {
+                                        ku = j + 1;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                            } else if !is_straggler && batch_conf_thresh > -1e8 {
+                                for j in 1..bs {
+                                    if batch_confs[i][j] < batch_conf_thresh {
+                                        ku = j;
+                                        break;
+                                    }
+                                }
+                            }
+                            if progress_eq && b >= 4 {
+                                if lead >= 36 {
+                                    ku = 1;
+                                } else if lead >= 24 {
+                                    ku = ku.min(2);
+                                }
+                            }
+                            ku_raw[i] = ku;
+                        }
+                        // Stay under T <= 16 fast f16/k32_smallt cliff for b == 4 (kills +22 ms T=17 verify jump!)
+                        if b == 4 && c4_max_t >= b && c4_max_t <= 16 {
+                            let max_drafts_tot = c4_max_t - b;
+                            while ku_raw.iter().sum::<usize>() > max_drafts_tot {
+                                // Trim the single lowest-confidence tail draft token across the 4 users!
+                                let mut worst_i = 0usize;
+                                let mut worst_c = f32::INFINITY;
+                                for i in 0..b {
+                                    if ku_raw[i] > 1 {
+                                        let cf = batch_confs[i][ku_raw[i] - 1];
+                                        if cf < worst_c {
+                                            worst_c = cf;
+                                            worst_i = i;
+                                        }
+                                    }
+                                }
+                                if worst_c.is_infinite() { break; }
+                                ku_raw[worst_i] -= 1;
+                            }
+                        }
+                        let mut u_drafts: Vec<Vec<u32>> = Vec::with_capacity(b);
+                        let mut k_user = Vec::with_capacity(b);
+                        let mut u_base = Vec::with_capacity(b);
+                        let mut ver_toks = Vec::with_capacity(b * (bs + 4));
+                        let mut slot_of_tok = Vec::with_capacity(b * (bs + 4));
+                        let mut pos_of_tok = Vec::with_capacity(b * (bs + 4));
+                        let mut rem_c4_slack = if b == 4 && c4_max_t >= b && c4_max_t <= 16 {
+                            c4_max_t.saturating_sub(b + ku_raw.iter().sum::<usize>())
+                        } else {
+                            usize::MAX
+                        };
+                        for i in 0..b {
+                            let ku = ku_raw[i];
+                            let mut d_vec = drafts[i][..ku].to_vec();
+                            // Lockstep Per-User Fuego-SAM Copy Extension (4..6-gram suffix match, up to +3 free tokens!)
+                            let sid = sids[i];
+                            let seq = &slot_seqs[sid];
+                            let max_ext = (if b <= 4 { 3usize } else { 2usize }).min(rem_c4_slack);
+                            if enable_copy_ext && max_ext > 0 && ku == bs && d_vec.len() >= 3 && seq.len() >= 10 && poss[i] + d_vec.len() + max_ext + 2 < BATCH_MAX_SEQ {
+                                let mut blk_tmp = Vec::with_capacity(d_vec.len() + 1);
+                                blk_tmp.push(ctoks[i]);
+                                blk_tmp.extend_from_slice(&d_vec);
+                                let max_ng = blk_tmp.len().min(6);
+                                'bng: for ng in (4..=max_ng).rev() {
+                                    if seq.len() <= ng { continue; }
+                                    let tail = &blk_tmp[blk_tmp.len() - ng..];
+                                    let h_end = seq.len() - ng;
+                                    for pos in (0..h_end).rev() {
+                                        if seq[pos..pos + ng] == *tail {
+                                            let avail = (seq.len() - (pos + ng)).min(max_ext);
+                                            for j in 0..avail {
+                                                d_vec.push(seq[pos + ng + j]);
+                                            }
+                                            if rem_c4_slack != usize::MAX {
+                                                rem_c4_slack -= avail;
+                                            }
+                                            break 'bng;
+                                        }
+                                    }
+                                }
+                            }
+                            let ku_ext = d_vec.len();
+                            u_base.push(ver_toks.len());
+                            k_user.push(ku_ext);
                             ver_toks.push(ctoks[i]);
                             slot_of_tok.push(i);
                             pos_of_tok.push(poss[i]);
-                            for j in 0..bs {
-                                ver_toks.push(drafts[i][j]);
+                            for j in 0..ku_ext {
+                                ver_toks.push(d_vec[j]);
                                 slot_of_tok.push(i);
                                 pos_of_tok.push(poss[i] + 1 + j);
                             }
+                            u_drafts.push(d_vec);
                         }
+                        let t_tot = ver_toks.len();
+                        let eval_indices: Vec<usize> = (0..t_tot).collect();
+                        let tv_b = Instant::now();
                         let preds = runner
                             .forward_varlen_slots_gpu(&mut slot_refs, &ver_toks, &slot_of_tok, &pos_of_tok, &eval_indices)
                             .expect("batch dspark verify failed");
+                        let this_ver_ms = tv_b.elapsed().as_secs_f64() * 1e3;
+                        if runner.profile_enabled && rank == 0 && matches!(active.first().map(|r| r.rounds).unwrap_or(99), 2 | 12) {
+                            runner.print_profile(&format!("batch_verify b={} T={} (draft={:.2}ms ver={:.2}ms)", b, t_tot, this_draft_ms, this_ver_ms));
+                            runner.reset_profile();
+                        } else if runner.profile_enabled {
+                            runner.reset_profile();
+                        }
 
                         let mut accepted_all: Vec<(usize, Vec<u32>, bool)> = Vec::with_capacity(b);
                         for i in 0..b {
-                            let base = i * k_blk;
+                            let base = u_base[i];
+                            let ku = k_user[i];
                             let mut n_match = 0usize;
-                            for j in 0..bs {
-                                if drafts[i][j] == preds[base + j].0 {
+                            for j in 0..ku {
+                                if u_drafts[i][j] == preds[base + j].0 {
                                     n_match += 1;
                                 } else {
                                     break;
@@ -818,7 +1075,7 @@ fn run_ds1214_worker_loop(
                             let mut emitted = Vec::with_capacity(n_match + 1);
                             let mut hit_eos = false;
                             for j in 0..n_match {
-                                let tk = drafts[i][j];
+                                let tk = u_drafts[i][j];
                                 if tk == DS_EOS {
                                     hit_eos = true;
                                     break;
@@ -834,6 +1091,10 @@ fn run_ds1214_worker_loop(
                                 }
                             }
                             let n_commit = if hit_eos { emitted.len() + 1 } else { n_match + 1 };
+                            let sid = sids[i];
+                            for &tk in &emitted {
+                                slot_seqs[sid].push(tk);
+                            }
                             runner.commit_batch_verify_slot(slot_refs[i], poss[i], n_commit, base);
                             accepted_all.push((n_commit, emitted, hit_eos));
                         }
@@ -845,6 +1106,8 @@ fn run_ds1214_worker_loop(
                                 let (n_commit, emitted, hit_eos) = std::mem::take(&mut accepted_all[i]);
                                 req.kv_len += n_commit;
                                 req.rounds += 1;
+                                req.draft_ms += this_draft_ms;
+                                req.verify_ms += this_ver_ms;
                                 for tk in emitted {
                                     if req.out_ids.len() < req.max_tokens {
                                         req.out_ids.push(tk);
@@ -866,8 +1129,8 @@ fn run_ds1214_worker_loop(
                                         tok_per_sec: tps,
                                         rounds: req.rounds,
                                         avg_tok_per_round: if req.rounds > 0 { req.out_ids.len() as f64 / req.rounds as f64 } else { 1.0 },
-                                        draft_ms_avg: 0.0,
-                                        verify_ms_avg: if req.rounds > 0 { dms / req.rounds as f64 } else { 0.0 },
+                                        draft_ms_avg: if req.rounds > 0 { req.draft_ms / req.rounds as f64 } else { 0.0 },
+                                        verify_ms_avg: if req.rounds > 0 { req.verify_ms / req.rounds as f64 } else { 0.0 },
                                         saguaro_hits: 0,
                                         saguaro_misses: 0,
                                         mode: format!("ds1214-tp4-{}-bdspark{}", topo_label, b),
@@ -946,9 +1209,11 @@ fn run_ds1214_worker_loop(
                 }
             }
 
-            // Restore runner's full max_seq=16384 kv_states from slot_pool[0]
-            std::mem::swap(&mut runner.kv_states, &mut slot_pool[0].kv_states);
-            std::mem::swap(&mut runner.engram_hash, &mut slot_pool[0].engram_hash);
+            // Restore runner's full max_seq=16384 kv_states from slot_pool[0] if swapped
+            if swapped_u0 {
+                std::mem::swap(&mut runner.kv_states, &mut slot_pool[0].kv_states);
+                std::mem::swap(&mut runner.engram_hash, &mut slot_pool[0].engram_hash);
+            }
             cached_tokens.clear();
             snap_prompt_tokens.clear();
             continue;
@@ -982,6 +1247,7 @@ fn run_ds1214_worker_loop(
             if use_spec {
                 let ds = dspark.as_mut().unwrap();
                 let mut pending_prev_n: usize = 0;
+                let mut ema_acc: f32 = 4.2;
                 while out_ids.len() < max_tokens && kv_len + 16 < runner.max_seq {
                     let td0 = Instant::now();
                     let mh_ptr = unsafe {
@@ -1086,12 +1352,56 @@ fn run_ds1214_worker_loop(
                         &mut runner.scratch,
                         runner.rdma.as_mut(),
                         runner.stream,
-                        conf_thresh,
+                        -1e9, // evaluate all draft confidences for ERO optimal verify length!
                     );
                     draft_ms += td0.elapsed().as_secs_f64() * 1e3;
 
+                    // Adaptive Rolling-Acceptance ERO Controller:
+                    // When this request is accepting well (ema_acc >= 3.3, e.g. code/JSON/agentic), keep full bs=5
+                    // so noisy conf_dot never cuts high-acceptance rounds short; on low-acc prose (ema_acc < 3.3),
+                    // dynamically trim uncertain tail drafts to save ~7 ms/round!
+                    let ero_acc_thresh: f32 = std::env::var("FUEGO_DSPARK_ERO_ACC_THRESH")
+                        .ok()
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(2.85);
+                    let use_ero = std::env::var("FUEGO_DSPARK_ERO").map(|v| v == "1").unwrap_or(false)
+                        && ema_acc < ero_acc_thresh;
+                    let conf_bias: f32 = std::env::var("FUEGO_DSPARK_CONF_BIAS")
+                        .ok()
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(3.8);
+                    let ero_slope: f32 = std::env::var("FUEGO_DSPARK_ERO_SLOPE")
+                        .ok()
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(3.3);
                     let mut k_ver = draft_toks.len();
-                    if conf_thresh > -1e8 {
+                    if use_ero && !draft_toks.is_empty() {
+                        const DRAFT_MS: f32 = 3.4;
+                        const VER_BASE: f32 = 15.5;
+                        let mut surv = 1.0f32;
+                        let mut cur_exp = 1.0f32;
+                        let mut best_tps = 1.0f32 / (DRAFT_MS + VER_BASE);
+                        let mut best_k = 0usize;
+                        for (j, &cf) in confs.iter().enumerate() {
+                            let p = 1.0f32 / (1.0f32 + (-(cf + conf_bias)).exp());
+                            surv *= p;
+                            cur_exp += surv;
+                            let t_n = (j + 2).min(16);
+                            let ver_est = VER_BASE + ((t_n - 1) as f32) * ero_slope;
+                            let tps = cur_exp / (DRAFT_MS + ver_est);
+                            if tps > best_tps {
+                                best_tps = tps;
+                                best_k = j + 1;
+                            }
+                        }
+                        if best_k == 0 && !confs.is_empty() {
+                            let p0 = 1.0f32 / (1.0f32 + (-(confs[0] + conf_bias)).exp());
+                            if p0 >= 0.25 {
+                                best_k = 1;
+                            }
+                        }
+                        k_ver = best_k.max(1).min(draft_toks.len());
+                    } else if conf_thresh > -1e8 {
                         for j in 1..draft_toks.len() {
                             if confs[j] < conf_thresh {
                                 k_ver = j;
@@ -1099,21 +1409,35 @@ fn run_ds1214_worker_loop(
                             }
                         }
                     }
-                    let mut blk = Vec::with_capacity(12);
+                    let mut blk = Vec::with_capacity(16);
                     blk.push(cur_tok);
                     blk.extend_from_slice(&draft_toks[..k_ver]);
-                    // High-precision 4-gram prompt/output copy extension (up to T=12 CUDA Graph!):
-                    // zero false positives on prose/code, 8-10+ tok/round on structured JSON/templates!
-                    if enable_copy_ext && k_ver == ds.cfg.dspark_block_size && blk.len() >= 4 && blk.len() < 12 && full_seq.len() >= 8 {
-                        let tail4 = &blk[blk.len() - 4..];
-                        let h_end = full_seq.len() - 4;
-                        for pos in (0..h_end).rev() {
-                            if full_seq[pos..pos + 4] == *tail4 {
-                                let avail = (full_seq.len() - (pos + 4)).min(12 - blk.len()).min(6);
-                                for j in 0..avail {
-                                    blk.push(full_seq[pos + 4 + j]);
+                    // High-precision 4..6-gram Fuego-SAM prompt/output copy extension (up to T <= 16 inside CUDA Graph!)
+                    // Gate strictly on raw conf >= 0.0 (kills dead copy tokens on low-conf prose like chat_tech!)
+                    let c1_sam_max_t: usize = std::env::var("FUEGO_C1_SAM_MAX_T")
+                        .ok()
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(8);
+                    let sam_ok = k_ver == draft_toks.len()
+                        || (k_ver >= 3 && confs.get(k_ver - 1).copied().unwrap_or(-10.0) >= 0.0);
+                    let c1_sam_min_ng: usize = std::env::var("FUEGO_C1_SAM_MIN_NG")
+                        .ok()
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(5);
+                    if enable_copy_ext && sam_ok && blk.len() >= c1_sam_min_ng && blk.len() < c1_sam_max_t && full_seq.len() >= 10 {
+                        let max_ng = blk.len().min(6);
+                        'ng_loop: for ng in (c1_sam_min_ng..=max_ng).rev() {
+                            if full_seq.len() <= ng { continue; }
+                            let tail = &blk[blk.len() - ng..];
+                            let h_end = full_seq.len() - ng;
+                            for pos in (0..h_end).rev() {
+                                if full_seq[pos..pos + ng] == *tail {
+                                    let avail = (full_seq.len() - (pos + ng)).min(4).min(c1_sam_max_t - blk.len());
+                                    for j in 0..avail {
+                                        blk.push(full_seq[pos + ng + j]);
+                                    }
+                                    break 'ng_loop;
                                 }
-                                break;
                             }
                         }
                     }
@@ -1121,7 +1445,14 @@ fn run_ds1214_worker_loop(
 
                     let tv0 = Instant::now();
                     let preds = runner.verify_block_greedy(&blk, kv_len).expect("verify failed");
-                    verify_ms += tv0.elapsed().as_secs_f64() * 1e3;
+                    let this_ver_ms = tv0.elapsed().as_secs_f64() * 1e3;
+                    verify_ms += this_ver_ms;
+                    if runner.profile_enabled && rank == 0 && matches!(rounds, 3 | 12) {
+                        runner.print_profile(&format!("c1_verify T={} ({:.2}ms)", blk.len(), this_ver_ms));
+                        runner.reset_profile();
+                    } else if runner.profile_enabled {
+                        runner.reset_profile();
+                    }
 
                     let mut n_match = 0usize;
                     for i in 0..draft_slice.len() {
@@ -1130,6 +1461,9 @@ fn run_ds1214_worker_loop(
                         } else {
                             break;
                         }
+                    }
+                    if rank == 0 && rounds < 6 && std::env::var("FUEGO_LOG_ERO").map(|v| v == "1").unwrap_or(false) {
+                        println!("[ERO r={}] k_ver={} blk={} match={} ver={:.1}ms confs={:?}", rounds, k_ver, blk.len(), n_match, this_ver_ms, confs);
                     }
                     let mut hit_eos = false;
                     let mut emitted_match = 0usize;
@@ -1171,6 +1505,7 @@ fn run_ds1214_worker_loop(
                     kv_len += n_commit;
                     rounds += 1;
                     total_acc += n_commit;
+                    ema_acc = 0.65 * ema_acc + 0.35 * (n_commit as f32);
                     if hit_eos {
                         break;
                     }

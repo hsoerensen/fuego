@@ -460,7 +460,24 @@ int spark_cuda_memcpy_d2d(void* dst, const void* src, size_t bytes) { return (in
 int spark_cuda_memset(void* dst, int val, size_t bytes) { return (int)cudaMemset(dst, val, bytes); }
 int spark_cuda_sync(void) { return (int)cudaDeviceSynchronize(); }
 int spark_cuda_stream_create(void** stream) { return (int)cudaStreamCreate(reinterpret_cast<cudaStream_t*>(stream)); }
+int spark_cuda_stream_create_high_priority(void** stream) {
+    int lo = 0, hi = 0;
+    cudaDeviceGetStreamPriorityRange(&lo, &hi);
+    return (int)cudaStreamCreateWithPriority(reinterpret_cast<cudaStream_t*>(stream), cudaStreamNonBlocking, hi);
+}
 int spark_cuda_stream_sync(void* stream) { return (int)cudaStreamSynchronize(reinterpret_cast<cudaStream_t>(stream)); }
+int spark_cuda_event_create(void** ev) {
+    return (int)cudaEventCreateWithFlags(reinterpret_cast<cudaEvent_t*>(ev), cudaEventDisableTiming);
+}
+int spark_cuda_event_destroy(void* ev) {
+    return (int)cudaEventDestroy(reinterpret_cast<cudaEvent_t>(ev));
+}
+int spark_cuda_event_record(void* ev, void* stream) {
+    return (int)cudaEventRecord(reinterpret_cast<cudaEvent_t>(ev), reinterpret_cast<cudaStream_t>(stream));
+}
+int spark_cuda_stream_wait_event(void* stream, void* ev) {
+    return (int)cudaStreamWaitEvent(reinterpret_cast<cudaStream_t>(stream), reinterpret_cast<cudaEvent_t>(ev), 0);
+}
 int spark_cuda_graph_begin(void* stream) {
     return (int)cudaStreamBeginCapture(reinterpret_cast<cudaStream_t>(stream), cudaStreamCaptureModeGlobal);
 }
@@ -692,6 +709,26 @@ extern "C" int spark_cuda_host_register(void* ptr, size_t bytes) {
 
 extern "C" int spark_cuda_host_unregister(void* ptr) {
     return (int)cudaHostUnregister(ptr);
+}
+
+extern "C" void* spark_cuda_host_alloc_mapped(size_t bytes) {
+    void* ptr = nullptr;
+    if (cudaHostAlloc(&ptr, bytes, cudaHostAllocMapped) != cudaSuccess) return nullptr;
+    return ptr;
+}
+
+extern "C" int spark_cuda_host_free(void* ptr) {
+    return (int)cudaFreeHost(ptr);
+}
+
+extern "C" void* spark_cuda_host_get_dev_ptr(void* host_ptr) {
+    void* dev_ptr = nullptr;
+    if (cudaHostGetDevicePointer(&dev_ptr, host_ptr, 0) != cudaSuccess) return host_ptr;
+    return dev_ptr;
+}
+
+extern "C" int spark_cuda_stream_query(void* stream) {
+    return (int)cudaStreamQuery(reinterpret_cast<cudaStream_t>(stream));
 }
 
 // ---- v0.2 Flash-GQA Split-KV (D=128, 8 warps/block = 8 Q heads, KV_TILE=16, exp2f, splits=4) ----

@@ -1267,7 +1267,7 @@ impl ActiveSeq {
 }
 
 fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<GenerateJob>) {
-    let max_slots = worker.target.n_slots.min(8);
+    let max_slots = worker.target.n_slots.min(16);
     let mut pending: VecDeque<GenerateJob> = VecDeque::new();
     let mut active: Vec<ActiveSeq> = Vec::new();
     let mut slot_busy = vec![false; max_slots];
@@ -1504,8 +1504,179 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
             continue;
         }
 
-        // Continuous Multi-Agent Batching + SpecSched (C = 2..8 active requests in ONE T=16 weight pass!)
+        // Multi-User Batched DFlash2 Speculation (C = 2..16 active requests, ALL spec users draft in parallel!)
         worker.cached_tokens.clear();
+        let use_batch_spec = std::env::var("FUEGO_MUSE_BATCH_SPEC").map(|v| v != "0").unwrap_or(true)
+            && worker.drafter.is_some();
+        if use_batch_spec {
+            let c_act = active.len();
+            let spec_width_per_user: usize = if c_act <= 2 {
+                16
+            } else if c_act <= 4 {
+                12
+            } else if c_act <= 8 {
+                8
+            } else {
+                (128 / c_act).clamp(4, 8)
+            };
+            let mut tok_ids: Vec<u32> = Vec::with_capacity(c_act * spec_width_per_user);
+            let mut pos_ids: Vec<i32> = Vec::with_capacity(c_act * spec_width_per_user);
+            let mut seq_ids: Vec<i32> = Vec::with_capacity(c_act * spec_width_per_user);
+            let mut seq_pfxs: Vec<i32> = Vec::with_capacity(c_act * spec_width_per_user);
+            let mut seq_locs: Vec<i32> = Vec::with_capacity(c_act * spec_width_per_user);
+            let mut u_blocks: Vec<(usize, usize, Vec<u32>, f64)> = Vec::with_capacity(c_act);
+
+            let lm = worker.full_lm_head.as_ref().unwrap_or(&worker.target.lm_head);
+            // Collect all spec users and draft them in ONE batched DFlash2 pass (~20 ms total vs C * 14.4 ms)!
+            let mut spec_indices: Vec<usize> = Vec::with_capacity(c_act);
+            let mut spec_slots: Vec<usize> = Vec::with_capacity(c_act);
+            let mut spec_anchors: Vec<u32> = Vec::with_capacity(c_act);
+            let mut spec_poss: Vec<usize> = Vec::with_capacity(c_act);
+            let mut spec_kws: Vec<usize> = Vec::with_capacity(c_act);
+            let mut planned_t = 0usize;
+            for (idx, seq) in active.iter().enumerate() {
+                let rem_budget = 128usize.saturating_sub(planned_t);
+                let rem_ctx = worker.target.max_seq.saturating_sub(seq.kv_len + 2);
+                if seq.use_spec && rem_budget >= 2 && rem_ctx >= 2 {
+                    let kw = spec_width_per_user.min(16).min(rem_budget).min(rem_ctx);
+                    spec_indices.push(idx);
+                    spec_slots.push(seq.slot_id);
+                    spec_anchors.push(seq.cur_tok);
+                    spec_poss.push(seq.kv_len);
+                    spec_kws.push(kw);
+                    planned_t += kw;
+                } else if rem_budget >= 1 {
+                    planned_t += 1;
+                }
+            }
+            let td0 = Instant::now();
+            let drafted_blks = if !spec_indices.is_empty() {
+                worker.drafter.as_ref().unwrap().draft_batch_slots(
+                    &spec_slots,
+                    &spec_anchors,
+                    &spec_poss,
+                    &spec_kws,
+                    &worker.target.embed,
+                    lm,
+                    worker.target.cfg.output_multiplier,
+                    worker.target.cfg.final_logit_softcap,
+                    worker.target.stream,
+                )
+            } else {
+                Vec::new()
+            };
+            let batch_draft_ms = td0.elapsed().as_secs_f64() * 1000.0;
+            let mut sp_cursor = 0usize;
+            for (idx, seq) in active.iter().enumerate() {
+                let base = tok_ids.len();
+                let pfx = seq.kv_len as i32;
+                if sp_cursor < spec_indices.len() && spec_indices[sp_cursor] == idx {
+                    let blk = drafted_blks[sp_cursor].clone();
+                    sp_cursor += 1;
+                    for (j, &tok) in blk.iter().enumerate() {
+                        tok_ids.push(tok);
+                        pos_ids.push(pfx + j as i32);
+                        seq_ids.push(seq.slot_id as i32);
+                        seq_pfxs.push(pfx);
+                        seq_locs.push(j as i32);
+                    }
+                    u_blocks.push((idx, base, blk, batch_draft_ms));
+                } else if 128usize.saturating_sub(base) >= 1 {
+                    let blk = vec![seq.cur_tok];
+                    tok_ids.push(seq.cur_tok);
+                    pos_ids.push(pfx);
+                    seq_ids.push(seq.slot_id as i32);
+                    seq_pfxs.push(pfx);
+                    seq_locs.push(0);
+                    u_blocks.push((idx, base, blk, 0.0));
+                }
+            }
+
+            let total_t = tok_ids.len();
+            let tv0 = Instant::now();
+            if worker.target.tp_size >= 2 {
+                send_batch_ctrl(&mut worker.target, &tok_ids, &pos_ids, &seq_ids, &seq_pfxs, &seq_locs, true);
+            }
+            let preds = worker
+                .target
+                .decode_batch_greedy(&tok_ids, &pos_ids, &seq_ids, &seq_pfxs, &seq_locs, true);
+            let ver_dt = tv0.elapsed().as_secs_f64() * 1000.0;
+
+            let mut ingest_items: Vec<(usize, usize, usize)> = Vec::with_capacity(total_t);
+            for (idx, base, blk, dt) in u_blocks {
+                let seq = &mut active[idx];
+                seq.draft_ms += dt;
+                seq.verify_ms += ver_dt;
+                seq.waited_steps = 0;
+
+                let mut n_match = 0usize;
+                for j in 0..(blk.len().saturating_sub(1)) {
+                    if blk[j + 1] == preds[base + j] {
+                        n_match += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let n_commit = n_match + 1;
+                for j in 0..n_commit {
+                    ingest_items.push((base + j, seq.slot_id, seq.kv_len + j));
+                }
+                let mut stopped = false;
+                for j in 1..=n_match {
+                    if EngineWorker::is_eos(blk[j]) {
+                        seq.finish_reason = "stop".to_string();
+                        stopped = true;
+                        break;
+                    }
+                    if seq.out_ids.len() < seq.max_tokens {
+                        seq.out_ids.push(blk[j]);
+                        EngineWorker::emit_tok(&seq.stream_tx, blk[j]);
+                    }
+                }
+                let next_tok = preds[base + n_match];
+                if !stopped {
+                    if EngineWorker::is_eos(next_tok) {
+                        seq.finish_reason = "stop".to_string();
+                        stopped = true;
+                    } else if seq.out_ids.len() < seq.max_tokens {
+                        seq.out_ids.push(next_tok);
+                        EngineWorker::emit_tok(&seq.stream_tx, next_tok);
+                    }
+                }
+                seq.cur_tok = next_tok;
+                seq.kv_len += n_commit;
+                seq.rounds += 1;
+                seq.total_acc += n_commit;
+                if stopped || seq.out_ids.len() >= seq.max_tokens || seq.kv_len + 16 >= worker.target.max_seq {
+                    seq.done = true;
+                }
+            }
+
+            // Ingest all committed tokens into DFlash2 in <=120-item chunks (fits d_logits_bf16 scratch safely)
+            for chunk in ingest_items.chunks(120) {
+                worker.drafter.as_mut().unwrap().ingest_context_batch(
+                    worker.target.d_dflash_feats.ptr,
+                    total_t,
+                    chunk,
+                    worker.target.stream,
+                );
+            }
+
+            let mode_str = format!("tp{}-dflash2-batch", worker.target.tp_size);
+            let mut i = 0;
+            while i < active.len() {
+                if active[i].done {
+                    let done_seq = active.remove(i);
+                    slot_busy[done_seq.slot_id] = false;
+                    done_seq.finish(&mode_str);
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+
+        // Fallback single-drafter SpecSched (only if FUEGO_MUSE_BATCH_SPEC=0)
         let metas: Vec<ActiveSeqMeta> = active
             .iter()
             .map(|s| ActiveSeqMeta {
