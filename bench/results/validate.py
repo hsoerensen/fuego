@@ -40,7 +40,7 @@ def pinned_protocol_sha_for_effort(effort: str) -> str:
 
 def allowed_protocol_shas_for_effort(effort: str) -> set[str]:
     shas = {pinned_protocol_sha_for_effort(effort)}
-    for prefix in ("quality_v1_1_protocol", "quality_v1_2_protocol"):
+    for prefix in ("quality_v1_1_protocol", "quality_v1_2_protocol", "quality_v1_3_protocol"):
         fname = f"{prefix}.json" if effort == "none" else f"{prefix}_{effort}.json"
         p = ROOT / "bench/results" / fname
         if p.is_file():

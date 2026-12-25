@@ -77,10 +77,54 @@ def post_chat(base_url: str, model: str, messages, max_tokens: int = 4096,
 
 
 def extract_choice(text: str, valid_letters: str) -> str:
-    pat_box = rf"\\boxed\{{\s*\(?([{valid_letters}])\)?\s*\}}"
-    m = re.findall(pat_box, text)
-    if m:
-        return m[-1]
+    boxed_hits = []
+    idx = 0
+    while True:
+        pos = text.find("\\boxed{", idx)
+        if pos == -1:
+            break
+        depth = 0
+        end = -1
+        for k in range(pos + 6, len(text)):
+            ch = text[k]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    end = k
+                    break
+        if end == -1:
+            break
+        inner = text[pos + 7 : end].strip()
+        prev = None
+        unwrapped = inner
+        while prev != unwrapped:
+            prev = unwrapped
+            unwrapped = re.sub(
+                r"\\(?:text(?:bf|rm|it|sf|tt)?|mathrm|mathbf|boldsymbol|operatorname)\s*\{([^{}]*)\}",
+                r"\1",
+                unwrapped,
+            ).strip()
+        cand = ""
+        m_exact = re.fullmatch(rf"\(?([{valid_letters}])\)?\.?", unwrapped)
+        if m_exact:
+            cand = m_exact.group(1)
+        else:
+            m_paren = re.match(rf"^\(\s*([{valid_letters}])\s*\)", unwrapped)
+            m_punct = re.match(rf"^([{valid_letters}])[\)\:\.](?:\s|\\|$)", unwrapped)
+            m_word = re.match(rf"^(?:option|choice)\s+\(?([{valid_letters}])\)?(?:\b|$)", unwrapped, re.I)
+            if m_paren:
+                cand = m_paren.group(1)
+            elif m_punct:
+                cand = m_punct.group(1)
+            elif m_word:
+                cand = m_word.group(1).upper()
+        if cand:
+            boxed_hits.append(cand)
+        idx = end + 1
+    if boxed_hits:
+        return boxed_hits[-1]
     pat_ans = rf"(?:final\s+(?:answer|choice)|answer|choice)\s*(?:is|:)\s*\*?\*?\(?([{valid_letters}])\)?\*?\*?\b"
     m = re.findall(pat_ans, text, re.I)
     if m:
