@@ -8020,7 +8020,8 @@ impl DSparkDrafter {
                 )
             };
             let next_tok = if let Some(grp) = rdma.as_deref_mut() {
-                grp.allreduce_argmax_f32(local_tok, best_v, 0).0
+                let step_slot = if crate::tp::use_switch_1hop_uma(grp) { step % 5 } else { (step * 2) & 7 };
+                grp.allreduce_argmax_f32(local_tok, best_v, step_slot).0
             } else {
                 local_tok
             };
@@ -8049,7 +8050,7 @@ impl DSparkDrafter {
                     raw[i * 4..(i + 1) * 4].copy_from_slice(&c.to_le_bytes());
                 }
             }
-            if crate::tp::use_switch_1hop_uma(grp) { grp.broadcast_bytes_1hop(0, &mut raw, 4); } else { grp.broadcast_bytes(0, &mut raw, 4); }
+            if crate::tp::use_switch_1hop_uma(grp) { grp.broadcast_bytes_1hop(0, &mut raw, 5); } else { grp.broadcast_bytes(0, &mut raw, 5); }
             let _ = grp.allreduce_argmax_f32(0, 0.0, 6);
             for (i, c) in out_confs.iter_mut().enumerate() {
                 *c = f32::from_le_bytes([raw[i * 4], raw[i * 4 + 1], raw[i * 4 + 2], raw[i * 4 + 3]]);
@@ -8138,7 +8139,8 @@ impl DSparkDrafter {
                 )
             };
             let ((t1, v1), (t2, v2)) = if let Some(grp) = rdma.as_deref_mut() {
-                grp.allreduce_top2_f32((l1_id, l1_v), (l2_id, l2_v), 0)
+                let step_slot = if crate::tp::use_switch_1hop_uma(grp) { step % 5 } else { (step * 2) & 7 };
+                grp.allreduce_top2_f32((l1_id, l1_v), (l2_id, l2_v), step_slot)
             } else {
                 ((l1_id, l1_v), (l2_id, l2_v))
             };
@@ -8156,7 +8158,7 @@ impl DSparkDrafter {
                     raw[i * 4..(i + 1) * 4].copy_from_slice(&c.to_le_bytes());
                 }
             }
-            if crate::tp::use_switch_1hop_uma(grp) { grp.broadcast_bytes_1hop(0, &mut raw, 4); } else { grp.broadcast_bytes(0, &mut raw, 4); }
+            if crate::tp::use_switch_1hop_uma(grp) { grp.broadcast_bytes_1hop(0, &mut raw, 5); } else { grp.broadcast_bytes(0, &mut raw, 5); }
             let _ = grp.allreduce_argmax_f32(0, 0.0, 6);
             for (i, c) in confs.iter_mut().enumerate() {
                 *c = f32::from_le_bytes([raw[i * 4], raw[i * 4 + 1], raw[i * 4 + 2], raw[i * 4 + 3]]);
@@ -8305,6 +8307,7 @@ impl DSparkDrafter {
 
             let mut id1_buf = [0u8; 4];
             let mut val1_buf = [0u8; 4];
+            let mut branch_step = 0usize;
             for &(gain, p) in &cands {
                 if tokens.len() >= max_n {
                     break;
@@ -8347,7 +8350,9 @@ impl DSparkDrafter {
                         let lid = (self.layout.vocab_start + i32::from_le_bytes(id1_buf) as usize) as u32;
                         let lv = f32::from_le_bytes(val1_buf);
                         let next_c = if let Some(grp) = rdma.as_deref_mut() {
-                            grp.allreduce_argmax_f32(lid, lv, 0).0
+                            let b_slot = if crate::tp::use_switch_1hop_uma(grp) { branch_step % 5 } else { (branch_step * 2) & 7 };
+                            branch_step += 1;
+                            grp.allreduce_argmax_f32(lid, lv, b_slot).0
                         } else {
                             lid
                         };
@@ -8799,7 +8804,8 @@ impl DSparkDrafter {
                 }
             }
             let global_pairs = if let Some(grp) = rdma.as_deref_mut() {
-                grp.allreduce_argmax_batch_f32(&local_pairs, 0)
+                let step_slot = if crate::tp::use_switch_1hop_uma(grp) { step % 5 } else { (step * 2) & 7 };
+                grp.allreduce_argmax_batch_f32(&local_pairs, step_slot)
             } else {
                 local_pairs
             };
@@ -8823,7 +8829,7 @@ impl DSparkDrafter {
                     }
                 }
             }
-            if crate::tp::use_switch_1hop_uma(grp) { grp.broadcast_bytes_1hop(0, &mut raw, 4); } else { grp.broadcast_bytes(0, &mut raw, 4); }
+            if crate::tp::use_switch_1hop_uma(grp) { grp.broadcast_bytes_1hop(0, &mut raw, 5); } else { grp.broadcast_bytes(0, &mut raw, 5); }
             let _ = grp.allreduce_argmax_f32(0, 0.0, 6);
             for i in 0..b {
                 for j in 0..bs {
