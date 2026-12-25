@@ -70,14 +70,21 @@ Run Stages 1-3 for every solo `"ready"` release (plus Stage 4 for shared-use con
   - Include top-level `max_concurrent_slots` (for transparent queue disclosure) and per-size `stop_reason` (`"decline" | "capacity_exceeded" | "safety_limit"`), `peak_concurrency`, and `peak_confirmed` (`false` on `safety_limit`).
   - Publish only completed sweeps, never partial levels. Keep controlled serial-vs-batch diagnostics separate from scored sweeps.
 - **Productive Concurrency & Speed Score v1 Derived Rule** (computed by the website directly from raw sweep artifacts; no extra artifact fields required):
-  - Per input size, let `solo_ttft_median` be the unrounded median of the 3 fresh solo `ttft_ms` trials from Stage 3 `context_sweep`.
-  - For each completed level `c` (including solo `c = 1`), pool all requests across the 3 final repeats (`3 * c` requests, including queueing in `ttft_ms`).
-  - Level `c` **qualifies** iff BOTH hold (unrounded comparisons):
-    1. Arithmetic mean of per-request `decode_tps` is strictly `> 10.0`.
-    2. At least `90%` of pooled requests satisfy `ttft_ms <= 2.0 * solo_ttft_median`.
-  - **Peak usable throughput (`35%` weight)**: highest median total tok/s among qualifying levels (ties broken to fewer agents); that same level's pooled arithmetic mean `ttft_ms` supplies the **loaded wait (`10%` weight)** input.
-  - **Productive agent capacity (`10%` weight)**: independently, the largest qualifying measured count `n` (no hard cap at 16) scores `20 * log2(n)` for `1 <= n <= 16`, and `100 - 320 / n` for `n > 16`.
-  - Preserve all measured unqualified levels in the artifact (never omit them). Do not compute a score when sweeps are unmeasured or zero levels qualify; mark safety-limited sweeps as best observed rather than confirmed peak.
+  - Fixed real-world TTFT wait budgets per input size (never relative to solo TTFT, so faster single-user prefill never penalizes multi-user scores):
+    - `1024` input tokens: `budget_ms = 2000.0` (`2.0s`)
+    - `8192` input tokens: `budget_ms = 5000.0` (`5.0s`)
+    - `32768` input tokens: `budget_ms = 15000.0` (`15.0s`)
+  - Streaming speed target: `10.0 tok/s` per user.
+  - For each completed level `c` (including solo `c = 1`), pool all requests across the 3 final repeats (`3 * c` requests, including queueing in `ttft_ms`). For each request, compute a smooth responsiveness weight `w` in `[0.0, 1.0]` (unrounded):
+    - `w_dec = min(1.0, max(0.0, decode_tps / 10.0))`
+    - `w_ttft = min(1.0, budget_ms / max(ttft_ms, 1e-6))`
+    - `w = w_dec * w_ttft`
+  - Let `mean_w` be the arithmetic mean of `w` over the `3 * c` pooled requests:
+    - `effective_agents(c) = c * mean_w`
+    - `usable_throughput(c) = median_total_tps(c) * mean_w`
+  - **Peak usable throughput (`35%` weight)**: highest `usable_throughput(c)` across all completed levels (ties broken to fewer agents); that same level's pooled arithmetic mean `ttft_ms` supplies the **loaded wait (`10%` weight)** input.
+  - **Productive agent capacity (`10%` weight)**: independently, let `n = max_c effective_agents(c)` across all completed levels (no hard cap at 16). Score `0.0` for `n <= 1.0`, `20.0 * log2(n)` for `1.0 < n <= 16.0`, and `100.0 - 320.0 / n` for `n > 16.0` (continuous at `n = 16`, where both equal `80.0`).
+  - Preserve all measured raw levels in the artifact (never omit them). Do not compute a score when sweeps are unmeasured; mark safety-limited sweeps as best observed rather than confirmed peak.
 
 ---
 
