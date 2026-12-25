@@ -93,19 +93,17 @@ def check_source(src, kinds, ctx):
         req(bool(HEX40.match(str(src["revision"]))), f"{ctx}: revision must be 40-char git SHA")
     if "measured_at" in src:
         req(bool(ISO_UTC.match(str(src["measured_at"]))), f"{ctx}: measured_at must be ISO-8601 UTC ending in Z")
-    if "artifact" in src:
-        rel = src["artifact"]
-        req(isinstance(rel, str) and not rel.startswith("/") and ".." not in Path(rel).parts, f"{ctx}: bad artifact path")
-        art = ROOT / rel
-        req(art.is_file(), f"{ctx}: missing artifact {rel}")
-        digest = hashlib.sha256(art.read_bytes()).hexdigest()
-        req(digest == src["sha256"], f"{ctx}: artifact sha256 mismatch ({digest} != {src['sha256']})")
+    req("artifact" in src, f"{ctx}: source needs the artifact its numbers come from")
+    rel = src["artifact"]
+    req(isinstance(rel, str) and not rel.startswith("/") and ".." not in Path(rel).parts, f"{ctx}: bad artifact path")
+    art = ROOT / rel
+    req(art.is_file(), f"{ctx}: missing artifact {rel}")
+    digest = hashlib.sha256(art.read_bytes()).hexdigest()
+    req(digest == src["sha256"], f"{ctx}: artifact sha256 mismatch ({digest} != {src['sha256']})")
 
 
 def check_artifact(run, key, section, ctx):
     src = run["source"]
-    if not src.get("artifact"):
-        return
     art = json.loads((ROOT / src["artifact"]).read_text(encoding="utf-8"))
     model, sparks, topology = PROFILES[key]
     expected_model = {"muse": "muse-glimmer-1.5-30b-nvfp4", "deep": "deepseek-v4.1-flash"}[model]
@@ -198,24 +196,18 @@ def validate():
         req(run.get("model") == model and run.get("sparks") == sparks and run.get("topology") == topo,
             f"speed.{key}: hardware/model mismatch")
         fields = set(run) - {"model", "sparks", "topology", "source"}
-        src_kind = run.get("source", {}).get("kind")
-        if model == "deep" or src_kind == "sse":
-            check_source(run["source"], {"sse"}, f"speed.{key}")
-            req(fields == {"decode", "prefill", "concurrency", "prefix_ms", "prefix_gain"},
-                f"speed.{key}: incomplete sse fields")
-            req(set(run["decode"]) == WORKLOADS, f"speed.{key}: incomplete workloads")
-            req(set(run["prefill"]) == {"512", "1024", "2048", "4096"}, f"speed.{key}: incomplete prefill")
-            req({"1", "4"} <= set(run["concurrency"]), f"speed.{key}: missing concurrency levels")
-            for c, sample in run["concurrency"].items():
-                req(set(sample) == {"aggregate", "ttft_ms"}, f"speed.{key}.concurrency.{c}: bad keys")
-                pos(sample["aggregate"], f"speed.{key}.concurrency.{c}.aggregate")
-                pos(sample["ttft_ms"], f"speed.{key}.concurrency.{c}.ttft_ms")
-            pos(run["prefix_ms"], f"speed.{key}.prefix_ms")
-            pos(run["prefix_gain"], f"speed.{key}.prefix_gain")
-        else:
-            check_source(run["source"], {"engine-report", "cli"}, f"speed.{key}")
-            req(fields - {"prefill"} == {"decode", "exact"} and run["exact"] is True, f"speed.{key}: bad muse fields")
-            req(set(run["decode"]) == {"coding"}, f"speed.{key}: decode must contain coding")
+        check_source(run["source"], {"sse"}, f"speed.{key}")
+        req(fields == {"decode", "prefill", "concurrency", "prefix_ms", "prefix_gain"},
+            f"speed.{key}: incomplete sse fields")
+        req(set(run["decode"]) == WORKLOADS, f"speed.{key}: incomplete workloads")
+        req(set(run["prefill"]) == {"512", "1024", "2048", "4096"}, f"speed.{key}: incomplete prefill")
+        req({"1", "4"} <= set(run["concurrency"]), f"speed.{key}: missing concurrency levels")
+        for c, sample in run["concurrency"].items():
+            req(set(sample) == {"aggregate", "ttft_ms"}, f"speed.{key}.concurrency.{c}: bad keys")
+            pos(sample["aggregate"], f"speed.{key}.concurrency.{c}.aggregate")
+            pos(sample["ttft_ms"], f"speed.{key}.concurrency.{c}.ttft_ms")
+        pos(run["prefix_ms"], f"speed.{key}.prefix_ms")
+        pos(run["prefix_gain"], f"speed.{key}.prefix_gain")
         for wk, rate in run["decode"].items():
             pos(rate, f"speed.{key}.decode.{wk}")
         for pl, pf in run.get("prefill", {}).items():
@@ -257,7 +249,7 @@ def validate():
         model, sparks, topo = PROFILES[key]
         req(run.get("model") == model and run.get("sparks") == sparks and run.get("topology") == topo,
             f"quality.{key}: hardware/model mismatch")
-        check_source(run["source"], {"engine-report", "eval"}, f"quality.{key}")
+        check_source(run["source"], {"eval"}, f"quality.{key}")
         check_artifact(run, key, "quality", f"quality.{key}")
         fields = set(run) - {"model", "sparks", "topology", "source"}
         req(fields <= {"scores", "exact_match_ar", "reference_scores", "index_v1"}, f"quality.{key}: unexpected keys")
@@ -378,8 +370,8 @@ def validate():
             req((prof, eff) not in seen_pe, f"variants.{slug}: duplicate (profile, reasoning_effort) {(prof, eff)}")
             seen_pe.add((prof, eff))
             for section in ("speed", "quality"):
-                if section in var and var[section].get("source", {}).get("artifact"):
-                    check_source(var[section]["source"], {"sse" if section == "speed" else "eval"}, f"variants.{slug}.{section}")
+                if section in var:
+                    check_source(var[section].get("source"), {"sse" if section == "speed" else "eval"}, f"variants.{slug}.{section}")
                     check_artifact(var[section], prof, section, f"variants.{slug}.{section}")
             if vst == "ready":
                 req("speed" in var and "quality" in var, f"variants.{slug}: ready variant requires speed and quality")

@@ -266,6 +266,26 @@ class TestArtifactClaims(unittest.TestCase):
         src["sha256"] = hashlib.sha256(raw).hexdigest()
         self.reject("quality.muse1: artifact mismatch exact_match_ar")
 
+    def test_missing_artifact(self):
+        self.data["speed"]["deep4-ring"]["source"].pop("artifact")
+        self.data["speed"]["deep4-ring"]["decode"]["code_python"] = 999.0
+        self.reject("speed.deep4-ring: source needs the artifact")
+
+    def test_missing_quality_artifact(self):
+        self.data["status"]["muse1"] = "tuning"
+        self.data["quality"]["muse1"]["source"].pop("artifact")
+        self.reject("quality.muse1: source needs the artifact")
+
+    def test_missing_variant_artifact(self):
+        speed = copy.deepcopy(self.data["speed"]["muse1"])
+        speed["source"].pop("artifact")
+        self.data["variants"] = {"muse1-low": {"profile": "muse1", "reasoning_effort": "low", "status": "tuning", "speed": speed}}
+        self.reject("variants.muse1-low.speed: source needs the artifact")
+
+    def test_uncheckable_source_kind(self):
+        self.data["speed"]["muse1"]["source"]["kind"] = "cli"
+        self.reject("speed.muse1: invalid kind cli")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -7,7 +7,7 @@ Every model recipe published on `enfuego.dev` is generated automatically from `b
 - `bench/results/v1.json`: Canonical machine-readable registry pulled by `fuego-site/tools/benchmarks.py --pull <SHA>`.
 - `bench/results/SCHEMA.md`: This specification.
 - `bench/results/validate.py`: Strict validator run before committing any benchmark update.
-- `bench/results/runs/<profile>/`: Sanitized, immutable raw run outputs (`speed.json`, `quality.json`, or `cli.log`) whose exact byte SHA-256 is recorded in `v1.json`.
+- `bench/results/runs/<profile>/`: Sanitized, immutable raw run outputs (`speed.json`, `eval.json`) whose exact byte SHA-256 is recorded in `v1.json`.
 
 ## Sanitization Rule
 

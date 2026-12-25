@@ -6,7 +6,7 @@ Follow [CONTRIBUTING.md](CONTRIBUTING.md). The internal Pad, Fleet, Orca and Mai
 
 ## Maintainer procedures
 
-These instructions apply to every coding agent in this repository. Open the matching routes in [.omp/AGENTS.md](.omp/AGENTS.md) before acting.
+These instructions apply to every coding agent working for the maintainer. Open the matching routes in [.omp/AGENTS.md](.omp/AGENTS.md) before acting.
 
 ## Project context
 
