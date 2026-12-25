@@ -111,7 +111,10 @@ def extract_choice(text: str, valid_letters: str) -> str:
         if m_exact:
             cand = m_exact.group(1)
         else:
-            m_paren = re.match(rf"^\(\s*([{valid_letters}])\s*\)", unwrapped)
+            m_paren = re.match(
+                rf"^\(\s*([{valid_letters}])\s*\)(?:$|[\.:](?:\s|$)|(?:\s|\\[,;: !]|\\q?quad)+(?!\s*(?:[=+*/^_<>]|-\s)))",
+                unwrapped,
+            )
             m_punct = re.match(rf"^([{valid_letters}])[\)\:\.](?:\s|\\|$)", unwrapped)
             m_word = re.match(rf"^(?:option|choice)\s+\(?([{valid_letters}])\)?(?:\b|$)", unwrapped, re.I)
             if m_paren:

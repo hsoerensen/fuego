@@ -20,6 +20,7 @@ class TestExtractChoice(unittest.TestCase):
     def test_boxed_letter_with_option_text(self):
         self.assertEqual(eval_broad.extract_choice(r"\[\boxed{(A)\ 4}\]", "ABCDEFGHIJ"), "A")
         self.assertEqual(eval_broad.extract_choice(r"\[\boxed{\text{(B) }0.19634}\]", "ABCDEFGHIJ"), "B")
+        self.assertEqual(eval_broad.extract_choice(r"\boxed{(C) -4.5}", "ABCDEFGHIJ"), "C")
         self.assertEqual(eval_broad.extract_choice(r"\boxed{C) 2.8108}", "ABCDEFGHIJ"), "C")
         self.assertEqual(eval_broad.extract_choice(r"\boxed{\text{Option G}}", "ABCDEFGHIJ"), "G")
         self.assertEqual(eval_broad.extract_choice(r"\boxed{Choice (F)}", "ABCDEFGHIJ"), "F")
@@ -31,6 +32,12 @@ class TestExtractChoice(unittest.TestCase):
     def test_rejects_math_expressions_and_english_words(self):
         self.assertEqual(eval_broad.extract_choice(r"\boxed{E = mc^2}", "ABCDEFGHIJ"), "")
         self.assertEqual(eval_broad.extract_choice(r"\boxed{A + B = 5}", "ABCDEFGHIJ"), "")
+        self.assertEqual(eval_broad.extract_choice(r"\boxed{(A)+B}", "ABCDEFGHIJ"), "")
+        self.assertEqual(eval_broad.extract_choice(r"\boxed{(B)^2}", "ABCDEFGHIJ"), "")
+        self.assertEqual(eval_broad.extract_choice(r"\boxed{(A) = 2}", "ABCDEFGHIJ"), "")
+        self.assertEqual(eval_broad.extract_choice(r"\boxed{(A) + B}", "ABCDEFGHIJ"), "")
+        self.assertEqual(eval_broad.extract_choice(r"\boxed{(A) - B}", "ABCDEFGHIJ"), "")
+        self.assertEqual(eval_broad.extract_choice(r"\boxed{(A)\times 2}", "ABCDEFGHIJ"), "")
         self.assertEqual(eval_broad.extract_choice(r"\boxed{\text{An apple}}", "ABCDEFGHIJ"), "")
         self.assertEqual(eval_broad.extract_choice(r"\boxed{D/2}", "ABCD"), "")
 
