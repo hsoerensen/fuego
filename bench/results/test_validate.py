@@ -3,6 +3,7 @@
 import copy
 import hashlib
 import json
+import shutil
 import sys
 import tempfile
 import unittest
@@ -155,6 +156,115 @@ class TestValidateGuards(unittest.TestCase):
                     validate.validate_cloud(cp)
             finally:
                 validate.ROOT = orig_root
+
+
+class TestArtifactClaims(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        shutil.copytree(validate.ROOT / "bench", self.root / "bench")
+        shutil.copytree(validate.ROOT / "scripts", self.root / "scripts")
+        self.original_root, self.original_report = validate.ROOT, validate.REPORT
+        validate.ROOT = self.root
+        validate.REPORT = self.root / "bench/results/v1.json"
+        self.addCleanup(self.restore)
+        self.data = json.loads(validate.REPORT.read_text())
+
+    def restore(self):
+        validate.ROOT, validate.REPORT = self.original_root, self.original_report
+
+    def reject(self, message):
+        validate.REPORT.write_text(json.dumps(self.data))
+        with self.assertRaisesRegex(ValueError, message):
+            validate.validate()
+
+    def test_decode(self):
+        self.data["speed"]["muse1"]["decode"]["code_python"] = 999.0
+        self.reject("speed.muse1: artifact mismatch decode")
+
+    def test_prefill(self):
+        self.data["speed"]["muse1"]["prefill"]["512"]["tps"] = 999.0
+        self.reject("speed.muse1: artifact mismatch prefill")
+
+    def test_concurrency(self):
+        self.data["speed"]["muse1"]["concurrency"]["1"]["aggregate"] = 999.0
+        self.reject("speed.muse1: artifact mismatch concurrency")
+
+    def test_prefix_ms(self):
+        self.data["speed"]["muse1"]["prefix_ms"] = 999.0
+        self.reject("speed.muse1: artifact mismatch prefix_ms")
+
+    def test_prefix_gain(self):
+        self.data["speed"]["muse1"]["prefix_gain"] = 999.0
+        self.reject("speed.muse1: artifact mismatch prefix_gain")
+
+    def test_scores(self):
+        self.data["quality"]["muse1"]["scores"]["gpqa"] = [60, 60]
+        self.reject("quality.muse1: artifact mismatch scores")
+
+    def test_revision(self):
+        for section in ("speed", "quality"):
+            self.data[section]["muse1"]["source"]["revision"] = "0" * 40
+        self.reject("speed.muse1: artifact mismatch engine_revision")
+
+    def test_profile(self):
+        for section in ("speed", "quality"):
+            src = self.data[section]["muse1"]["source"]
+            other = self.data[section]["muse4"]["source"]
+            src.update(artifact=other["artifact"], sha256=other["sha256"])
+        self.reject("speed.muse1: artifact mismatch topology")
+
+    def mutate_artifact(self, section, field, value):
+        src = self.data[section]["muse1"]["source"]
+        path = self.root / src["artifact"]
+        artifact = json.loads(path.read_text())
+        artifact[field] = value
+        raw = json.dumps(artifact).encode()
+        path.write_bytes(raw)
+        src["sha256"] = hashlib.sha256(raw).hexdigest()
+
+    def test_model(self):
+        self.mutate_artifact("quality", "model", "another-model")
+        self.reject("quality.muse1: artifact mismatch model")
+
+    def test_topology(self):
+        self.mutate_artifact("quality", "topology", "switch")
+        self.reject("quality.muse1: artifact mismatch topology")
+
+    def test_mode(self):
+        self.mutate_artifact("quality", "mode", "tp4-dflash2")
+        self.reject("quality.muse1: artifact mismatch mode")
+
+    def test_eval_revision(self):
+        self.mutate_artifact("quality", "engine_revision", "0" * 40)
+        self.reject("quality.muse1: artifact mismatch engine_revision")
+
+    def test_artifact_protocol(self):
+        self.mutate_artifact("quality", "protocol_sha256", "0" * 64)
+        self.reject("quality.muse1: artifact mismatch protocol_sha256")
+
+    def test_index(self):
+        self.data["quality"]["muse1"]["index_v1"]["weights_revision"] = "0" * 40
+        self.reject("quality.muse1: artifact mismatch index_v1")
+
+    def test_index_quantization(self):
+        self.data["quality"]["muse1"]["index_v1"]["quantization"] = "other"
+        self.reject("quality.muse1: artifact mismatch index_v1")
+
+    def test_index_protocol(self):
+        self.data["quality"]["muse1"]["index_v1"]["protocol_sha256"] = "0" * 64
+        self.reject("quality.muse1: artifact mismatch index_v1")
+
+    def test_exact_match(self):
+        src = self.data["quality"]["muse1"]["source"]
+        path = self.root / src["artifact"]
+        artifact = json.loads(path.read_text())
+        artifact["exact_match_ar"] = False
+        raw = json.dumps(artifact).encode()
+        path.write_bytes(raw)
+        src["sha256"] = hashlib.sha256(raw).hexdigest()
+        self.reject("quality.muse1: artifact mismatch exact_match_ar")
 
 
 if __name__ == "__main__":

@@ -102,6 +102,53 @@ def check_source(src, kinds, ctx):
         req(digest == src["sha256"], f"{ctx}: artifact sha256 mismatch ({digest} != {src['sha256']})")
 
 
+def check_artifact(run, key, section, ctx):
+    src = run["source"]
+    if not src.get("artifact"):
+        return
+    art = json.loads((ROOT / src["artifact"]).read_text(encoding="utf-8"))
+    model, sparks, topology = PROFILES[key]
+    expected_model = {"muse": "muse-glimmer-1.5-30b-nvfp4", "deep": "deepseek-v4.1-flash"}[model]
+    mode = f"tp{sparks}-dflash2" if model == "muse" else f"ds1214-tp4-{topology}-dspark"
+
+    def match(field, actual, expected):
+        req(actual == expected, f"{ctx}: artifact mismatch {field}")
+
+    for obj in (art, art.get("context_sweep", {})):
+        for field, expected in (("model", expected_model), ("topology", topology),
+                                ("setup", key), ("engine_revision", src.get("revision"))):
+            if field in obj:
+                match(field, obj[field], expected)
+    if section == "speed":
+        for sample in art["workloads"].values():
+            match("mode", sample["timings"]["mode"], mode)
+        values = {
+            "decode": {k: v["decode_tps"] for k, v in art["workloads"].items()},
+            "prefill": {k: {"tokens": v["prompt_tokens"], "tps": v["prefill_tps"]} for k, v in art["prefill"].items()},
+            "concurrency": {k: {"aggregate": v["agg_tps"], "ttft_ms": v["avg_ttft_ms"]} for k, v in art["concurrency"].items()},
+            "prefix_ms": art["prefix_cache"]["turn2_ttft_ms"],
+            "prefix_gain": art["prefix_cache"]["speedup_x"],
+        }
+    else:
+        match("mode", art["mode"], mode)
+        scores = dict(art.get("scores", {}))
+        for suite, field in (("gsm8k", "gsm8k_correct"), ("humaneval", "humaneval_pass")):
+            if field in art or suite + "_total" in art:
+                value = [art[field], art[suite + "_total"]]
+                if suite in scores:
+                    match("scores", scores[suite], value)
+                if value[1]:
+                    scores[suite] = value
+        if "protocol_sha256" in art and "index_v1" in run:
+            match("protocol_sha256", art["protocol_sha256"], run["index_v1"]["protocol_sha256"])
+        values = {"scores": scores}
+        for field in ("exact_match_ar", "index_v1"):
+            if field in art or field in run:
+                values[field] = art.get(field)
+    for field, value in values.items():
+        match(field, run.get(field), value)
+
+
 def check_score_map(scores, ctx, allow_pct=False):
     req(isinstance(scores, dict) and len(scores) > 0, f"{ctx}: scores must be non-empty object")
     req(set(scores) <= SUITES, f"{ctx}: unknown suites {set(scores) - SUITES}")
@@ -175,6 +222,7 @@ def validate():
             req(pl in {"512", "1024", "2048", "4096"} and set(pf) == {"tokens", "tps"}, f"speed.{key}.prefill.{pl}")
             pos_int(pf["tokens"], f"speed.{key}.prefill.{pl}.tokens")
             pos(pf["tps"], f"speed.{key}.prefill.{pl}.tps")
+        check_artifact(run, key, "speed", f"speed.{key}")
         art_rel = run.get("source", {}).get("artifact")
         if art_rel:
             art_data = json.loads((ROOT / art_rel).read_text(encoding="utf-8"))
@@ -210,6 +258,7 @@ def validate():
         req(run.get("model") == model and run.get("sparks") == sparks and run.get("topology") == topo,
             f"quality.{key}: hardware/model mismatch")
         check_source(run["source"], {"engine-report", "eval"}, f"quality.{key}")
+        check_artifact(run, key, "quality", f"quality.{key}")
         fields = set(run) - {"model", "sparks", "topology", "source"}
         req(fields <= {"scores", "exact_match_ar", "reference_scores", "index_v1"}, f"quality.{key}: unexpected keys")
         req("scores" in run, f"quality.{key}: missing scores")
@@ -328,6 +377,10 @@ def validate():
             req(vst in STATUSES, f"variants.{slug}: invalid status {vst}")
             req((prof, eff) not in seen_pe, f"variants.{slug}: duplicate (profile, reasoning_effort) {(prof, eff)}")
             seen_pe.add((prof, eff))
+            for section in ("speed", "quality"):
+                if section in var and var[section].get("source", {}).get("artifact"):
+                    check_source(var[section]["source"], {"sse" if section == "speed" else "eval"}, f"variants.{slug}.{section}")
+                    check_artifact(var[section], prof, section, f"variants.{slug}.{section}")
             if vst == "ready":
                 req("speed" in var and "quality" in var, f"variants.{slug}: ready variant requires speed and quality")
                 expected_proto = pinned_protocol_sha_for_effort(eff)
