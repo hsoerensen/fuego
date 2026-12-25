@@ -1,32 +1,53 @@
 {
-  "label": "deep4-switch-v134-fire-v1",
+  "label": "deep4-switch-v11-off",
   "model": "deepseek-v4.1-flash",
   "mode": "ds1214-tp4-switch-dspark",
+  "reasoning_effort": "none",
   "scores": {
     "gpqa": [
-      28,
+      42,
       60
     ],
     "mmlu_pro": [
-      37,
+      41,
       60
     ],
     "ifeval": [
-      47,
+      54,
       60
     ],
     "livecodebench": [
-      17,
+      27,
       60
     ],
     "gsm8k": [
-      40,
+      39,
       40
     ],
     "humaneval": [
-      17,
+      19,
       20
     ]
+  },
+  "truncated_count": {
+    "gpqa": 5,
+    "mmlu_pro": 3,
+    "ifeval": 3,
+    "livecodebench": 26
+  },
+  "reasoning_usage": {
+    "requests": 240,
+    "reported": 240,
+    "nonzero": 0,
+    "total_tokens": 0,
+    "max_tokens": 0
+  },
+  "token_usage": {
+    "requests": 240,
+    "reported": 240,
+    "input_tokens": 57793,
+    "output_tokens": 249683,
+    "max_input_tokens": 1215
   },
   "task_ids_sha256": {
     "gpqa": "d572f7b362f38d327facbfc450323d7d5c0dde9d7f35338bb6929e8330cac611",
@@ -34,25 +55,18 @@
     "ifeval": "46c84837737bdd42ffb8de169f464dff8e5a1e9db10e1899430a1709eeabd613",
     "livecodebench": "3dad33ce830fb3944414d6bb65c09feaf54632002760db05a06e0776153ac651"
   },
+  "protocol_sha256": "cc9888bae8656d05a7fb06edb7f6562ee1ac6b213b2cb4d4cf789545545e11fc",
   "topology": "switch",
-  "gsm8k_correct": 40,
+  "gsm8k_correct": 39,
   "gsm8k_total": 40,
-  "humaneval_pass": 17,
+  "humaneval_pass": 19,
   "humaneval_total": 20,
   "exact_match_ar": true,
   "parity_matched": 5,
   "parity_total": 5,
   "index_v1": {
-    "protocol_sha256": "4348240469357cc5c931d14f881af06a4b3e6640c7cce7c7f09063c836c34ff0",
+    "protocol_sha256": "cc9888bae8656d05a7fb06edb7f6562ee1ac6b213b2cb4d4cf789545545e11fc",
     "weights_revision": "1589ebaad349c28fa53ee02584ff0b48c1728522",
     "quantization": "FP8+MXFP4"
-  },
-  "reasoning_effort": "none",
-  "reasoning_usage": {
-    "requests": 240,
-    "reported": 240,
-    "nonzero": 0,
-    "total_tokens": 0,
-    "max_tokens": 0
   }
 }
