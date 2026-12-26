@@ -57,14 +57,16 @@ CRIT_PROMPT = "Write a clean Python function `def is_prime(n: int) -> bool:` usi
 
 
 def run_ab_c4(url: str, scheduler: str, max_tokens: int):
+    # The server serves higher priorities first in FIFO mode too, so the baseline sends equal ones.
+    bg, crit = ("normal", "normal") if scheduler == "fifo" else ("low", "critical")
     t_all = time.perf_counter()
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
         futs = []
         # 3 background tasks arrive at t=0
         for i in range(3):
-            futs.append(("bg", ex.submit(post_chat, url, BG_PROMPTS[i], max_tokens, "low", scheduler, 0.0)))
+            futs.append(("bg", ex.submit(post_chat, url, BG_PROMPTS[i], max_tokens, bg, scheduler, 0.0)))
         # 1 critical-path interactive agent arrives 0.15s later (while background jobs are already running!)
-        futs.append(("crit", ex.submit(post_chat, url, CRIT_PROMPT, max_tokens, "critical", scheduler, 0.15)))
+        futs.append(("crit", ex.submit(post_chat, url, CRIT_PROMPT, max_tokens, crit, scheduler, 0.15)))
         results = [(tag, f.result()) for tag, f in futs]
     wall_all = time.perf_counter() - t_all
     total_toks = sum(r["tokens"] for _, r in results)
