@@ -4,6 +4,6 @@ fn main() {
     if std::env::var("FUEGO_SKIP_CUDA").as_deref() == Ok("1") {
         println!("cargo:rustc-cfg=no_cuda");
     }
-    let srcs = ["csrc/drama3_kernels.cu"];
+    let srcs = ["csrc/drama3_kernels.cu", "csrc/drama3_once.cu"];
     fuego_cuda_build::build("fuego_drama3_cu", &srcs);
 }

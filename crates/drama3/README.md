@@ -2,7 +2,7 @@
 
 An experimental native engine for the Fish Audio Drama 3 speech model: text and the codes of voice clips in, audio codes out. The codec, which turns clips into codes and codes into sound, is not here yet. We use it for testing and evaluation. Where comments say "the reference", they mean the implementation we compare it with: SGLang-Omni with the published weights.
 
-**Known and open:** the last frames of some takes differ from SGLang-Omni's, and the cause is not known yet. One known difference is the order of norm and rounding. No quality score has passed, and any statement about speed is provisional.
+**Known and open:** the last frames of some takes differ from SGLang-Omni's, and the cause is not known yet. One known difference is the order of norm and rounding. A fault is repaired: for some weights cuBLASLt 13.1.1 rounds several times within one product when it writes BF16 and a part of the prompt has 16 to 96 rows. Such products are now rounded once (`src/once.rs`). Earlier takes and measurements can have this fault, if a part of their prompt had such a length. It is not shown that it causes the difference. No quality score has passed, and any statement about speed is provisional.
 
 It is opt-in. A plain `cargo build` of Fuego compiles nothing of it, and no other crate depends on it.
 
@@ -36,7 +36,7 @@ cargo test --locked -p fuego-drama3
 cargo test --locked -p fuego-drama3 -- --ignored   # tests that need the GPU
 ```
 
-Plain `cargo test`, and so CI, leaves out the tests that need the GPU. A change to this crate needs the `--ignored` run in its proof. There is one such test, of the sampler; no test here checks the calculation of the model.
+Plain `cargo test`, and so CI, leaves out the tests that need the GPU. A change to this crate needs the `--ignored` run in its proof. With another cuBLASLt than 13.1.1 `the_library_rounds_between_at_known_shapes_only` fails and names the version: the engine still rounds once, but prompts may get other bytes. These tests cover the sampler and the rounding of prompt products; no test here checks the calculation of the model.
 
 Without CUDA, for Rust types and pure logic only:
 

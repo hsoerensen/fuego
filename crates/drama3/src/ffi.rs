@@ -53,4 +53,9 @@ extern "C" {
         logits: *const f32, params: *const c_void, d_step: *const i32, window: *const i32, mass: *mut c_void, frame: *mut i32, top2: *mut f32, fault: *mut i32,
         col: i32, eos: i32, sem_begin: i32, stream: CudaStream,
     ) -> i32;
+    // Products that are rounded once (drama3_once.cu).
+    #[cfg(test)]
+    pub fn cublasLtGetVersion() -> usize;
+    pub fn fuego_d3_rounds_between(m: i32, k: i32, t: i32) -> i32;
+    pub fn fuego_launch_d3_round(x: *const f32, y: *mut c_void, n: i32, stream: CudaStream);
 }

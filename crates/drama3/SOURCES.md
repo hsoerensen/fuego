@@ -23,6 +23,7 @@ Our Rust and CUDA code is written anew; the operations, constants and their orde
 | SGLang, files adapted from [vLLM](https://github.com/vllm-project/vllm), in `python/sglang/srt/`: `models/qwen2_moe.py`, `models/qwen3_moe.py`; `layers/rotary_embedding/`; `layers/moe/fused_moe_triton/layer.py`, `layers/moe/moe_runner/triton_utils/fused_moe.py` | same | Apache-2.0, both projects | same |
 | SGLang, files adapted from [flash-linear-attention](https://github.com/fla-org/flash-linear-attention), in `python/sglang/kernels/ops/attention/fla/`: `layernorm_gated.py`, `fused_recurrent.py` (in part from vLLM), `chunk.py` | same | Apache-2.0; flash-linear-attention is MIT on its main branch | same |
 | SGLang, files adapted from [causal-conv1d](https://github.com/Dao-AILab/causal-conv1d), in `python/sglang/kernels/`: `ops/mamba/causal_conv1d_triton.py` (also from vLLM), `jit/csrc/mamba/causal_conv1d.cuh` (its first lines) | same | Apache-2.0; causal-conv1d is BSD-3-Clause on its main branch | same |
+| SGLang, `python/sglang/srt/layers/quantization/unquant.py` | `168f85b3a1d85935da845cef2dd7fdd777329db1`, version 1.0.0 | Apache-2.0 | Which kernel multiplies BF16 weights there; read only to compare. No code taken over |
 
 ## Facts read from the model files
 
