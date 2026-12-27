@@ -1,0 +1,69 @@
+# Drama 3 (`fuego-drama3`)
+
+An experimental native engine for the Fish Audio Drama 3 speech model: text and the codes of voice clips in, audio codes out. The codec, which turns clips into codes and codes into sound, is not here yet. We use it for testing and evaluation. Where comments say "the reference", they mean the implementation we compare it with: SGLang-Omni with the published weights.
+
+**Known and open:** the last frames of some takes differ from SGLang-Omni's, and the cause is not known yet. One known difference is the order of norm and rounding. No quality score has passed, and any statement about speed is provisional.
+
+It is opt-in. A plain `cargo build` of Fuego compiles nothing of it, and no other crate depends on it.
+
+Run it with nothing else on the GPU, no Fuego server either: separate programs cannot agree on the shared memory of a Spark. The weights alone take about 40 GB of it.
+
+`SOURCES.md` lists what the code was made from and the licenses.
+
+Maintainer: GitHub user [hsoerensen](https://github.com/hsoerensen).
+
+## Weights
+
+Weights are not included. They have their own license, the Fish Audio Community License; read it before you download or use them. The license of this repository applies to the code only.
+
+Model directory: `config.json`, `tokenizer.json`, `model.safetensors.index.json` and the 15 safetensors files of [`fishaudio/drama-3`](https://huggingface.co/fishaudio/drama-3) at revision `9718202c34c295af2c12a665b715f2669797a2c3`.
+
+The program uses local files only and never downloads any. `src/files.rs` lists name, size and SHA-256 of each. Before it loads any weights, it reads the files once and refuses a missing, cut short or changed one, and any weights file that is not in the list, with the file name, what was expected and the revision. Do not change the directory while the program starts: the weights are opened again after the check. Another revision of the model needs a new list and a new comparison with the reference.
+
+`fuego-bundle`, the loader for several models, could replace this check later. For this model it would have to take:
+
+- many weight files, and tensors that are changed in memory before they go to the GPU;
+- a `tokenizer.json` of 21 MB, handed to the program as checked: a bundle holds at most 1 MiB of configuration;
+- links to the files, as the Hugging Face cache makes them: a bundle refuses links, this check follows them and hashes the content.
+
+## Build and test
+
+On a DGX Spark with CUDA, from the repository root:
+
+```bash
+cargo build --release --locked -p fuego-drama3
+cargo test --locked -p fuego-drama3
+cargo test --locked -p fuego-drama3 -- --ignored   # tests that need the GPU
+```
+
+Plain `cargo test`, and so CI, leaves out the tests that need the GPU. A change to this crate needs the `--ignored` run in its proof. There is one such test, of the sampler; no test here checks the calculation of the model.
+
+Without CUDA, for Rust types and pure logic only:
+
+```bash
+FUEGO_SKIP_CUDA=1 RUSTFLAGS="-C link-arg=-Wl,--unresolved-symbols=ignore-all" cargo test --locked -p fuego-drama3
+```
+
+## Commands
+
+`drama3` reads a request (JSON) and writes the codes:
+
+```bash
+target/release/fuego-drama3 drama3 --model-dir MODEL_DIR --request request.json --out line.json
+```
+
+A request, with paths relative to its own file:
+
+```json
+{
+  "text": "<|speaker:0|> Good evening.",
+  "references": [{"text": "<|speaker:0|> The words of the clip.", "codes": "voice.json"}],
+  "seed": 7
+}
+```
+
+`codes` names a JSON file with ten lists of codes, one entry per frame, or a file from `drama3`. Optional fields: `temperature`, `top_p`, `top_k`, `greedy`, `max_new_frames`. `earlier_takes`, written like `references`, holds lines spoken before this one, oldest first: the model hears the text and the codes of each as earlier turns of the conversation, then speaks `text`. `--max-seq` sets the context of `drama3` (default 16384).
+
+The file `drama3` writes records the request, the prompt rows the engine used, the settings and the result: frames, codes, and `finish_reason`, which is `stop` when the model chose the end token and `length` at the frame limit. It also names the version and commit of the program, the model revision its files were checked against, and the hash of every codes file it read. `made` is `redone` when `earlier_takes` holds one of exactly the same text, otherwise `alone`. The record does not identify the program file or the clips; hash those yourself to compare takes. A frame limit above 2048, or one that does not fit the context, is refused. Commands that write one output remove an earlier one at that path before they load anything, so a run that fails later leaves none behind. `drama3` and `drama3-prompt` read the request first, because it names other inputs, and leave everything as it is if they cannot. An output path that is also an input, a file of the model included, is refused.
+
+`drama3-prompt`, `drama3-parity` and `drama3-bench` are for development; `src/commands.rs` describes their inputs.
