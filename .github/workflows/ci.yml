@@ -59,7 +59,7 @@ jobs:
           RUSTFLAGS: "-C link-arg=-Wl,--unresolved-symbols=ignore-all"
         run: |
           echo "Pure logic only: tests must not call CUDA; this does not build or run GPU code or replace Spark proof."
-          cargo test --locked -p fuego -p fuego-model
+          cargo test --locked -p fuego -p fuego-model -p fuego-drama3
 
       - name: Validate benchmark registries and artifact checksums
         run: |

@@ -35,7 +35,7 @@ With the Linux prerequisites above, the public CI commands check workspace types
 ```bash
 FUEGO_SKIP_CUDA=1 cargo check --locked --workspace
 FUEGO_SKIP_CUDA=1 RUSTFLAGS="-C link-arg=-Wl,--unresolved-symbols=ignore-all" \
-  cargo test --locked -p fuego -p fuego-model
+  cargo test --locked -p fuego -p fuego-model -p fuego-drama3
 ```
 
 The test linker flag allows unresolved CUDA symbols. These commands do not build or run GPU code, and do not replace Spark proof. Do not use the flag for an engine build or call CUDA from these tests.
@@ -43,7 +43,7 @@ The test linker flag allows unresolved CUDA symbols. These commands do not build
 On a DGX Spark, leave `FUEGO_SKIP_CUDA` and the test linker flag unset for the CUDA build and tests:
 
 ```bash
-cargo test -p fuego -p fuego-model
+cargo test -p fuego -p fuego-model -p fuego-drama3
 cargo build --release -p fuego
 ```
 

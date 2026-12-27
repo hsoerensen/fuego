@@ -241,5 +241,6 @@ The live contract suite checks `/health` and `/v1/models` capabilities, thinking
 - `crates/spec`: UniVer lossless tree verifier and SpecSched scheduler (`fuego-spec`)
 - `crates/model`: Safetensors loader, model runners, KV cache, and drafters (`fuego-model`)
 - `crates/engine`: `fuego` CLI, multi-rank TP coordinator, and OpenAI HTTP/SSE server (`fuego`)
+- `crates/drama3`: Drama 3 speech model, opt-in: a plain `cargo build` compiles nothing of it ([README](crates/drama3/README.md)) (`fuego-drama3`)
 - `bench/`: Context sweeps, concurrency sweeps, live HTTP/SSE contract tests, and checksummed `bench/results/`
 - `scripts/`: FIRE Score v1 and diagnostic evaluation harnesses
