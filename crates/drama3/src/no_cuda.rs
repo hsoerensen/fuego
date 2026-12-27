@@ -30,5 +30,13 @@ missing! {
     fuego_launch_d3_sample
 }
 
+// drama3_codec.cu and drama3_encoder.cu
+missing! {
+    fuego_codec_open fuego_codec_close fuego_codec_gemm fuego_codec_conv fuego_codec_tail fuego_codec_to_half
+    fuego_codec_to_float fuego_codec_embed fuego_codec_add_bias fuego_codec_gelu fuego_codec_silu_mul
+    fuego_codec_scaled_add fuego_codec_depthwise fuego_codec_rope fuego_codec_norm fuego_codec_attention
+    fuego_codec_carry fuego_codec_quantize
+}
+
 // drama3_once.cu
 missing! { cublasLtGetVersion fuego_d3_rounds_between fuego_launch_d3_round }

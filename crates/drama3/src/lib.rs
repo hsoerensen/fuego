@@ -1,6 +1,7 @@
 //! Fish Audio Drama 3: a 40-layer routed-expert backbone that emits one main token per audio
 //! frame, and a 13-layer tower that turns it into the ten codes of that frame.
 
+pub mod codec;
 mod config;
 mod engine;
 mod ffi;
@@ -13,6 +14,7 @@ mod prompt;
 pub mod record;
 mod sampling;
 
+pub use codec::Codec;
 pub use config::Drama3Config;
 pub use engine::{Drama3Runner, RowCheck, Sampled, Snapshot};
 pub use prompt::{build_prompt, Prompt, SpokenPart};

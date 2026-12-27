@@ -1,4 +1,4 @@
-//! What a take was made from, for the file `drama3` writes.
+//! What a take and its sound were made from, for the files beside them.
 
 use crate::files::{MODEL, REVISION};
 use crate::{
@@ -7,8 +7,6 @@ use crate::{
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::path::Path;
-
-const SAMPLE_RATE: u32 = 44_100;
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -97,7 +95,7 @@ impl Take<'_> {
             "seed": p.seed, "greedy": greedy, "temperature": p.temperature, "top_p": p.top_p,
             "top_k": (p.top_k != i32::MAX).then_some(p.top_k), "code_top_k": p.top_k.min(CODE_TOP_K),
             "repeat_rule": (!greedy).then(|| json!({"window": RAS_WINDOW, "temperature": RAS_TEMPERATURE, "top_p": RAS_TOP_P, "top_k": RAS_TOP_K})),
-            "frame_limit": self.frame_limit, "max_seq": self.max_seq, "sample_rate": SAMPLE_RATE,
+            "frame_limit": self.frame_limit, "max_seq": self.max_seq, "sample_rate": crate::codec::SAMPLE_RATE,
             "voice_state": match self.voice_state { VoiceState::Fresh => "fresh" },
             "finish_reason": if self.ended { "stop" } else { "length" },
             "prompt": self.prompt.rows, "frames": self.frames, "codes": codebooks(self.frames),
