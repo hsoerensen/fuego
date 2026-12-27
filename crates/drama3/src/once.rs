@@ -15,15 +15,25 @@ const ROWS: usize = 128;
 const OUTPUTS: usize = 9216;
 
 /// The runner has no other way to a BF16 product of several rows, so the test here takes the way of the engine.
-pub(crate) struct Products { wide: DeviceBuf, stream: CudaStream }
+pub(crate) struct Products {
+    wide: DeviceBuf,
+    stream: CudaStream,
+    /// See `Drama3Runner::join_prompts`.
+    pub joined: bool,
+}
 
 impl Products {
     pub fn new(stream: CudaStream) -> Self {
-        Self { wide: DeviceBuf::alloc(ROWS * OUTPUTS * 4), stream }
+        Self { wide: DeviceBuf::alloc(ROWS * OUTPUTS * 4), stream, joined: false }
     }
 
     /// y [t, m] = x [t, k] w [m, k]^T
     pub fn linear(&self, w: &DeviceBuf, x: *const c_void, y: *mut c_void, m: usize, k: usize, t: usize) {
+        if self.joined && t > 1 {
+            let rc = unsafe { fuego_d3_join_product(w.ptr, x, y, m as i32, k as i32, t as i32, self.stream) };
+            assert_eq!(rc, 0, "the joined product {m} x {k} of {t} rows did not start");
+            return;
+        }
         assert!(m <= OUTPUTS);
         // Fewer rows do not go through the library.
         if t < 16 || unsafe { fuego_d3_rounds_between(m as i32, k as i32, t as i32) } == 0 {

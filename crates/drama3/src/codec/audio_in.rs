@@ -143,11 +143,16 @@ pub fn read_wav(bytes: &[u8]) -> Result<Clip, String> {
 }
 
 impl Clip {
+    /// The mean of the channels, as SGLang-Omni takes it too.
+    pub(super) fn mono(&self) -> Vec<f32> {
+        let scale = 1.0 / self.channels as f32;
+        self.samples.chunks_exact(self.channels).map(|f| f.iter().map(|s| s * scale).sum()).collect()
+    }
+
     /// The mean of the channels at `SAMPLE_RATE`, limited to [-1, 1] after resampling as in the
     /// reference. Loudness and silence are left as they are, also as in the reference.
     pub fn to_mono_44k(&self) -> Vec<f32> {
-        let scale = 1.0 / self.channels as f32;
-        let mono: Vec<f32> = self.samples.chunks_exact(self.channels).map(|f| f.iter().map(|s| s * scale).sum()).collect();
+        let mono = self.mono();
         let mut out = if self.rate == SAMPLE_RATE { mono } else { resample(&mono, self.rate, SAMPLE_RATE) };
         out.iter_mut().for_each(|s| *s = s.clamp(-1.0, 1.0));
         out

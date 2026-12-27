@@ -3,16 +3,16 @@
 use fuego_drama3::{
     build_prompt, Drama3Config, Drama3Runner, Frame, Prompt, SamplerParams, Sampled, SpokenPart, CODEBOOK_SIZE, NUM_CODEBOOKS,
 };
-use fuego_drama3::codec::{read_wav, wav_pcm16, Clip, Codec, FRAME_SAMPLES, MAX_CLIP_BYTES, MAX_FRAMES, SAMPLE_RATE, SHA256, SOURCE_SHA256};
+use fuego_drama3::codec::{read_wav, wav_pcm16, Clip, ClipEncoder, ClipMode, ClipSamples, Codec, StreamState, FRAME_SAMPLES, MAX_CLIP_BYTES, MAX_FRAMES, SAMPLE_RATE};
 use fuego_drama3::files::read_model_file;
-use fuego_drama3::record::{engine, sha256, Heard, Made, Take, VoiceState};
+use fuego_drama3::record::{sha256, sound_record, Heard, Made, Take, VoiceState};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use tokenizers::Tokenizer;
 
-const MAX_NEW_FRAMES: usize = 2048;
+pub const MAX_NEW_FRAMES: usize = 2048;
 /// Both sides add the same exact products in FP32, in a different order.
 const MAX_PRODUCT_DIFFERENCE: f64 = 1e-5;
 /// A block rounds to BF16 (up to 3.9e-3 per value), so the order of a sum can flip a last bit. Every
@@ -30,7 +30,7 @@ struct SpokenFile {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Request {
+pub(crate) struct Request {
     text: String,
     #[serde(default)]
     references: Vec<SpokenFile>,
@@ -47,7 +47,7 @@ struct Request {
 }
 
 impl Request {
-    fn sampler(&self) -> SamplerParams {
+    pub(crate) fn sampler(&self) -> SamplerParams {
         let d = SamplerParams::with_seed(self.seed);
         SamplerParams {
             seed: self.seed,
@@ -59,7 +59,7 @@ impl Request {
     }
 
     /// The prompt, and what its references and its earlier takes were read from.
-    fn prompt(&self, base: &Path, cfg: &Drama3Config, tokenizer: &Tokenizer) -> Result<(Prompt, Vec<Heard>, Vec<Heard>), String> {
+    pub(crate) fn prompt(&self, base: &Path, cfg: &Drama3Config, tokenizer: &Tokenizer) -> Result<(Prompt, Vec<Heard>, Vec<Heard>), String> {
         let (references, clips) = read_spoken(base, &self.references)?;
         let (earlier_takes, takes) = read_spoken(base, &self.earlier_takes)?;
         let prompt = build_prompt(&self.text, &references, &earlier_takes, cfg.semantic_begin, &|s| {
@@ -82,23 +82,23 @@ fn read_spoken(base: &Path, parts: &[SpokenFile]) -> Result<(Vec<SpokenPart>, Ve
         }
         let codes = serde_json::from_value(value).map_err(|e| fail(format!("no lists of codes: {e}")))?;
         spoken.push(SpokenPart { transcript: p.text.clone(), codes });
-        heard.push(Heard { text: p.text.clone(), codes: p.codes.clone(), sha256: sha256(&bytes) });
+        heard.push(Heard { text: p.text.clone(), codes: Some(p.codes.clone()), sha256: sha256(&bytes) });
     }
     Ok((spoken, heard))
 }
 
-fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, String> {
+pub(crate) fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
     serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     std::fs::write(path, bytes).map_err(|e| format!("write {}: {e}", path.display()))
 }
 
 /// Removes an earlier output before the work begins, so that nobody takes it for the new one. An input
 /// that is a directory stands for every file in it.
-fn clear_output(out: &Path, inputs: &[impl AsRef<Path>]) -> Result<(), String> {
+pub(crate) fn clear_output(out: &Path, inputs: &[impl AsRef<Path>]) -> Result<(), String> {
     let Ok(real) = out.canonicalize() else { return Ok(()) };
     let folder = out.parent().map(|p| if p.as_os_str().is_empty() { Path::new(".") } else { p }).and_then(|p| p.canonicalize().ok());
     if inputs.iter().filter_map(|p| p.as_ref().canonicalize().ok()).any(|p| p == real || p.is_dir() && Some(&p) == folder.as_ref()) {
@@ -111,27 +111,27 @@ fn clear_output(out: &Path, inputs: &[impl AsRef<Path>]) -> Result<(), String> {
 }
 
 /// What a command reads for a list of requests: the model directory, the request file and the codes files it names.
-fn inputs_of(model_dir: &str, request: &str, requests: &[Request]) -> Vec<PathBuf> {
+pub(crate) fn inputs_of(model_dir: &str, request: &str, requests: &[Request]) -> Vec<PathBuf> {
     let codes = requests.iter().flat_map(|r| r.references.iter().chain(&r.earlier_takes)).map(|p| base_of(request).join(&p.codes));
     [model_dir, request].map(PathBuf::from).into_iter().chain(codes).collect()
 }
 
-fn load_tokenizer(model_dir: &str) -> Result<Tokenizer, String> {
+pub(crate) fn load_tokenizer(model_dir: &str) -> Result<Tokenizer, String> {
     Tokenizer::from_bytes(read_model_file(model_dir, "tokenizer.json")?).map_err(|e| format!("tokenizer.json: {e}"))
 }
 
-fn base_of(path: &str) -> &Path {
+pub(crate) fn base_of(path: &str) -> &Path {
     Path::new(path).parent().unwrap_or(Path::new("."))
 }
 
 /// Frames a request may generate. An explicit limit that does not fit is an error, not a cut.
-fn frame_limit(requested: Option<usize>, prompt_rows: usize, max_seq: usize) -> Result<usize, String> {
+pub(crate) fn frame_limit(requested: Option<usize>, prompt_rows: usize, max_seq: usize) -> Result<usize, String> {
     let room = max_seq.saturating_sub(prompt_rows);
     match requested {
-        _ if room == 0 => Err(format!("a prompt of {prompt_rows} rows leaves no room for frames; --max-seq is {max_seq}")),
+        _ if room == 0 => Err(format!("a prompt of {prompt_rows} rows leaves no room for frames; the context is {max_seq}")),
         None => Ok(room.min(MAX_NEW_FRAMES)),
-        Some(n) if n == 0 || n > MAX_NEW_FRAMES => Err(format!("max_new_frames must be 1 to {MAX_NEW_FRAMES}; got {n}")),
-        Some(n) if n > room => Err(format!("{prompt_rows} prompt rows and {n} new frames do not fit --max-seq {max_seq}")),
+        Some(n) if n == 0 || n > MAX_NEW_FRAMES => Err(format!("the limit must be 1 to {MAX_NEW_FRAMES} new frames; got {n}")),
+        Some(n) if n > room => Err(format!("{prompt_rows} prompt rows and {n} new frames do not fit the context of {max_seq}")),
         Some(n) => Ok(n),
     }
 }
@@ -145,7 +145,7 @@ fn dumped_prompt(dir: &Path, eos: i32) -> Result<Prompt, String> {
 }
 
 /// Draws and appends frames until end of speech or `limit`.
-fn generate(runner: &mut Drama3Runner, params: &SamplerParams, limit: usize) -> Result<(Vec<Frame>, bool), String> {
+pub(crate) fn generate(runner: &mut Drama3Runner, params: &SamplerParams, limit: usize) -> Result<(Vec<Frame>, bool), String> {
     let mut frames = Vec::with_capacity(limit);
     while frames.len() < limit {
         let frame = runner.sample(params, frames.len() as u32, None)?.frame;
@@ -178,8 +178,8 @@ pub fn run(model_dir: &str, request: &str, out: &str, max_seq: usize) -> Result<
     let decode_s = t.elapsed().as_secs_f64();
     let finish = if ended { "stop" } else { "length" };
     let take = Take {
-        text: &r.text, references: &references, earlier_takes: &earlier_takes, prompt: &prompt, params: &params, frame_limit: limit, max_seq,
-        made: Made::alone_or_redone(&r.text, &earlier_takes), voice_state: VoiceState::Fresh, frames: &frames, ended,
+        text: &r.text, references: &references, earlier_takes: &earlier_takes, prompt: &prompt, params: &params, frame_limit: limit, max_seq, clip_codes: None, prompt_products: None,
+        made: Made::alone_or_redone(&r.text, &earlier_takes), voice_state: VoiceState::Fresh, largest_batch: 1, frames: &frames, ended,
     };
     write(Path::new(out), take.record().to_string().as_bytes())?;
     println!(
@@ -282,7 +282,7 @@ pub fn run_parity(model_dir: &str, input: &str, out: &str, max_seq: usize) -> Re
         if saved.is_none() {
             let voice = runner.voice(&prompt)?;
             runner.resume(&voice, &prompt)?;
-            saved = Some((voice, runner.snapshot()));
+            saved = Some((voice, runner.snapshot()?));
         }
         let (voice, after_prompt) = saved.as_ref().unwrap();
         runner.resume(voice, &prompt)?;
@@ -290,7 +290,7 @@ pub fn run_parity(model_dir: &str, input: &str, out: &str, max_seq: usize) -> Re
         runner.restore(after_prompt)?;
         let half = limit / 2;
         let (mut b, _) = generate(&mut runner, &params, half)?;
-        let in_speech = runner.snapshot();
+        let in_speech = runner.snapshot()?;
         runner.reset();
         runner.restore(&in_speech)?;
         for i in half..limit {
@@ -386,12 +386,10 @@ pub fn run_wav(codec_dir: &str, request: &str, out: &str) -> Result<(), String> 
     let samples = codec.decode(&frames)?;
     let decode_ms = t.elapsed().as_secs_f64() * 1e3;
     let wav = wav_pcm16(&samples, SAMPLE_RATE);
+    let name = Path::new(request).file_name().unwrap_or_default().to_string_lossy();
+    let sound = sound_record(&name, &sha256(&bytes), samples.len(), &wav);
     write(Path::new(out), &wav)?;
-    write(Path::new(&record), json!({
-        "format": "fuego-drama3-wav", "format_version": 1, "engine": engine(),
-        "codes": Path::new(request).file_name().map(|n| n.to_string_lossy()), "codes_sha256": sha256(&bytes), "codec_sha256": SHA256, "codec_source_sha256": SOURCE_SHA256,
-        "sample_rate": SAMPLE_RATE, "samples": samples.len(), "wav_sha256": sha256(&wav),
-    }).to_string().as_bytes())?;
+    write(Path::new(&record), sound.to_string().as_bytes())?;
     println!(
         "drama3-wav: load {load_s:.1} s, {} frames, {:.2} s of sound decoded in {decode_ms:.1} ms",
         frames.len(), samples.len() as f64 / SAMPLE_RATE as f64
@@ -432,10 +430,14 @@ fn joined(codec: &mut Codec, frames: &[[u16; NUM_CODEBOOKS]], sizes: &[usize]) -
     Ok(samples)
 }
 
+/// Relative difference between a stream decoded with others and alone; both round, in FP16.
+const MAX_TOGETHER_DIFFERENCE: f64 = 2e-3;
+
 /// `drama3-stream-check[-f32] --model-dir CODEC_DIR --request DIR --out DIR`: decodes every NAME.json with
 /// codes in DIR as a whole and in pieces. Writes the samples (NAME.whole.bin and NAME.PIECES.bin,
 /// float32) and per block the relative RMS of the joined pieces against the whole (blocks.json). Then
-/// checks that streams do not touch each other, and measures. Hold the GPU alone for the times.
+/// checks that streams do not touch each other, and measures. Hold the GPU alone for the times; with
+/// STREAM_ALONE set, the longest part of a whole line has to be shorter than a frame.
 pub fn run_stream_check(codec_dir: &str, input: &str, out: &str, float32: bool) -> Result<(), String> {
     clear_output(&Path::new(out).join("blocks.json"), &[Path::new(input).join("blocks.json")])?;
     const PIECES: [(&str, &[usize]); 5] = [("1", &[1]), ("4", &[4]), ("5", &[5]), ("17", &[17]), ("mixed", &[3, 1, 130, 17, 2, 64, 5])];
@@ -497,6 +499,94 @@ pub fn run_stream_check(codec_dir: &str, input: &str, out: &str, float32: bool) 
     codec.decode_next(&mut cut, &first[..first.len().min(150)])?;
     drop(cut);
     verdict("a stream after a dropped one gives the bytes of the stream alone", raw(&joined(&mut codec, second, fives)?) == raw(&alone[1]));
+    // A whole line with a stream, another line and a refused call in its pauses. The longest line there can be
+    // shows how long a stream waits at most.
+    let longest: Vec<_> = first.iter().chain(second).cycle().take(MAX_FRAMES).copied().collect();
+    for (what, line) in [("a short line", &second[..second.len().min(100)]), ("a line", &first[..]), ("the longest line", &longest[..])] {
+        let (plain, short) = (codec.decode(line)?, codec.decode(&second[..3])?);
+        let (mut stream, mut rest, mut sound, mut others) = (codec.stream(), pieces(second, fives), Vec::new(), Ok(true));
+        // Three streams in one call, one of them further on than the others.
+        let start = |codec: &mut Codec| -> Result<Vec<StreamState>, String> {
+            let mut streams: Vec<_> = (0..3).map(|_| codec.stream()).collect();
+            codec.decode_next(&mut streams[1], &first[..7])?;
+            Ok(streams)
+        };
+        let several = |codec: &mut Codec, streams: &mut [StreamState], step: usize| -> Result<Vec<f32>, String> {
+            let mut call: Vec<_> = streams.iter_mut().enumerate().map(|(i, st)| (st, &longest[step * 4 + i * 9..][..4])).collect();
+            Ok(codec.decode_together(&mut call)?.concat())
+        };
+        let (mut trio, mut trio_sound) = (start(&mut codec)?, Vec::new());
+        let (mut pauses, mut longest_part, mut since) = (0, 0.0f64, Instant::now());
+        let made = codec.decode_with(line, |codec| {
+            longest_part = longest_part.max(since.elapsed().as_secs_f64() * 1e3);
+            pauses += 1;
+            let mut work = || -> Result<bool, String> {
+                trio_sound.extend(several(codec, &mut trio, pauses - 1)?);
+                if let Some(piece) = rest.next() {
+                    sound.extend(codec.decode_next(&mut stream, piece)?);
+                }
+                let refused = codec.decode_next(&mut codec.stream(), &longest.repeat(2)).is_err();
+                Ok(refused && raw(&codec.decode(&second[..3])?) == raw(&short))
+            };
+            others = work().and_then(|good| others.clone().map(|before| before && good));
+            since = Instant::now();
+        })?;
+        longest_part = longest_part.max(since.elapsed().as_secs_f64() * 1e3);
+        println!("{what} of {} frames: {pauses} pauses, longest part {longest_part:.1} ms", line.len());
+        if std::env::var_os("STREAM_ALONE").is_some() {
+            let frame = FRAME_SAMPLES as f64 / SAMPLE_RATE as f64 * 1e3;
+            verdict(&format!("{what}: a stream waits {longest_part:.1} ms at most, less than a frame of {frame:.1}"), longest_part < frame);
+        }
+        verdict(&format!("{what} gives its bytes with other work in its pauses"), raw(&made) == raw(&plain));
+        verdict(&format!("{what}: a stream in its pauses gives the bytes of the stream alone"), !sound.is_empty() && raw(&sound) == raw(&alone[1][..sound.len()]));
+        verdict(&format!("{what}: another line in its pauses gives its bytes"), others? && pauses > 0);
+        let (mut trio, mut without) = (start(&mut codec)?, Vec::new());
+        for step in 0..pauses {
+            without.extend(several(&mut codec, &mut trio, step)?);
+        }
+        verdict(&format!("{what}: three streams in one call in its pauses give the bytes they give without it"), raw(&trio_sound) == raw(&without));
+    }
+    // Several streams in one call: other neighbors change no byte, and the sound is that of the stream alone.
+    // `before` frames came one call at a time; past 127 the attention window is full. With `changing`, every
+    // other call leaves out the first stream.
+    let cases = [1, 4].into_iter().flat_map(|size| [2, 5, 12].map(|lines| (size, lines, 0, false)));
+    for (size, lines, before, changing) in cases.chain([(1, 12, 130, true), (4, 5, 130, true)]) {
+        let steps = if before > 0 { 48 } else { second.len().min(48) } / size;
+        let own: Vec<_> = second.iter().chain(first).cycle().take(before + steps * size).copied().collect();
+        let run = |codec: &mut Codec, other: usize| -> Result<Vec<Vec<f32>>, String> {
+            let mut streams: Vec<_> = (0..lines).map(|_| codec.stream()).collect();
+            let mut samples = vec![Vec::new(); lines];
+            for (i, st) in streams.iter_mut().enumerate() {
+                // Neighbors that have been speaking for a while, and differ from run to run.
+                let history = if i % 3 == 1 { &own[..before] } else { &first[..(i * 37 + other * 11) % first.len().min(200)] };
+                codec.decode_next(st, history)?;
+            }
+            for step in 0..steps {
+                let theirs = |i: usize| (step * size + i * 5 + other * 17) % (first.len() - size);
+                let left_out = usize::from(changing && step % 2 == 1);
+                let mut call: Vec<_> = streams.iter_mut().enumerate().skip(left_out).map(|(i, st)| {
+                    (st, if i % 3 == 1 { &own[before + step * size..][..size] } else { &first[theirs(i)..][..size] })
+                }).collect();
+                for (all, new) in samples.iter_mut().skip(left_out).zip(codec.decode_together(&mut call)?) {
+                    all.extend(new);
+                }
+            }
+            Ok(samples)
+        };
+        let (a, b) = (run(&mut codec, 0)?, run(&mut codec, 1)?);
+        let whole = joined(&mut codec, &own, &[size])?.split_off(before * FRAME_SAMPLES);
+        let same = (1..lines).step_by(3).all(|i| raw(&a[i]) == raw(&b[i]));
+        let differ = raw(&a[0]) != raw(&b[0]);
+        let power = |v: &mut dyn Iterator<Item = f64>| v.map(|x| x * x).sum::<f64>();
+        let far = (1..lines).step_by(3).map(|i| {
+            assert_eq!(a[i].len(), whole.len());
+            (power(&mut a[i].iter().zip(&whole).map(|(x, y)| (x - y) as f64)) / power(&mut whole.iter().map(|&x| x as f64))).sqrt()
+        }).fold(0.0, f64::max);
+        let what = format!("{lines} streams of {size}{}", if changing { format!(", after {before} frames, one stream in every other call") } else { String::new() });
+        println!("{what}: largest difference from the stream alone {far:.1e} of its sound");
+        verdict(&format!("{what}: other neighbors change no byte"), same && differ);
+        verdict(&format!("{what}: the sound of the stream alone"), far < MAX_TOGETHER_DIFFERENCE);
+    }
     let mut full = codec.stream();
     let last = vec![first[0]; MAX_FRAMES];
     codec.decode_next(&mut full, &last)?;
@@ -505,6 +595,15 @@ pub fn run_stream_check(codec_dir: &str, input: &str, out: &str, float32: bool) 
 
     println!("state of a stream: {bytes} bytes");
     let median = |v: &mut Vec<f64>| { v.sort_by(f64::total_cmp); (v[v.len() / 2], v[v.len() * 95 / 100], v[v.len() - 1]) };
+    for (lines, size) in [(1, 1), (1, 4), (4, 1), (12, 1), (12, 4)] {
+        let (mut streams, mut ms) = ((0..lines).map(|_| codec.stream()).collect::<Vec<_>>(), Vec::new());
+        for piece in first.chunks_exact(size).take(40) {
+            let t = Instant::now();
+            codec.decode_together(&mut streams.iter_mut().map(|st| (st, piece)).collect::<Vec<_>>())?;
+            ms.push(t.elapsed().as_secs_f64() * 1e3);
+        }
+        println!("{lines} streams of {size} frames a call: median {:.2} ms", median(&mut ms).0);
+    }
     for size in [1, 4, 5, 17] {
         let (mut starts, mut ms) = (Vec::new(), Vec::new());
         for _ in 0..3 {
@@ -593,6 +692,91 @@ pub fn run_encode(codec_dir: &str, request: &str, out: &str) -> Result<(), Strin
         samples.len() as f64 / SAMPLE_RATE as f64, frames.len(), t.elapsed().as_secs_f64() * 1e3
     );
     Ok(())
+}
+
+/// `drama3-encode-as-sglang --model-dir CODEC_DIR --bf16-encoder DIR --request DIR --out DIR`: for every NAME.wav in DIR the codes
+/// SGLang-Omni gives, as NAME.json in the output directory, with the samples as NAME.f32, each clip twice and with the time of the second.
+pub fn run_encode_as_sglang(codec_dir: &str, library: Option<&str>, input: &str, out: &str) -> Result<(), String> {
+    let library = library.ok_or("needs --bf16-encoder")?;
+    let mode = ClipMode::open(Some(Path::new(library)))?;
+    let encoder = ClipEncoder::start(codec_dir, &mode)?;
+    let encode = |samples: &ClipSamples| {
+        let (sent, codes) = std::sync::mpsc::channel();
+        encoder.encode(samples.clone(), move |c| { let _ = sent.send(c); })?;
+        codes.recv().map_err(|_| "a clip was not encoded".to_string())?
+    };
+    let mut paths: Vec<_> = std::fs::read_dir(input).map_err(|e| format!("read {input}: {e}"))?.filter_map(|e| Some(e.ok()?.path())).collect();
+    paths.retain(|p| p.extension().is_some_and(|e| e == "wav"));
+    paths.sort();
+    for path in &paths {
+        let (name, samples) = (path.file_stem().unwrap_or_default().to_string_lossy(), mode.samples(&read_clip(path)?)?);
+        let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+        write(&Path::new(out).join(format!("{name}.f32")), &bytes)?;
+        let frames = encode(&samples)?;
+        let start = Instant::now();
+        if encode(&samples)? != frames {
+            return Err(format!("{name}: the second run gives other codes"));
+        }
+        println!("{name}: {} frames, {:.2} ms", frames.len(), start.elapsed().as_secs_f64() * 1e3);
+        write(&Path::new(out).join(format!("{name}.json")), json!(code_lists(&frames)).to_string().as_bytes())?;
+    }
+    Ok(())
+}
+
+/// `drama3-encode-cost --model-dir CODEC_DIR --bf16-encoder DIR --request DIR --out FILE`: what the clip encoder that rounds as
+/// SGLang-Omni costs against the exact one, for the first 12 clips of DIR by name, in turns: start, memory, samples, one clip, and
+/// all 12 handed over at once. Needs the GPU alone.
+pub fn run_encode_cost(codec_dir: &str, library: Option<&str>, input: &str, out: &str) -> Result<(), String> {
+    let library = library.ok_or("needs --bf16-encoder")?;
+    let free = || -> Result<f64, String> {
+        let all = std::fs::read_to_string("/proc/meminfo").map_err(|e| e.to_string())?;
+        let line = all.lines().find_map(|l| l.strip_prefix("MemAvailable:")).ok_or("no MemAvailable")?;
+        Ok(line.trim().trim_end_matches(" kB").parse::<f64>().map_err(|e| e.to_string())? / 1024.0)
+    };
+    let ms = |t: Instant| t.elapsed().as_secs_f64() * 1e3;
+    let mut paths: Vec<_> = std::fs::read_dir(input).map_err(|e| format!("read {input}: {e}"))?.filter_map(|e| Some(e.ok()?.path())).collect();
+    paths.retain(|p| p.extension().is_some_and(|e| e == "wav"));
+    paths.sort();
+    clear_output(Path::new(out), &[&paths[..], &[codec_dir, library].map(PathBuf::from)].concat())?;
+    let clips = paths.iter().take(12).map(|p| read_clip(p)).collect::<Result<Vec<_>, _>>()?;
+    if clips.len() != 12 {
+        return Err(format!("{} clips; needs 12", clips.len()));
+    }
+    let modes = [ClipMode::Exact, ClipMode::open(Some(Path::new(library)))?];
+    ClipEncoder::start(codec_dir, &modes[0])?; // the first use of the GPU in the process is not a cost of either
+    let (before, t) = (free()?, Instant::now());
+    let exact = ClipEncoder::start(codec_dir, &modes[0])?;
+    let (between, exact_start, t) = (free()?, ms(t), Instant::now());
+    let bf16 = ClipEncoder::start(codec_dir, &modes[1])?;
+    let bf16_start = ms(t);
+    let mut report = json!({ "start_ms": [exact_start, bf16_start], "memory_mb": [before - between, between - free()?] });
+    println!("exact, then BF16: start {exact_start:.0} and {bf16_start:.0} ms, memory {:.0} and {:.0} MB", report["memory_mb"][0], report["memory_mb"][1]);
+    let encode = |encoder: &ClipEncoder, clips: &[ClipSamples]| -> Result<f64, String> {
+        let (sent, codes) = std::sync::mpsc::channel();
+        let clips = clips.to_vec();
+        let t = Instant::now();
+        for samples in clips {
+            let sent = sent.clone();
+            encoder.encode(samples, move |c| { let _ = sent.send(c); })?;
+        }
+        drop(sent);
+        codes.iter().collect::<Result<Vec<_>, _>>()?;
+        Ok(ms(t))
+    };
+    let mut rounds = Vec::new();
+    for round in 0..8 {
+        for mode in [round % 2, 1 - round % 2] {
+            let (encoder, t) = (if mode == 0 { &exact } else { &bf16 }, Instant::now());
+            let samples = clips.iter().map(|c| modes[mode].samples(c)).collect::<Result<Vec<_>, _>>()?;
+            let resampled = ms(t);
+            let one = samples.chunks(1).map(|c| encode(encoder, c)).collect::<Result<Vec<_>, _>>()?;
+            let all = encode(encoder, &samples)?;
+            println!("round {round} {}: samples {resampled:.1} ms, 12 clips at once {all:.1} ms, one at a time {one:.1?}", ["exact", "BF16"][mode]);
+            rounds.push(json!({ "round": round, "mode": mode, "samples_ms": resampled, "all_ms": all, "one_ms": one }));
+        }
+    }
+    report["rounds"] = json!(rounds);
+    write(Path::new(out), report.to_string().as_bytes())
 }
 
 /// `drama3-encode-check --model-dir CODEC_DIR --request DIR --out DIR`: for every NAME.wav in DIR
@@ -736,6 +920,9 @@ mod tests {
             ("drama3, the model", "model/config.json", Box::new(|out| run(model.to_str().unwrap(), &plain, out, 16384))),
             ("drama3-prompt", "take.json", Box::new(|out| run_prompt("none", &cases, out))),
             ("drama3-bench", "prompt.json", Box::new(|out| run_bench("none", here, out, 16384))),
+            ("drama3-batch-check", "take.json", Box::new(|out| crate::batch_check::run_check("none", &cases, out, 4096, false))),
+            ("drama3-batch-bench", "take.json", Box::new(|out| crate::batch_check::run_bench("none", &cases, out, 4096, None, false))),
+            ("drama3-overlap-check", "take.json", Box::new(|out| crate::overlap_check::run("none", &cases, out, 4096, Some("none"), None))),
         ];
         let mut deleted = Vec::new();
         for (name, input, command) in &commands {
@@ -746,6 +933,13 @@ mod tests {
             }
         }
         assert!(deleted.is_empty(), "{deleted:?}");
+    }
+
+    #[test]
+    fn the_cost_of_encoding_is_not_written_over_a_clip() {
+        let dir = Dir::new("cost");
+        let clip = dir.file("clip.wav", "");
+        assert!(run_encode_cost("none", Some("none"), dir.0.to_str().unwrap(), &clip).unwrap_err().contains("is an input"));
     }
 
     #[test]
@@ -775,7 +969,7 @@ mod tests {
         let (spoken, heard) = read_spoken(&dir.0, &[part("clip.json"), part("line01.json")]).unwrap();
         assert_eq!(spoken[0], spoken[1]);
         assert_eq!(spoken[1].codes, vec![vec![1, 2]; 10]);
-        assert_eq!((heard[1].codes.as_str(), &heard[1].sha256), ("line01.json", &sha256(take.as_bytes())));
+        assert_eq!((heard[1].codes.as_deref(), &heard[1].sha256), (Some("line01.json"), &sha256(take.as_bytes())));
         assert!(read_spoken(&dir.0, &[part("other.json")]).is_err());
     }
 

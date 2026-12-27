@@ -1,10 +1,10 @@
 //! An exact 12-bit form of BF16 matrices, so that one row's products read a quarter less memory.
 //!
-//! Every group of 128 weights stores a base exponent, and every weight its sign, 7 mantissa bits
+//! Every group of PACK_GROUP weights stores a base exponent, and every weight its sign, 7 mantissa bits
 //! and a 4-bit offset: exponent = base + offset. Offset 0 marks a weight outside that window (about
 //! one in ten thousand here): it reads as zero, and unless it is zero its BF16 bits are in a list.
 
-const GROUP: usize = 128;
+use crate::spark::PACK_GROUP as GROUP;
 
 #[derive(Debug, Default, PartialEq)]
 pub(super) struct Packed {
@@ -12,7 +12,7 @@ pub(super) struct Packed {
     pub cols: usize,
     /// Per row: `cols` bytes of sign and mantissa, then `cols / 2` bytes of offsets, low half first.
     pub weights: Vec<u8>,
-    /// [rows, cols / 128]
+    /// [rows, cols / PACK_GROUP]
     pub base: Vec<u8>,
     /// Row r's listed weights are escapes[first[r]..first[r + 1]], each column << 16 | bits.
     pub first: Vec<i32>,
@@ -25,7 +25,7 @@ pub(super) fn pack(bf16: &[u8], cols: usize) -> Packed {
     assert!(cols % (2 * GROUP) == 0 && cols <= 1 << 16 && bf16.len() % (2 * cols) == 0);
     let rows = bf16.len() / (2 * cols);
     let mut p = Packed { rows, cols, weights: vec![0; rows * cols * 3 / 2], base: vec![0; rows * cols / GROUP], first: vec![0], escapes: Vec::new() };
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8);
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(crate::spark::PACK_THREADS);
     let per = rows.div_ceil(threads).max(1);
     let lists: Vec<Vec<Vec<u32>>> = std::thread::scope(|s| {
         let parts = bf16.chunks(per * cols * 2).zip(p.weights.chunks_mut(per * cols * 3 / 2)).zip(p.base.chunks_mut(per * cols / GROUP));

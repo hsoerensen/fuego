@@ -34,8 +34,17 @@ missing! {
 missing! {
     fuego_codec_open fuego_codec_close fuego_codec_gemm fuego_codec_conv fuego_codec_tail fuego_codec_to_half
     fuego_codec_to_float fuego_codec_embed fuego_codec_add_bias fuego_codec_gelu fuego_codec_silu_mul
-    fuego_codec_scaled_add fuego_codec_depthwise fuego_codec_rope fuego_codec_norm fuego_codec_attention
+    fuego_codec_scaled_add fuego_codec_depthwise fuego_codec_rope fuego_codec_norm
     fuego_codec_carry fuego_codec_quantize
+}
+
+// Several lines at once, joined prompts
+missing! {
+    fuego_d3_join_prepare fuego_d3_join_product fuego_launch_d3_lines_move fuego_launch_d3_lines_linear_attention
+    fuego_launch_d3_lines_full_attention fuego_launch_d3_lines_tower_input fuego_launch_d3_lines_row
+    fuego_launch_d3_lines_experts fuego_launch_d3_not_finite fuego_launch_d3_lines_sample fuego_codec_copy
+    fuego_codec_clear fuego_codec_wait fuego_codec_lines_scaled_add fuego_codec_move_rows fuego_codec_lines_carry
+    fuego_codec_lines_attention
 }
 
 // drama3_once.cu

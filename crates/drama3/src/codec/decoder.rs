@@ -13,6 +13,8 @@ use std::collections::BTreeMap;
 use std::ffi::c_void;
 
 const LAYERS: usize = 8;
+/// Parts of a whole line before the chunks of its convolution stack: the layers and the upsampling blocks.
+pub(super) const BEFORE_CHUNKS: usize = LAYERS + 2;
 /// Rows an attention query sees, itself included.
 const WINDOW: usize = 128;
 /// Entries of the main codebook, then of each of the nine residual ones.
@@ -50,12 +52,26 @@ impl Upsample {
         })
     }
 
-    /// `t` rows of `x` from row `from` to `2 t` rows of `y`, in a stream from row LEAD; `x` is overwritten.
+    /// `t` rows of each line of `x`, `from` rows after the line's start, to `2 t` rows of `y`, in a stream
+    /// after LEAD rows of each line; `x` is overwritten.
     fn run(&self, gpu: &Gpu, x: &Buf, from: usize, y: &Buf, wide: &Buf, t: usize, carry: &mut Option<Carry>) -> Result<(), String> {
         // A transposed convolution whose taps do not overlap: each input row writes its two rows.
-        let out = y.rows(if carry.is_some() { LEAD } else { 0 }, t * UPSAMPLE, DIM);
-        gpu.gemm(f32s(&self.up), x.rows(from, t, DIM), out, UPSAMPLE * DIM, DIM, t, 0.0)?;
-        unsafe { fuego_codec_add_bias(out, f32s(&self.bias), DIM as i32, (t * UPSAMPLE) as i32, gpu.stream) };
+        let (lines, lead) = (lines_of(carry), if carry.is_some() { LEAD } else { 0 });
+        let (total, rows) = (lines * t, t * UPSAMPLE);
+        let mut input = x.lines_as(F32, from, lines, t, DIM) as *const f32;
+        let to = y.lines_as(F32, lead, lines, rows, DIM) as *mut f32;
+        // The product needs rows without gaps.
+        let out = if lines == 1 { to } else { wide.rows(total, lines * rows, DIM) };
+        if lines > 1 && from > 0 {
+            let joined = wide.rows(0, total, DIM);
+            gpu.move_rows((input, from + t), (joined, t), DIM, lines, t);
+            input = joined;
+        }
+        gpu.gemm(f32s(&self.up), input, out, UPSAMPLE * DIM, DIM, total, 0.0)?;
+        unsafe { fuego_codec_add_bias(out, f32s(&self.bias), DIM as i32, (lines * rows) as i32, gpu.stream) };
+        if lines > 1 {
+            gpu.move_rows((out, rows), (to, lead + rows), DIM, lines, rows);
+        }
         self.mix.run(gpu, y, x, wide, t * UPSAMPLE, carry)
     }
 }
@@ -72,15 +88,17 @@ impl Block {
         Ok(Self { up: Conv::load_transposed(store, &p, 0, input, out, stride, precision)?, residuals, stride, out, precision })
     }
 
-    /// `t` rows of `x` from row `skip` to `t * stride` rows of `y`, in a stream from row LEAD. `x` is overwritten.
+    /// `t` rows of each line of `x`, `skip` rows after the line's start, to `t * stride` rows of `y`, in a
+    /// stream after LEAD rows of each line. `x` is overwritten.
     fn run(&self, gpu: &Gpu, x: &Buf, skip: usize, y: &Buf, t: usize, carry: &mut Option<Carry>) -> Result<(), String> {
         let p = self.precision;
         let (lead, history) = if carry.is_some() { (LEAD, self.up.history()) } else { (0, 0) };
-        let x_rows = x.rows_as(p, skip, t, self.up.input);
+        let lines = lines_of(carry);
+        let x_rows = x.lines_as(p, skip, lines, t, self.up.input);
         if let Some(c) = carry {
             c.swap(gpu, x_rows, history, t, self.up.input * p.bytes())?;
         }
-        self.up.apply(gpu, x_rows, y.rows_as(p, lead, t * self.stride, self.out), t, history, false)?;
+        self.up.apply_joined(gpu, (x_rows, skip), (y.lines_as(p, lead, lines, t * self.stride, self.out), lead), self.stride, lines, t, history)?;
         for r in &self.residuals {
             r.run(gpu, y, x, t * self.stride, carry)?;
         }
@@ -112,29 +130,34 @@ fn record(trace: &mut Trace, gpu: &Gpu, name: &str, p: Precision, b: &Buf, from:
     let Some(t) = trace else { return Ok(()) };
     let (n, src) = (rows * c, b.rows_as(p, from, rows, c));
     let values = match p {
-        F32 => download(src as *const f32, n)?,
+        F32 => gpu.download(src as *const f32, n)?,
         F16 => {
-            let full = try_alloc(n * 4)?;
+            let full = gpu.alloc(n * 4)?;
+            let _idle = gpu.idle_at_end();
             unsafe { fuego_codec_to_float(src, full.ptr as *mut f32, n as i64, gpu.stream) };
-            download(f32s(&full), n)?
+            gpu.download(f32s(&full), n)?
         }
     };
     t.entry(name.to_string()).or_default().extend(values);
     Ok(())
 }
 
-/// Buffers for up to `frames` frames of the transformer and the upsampling.
-struct Scratch { frames: usize, ids: DeviceBuf, x: Buf, y: Buf, wide: Buf, wide2: Buf }
+/// Buffers for up to `frames` frames of the transformer and the upsampling: of one line, or of up to `lines`
+/// streams together.
+pub(super) struct Scratch { frames: usize, ids: DeviceBuf, x: Buf, y: Buf, wide: Buf, wide2: Buf }
 
 impl Scratch {
-    fn new(frames: usize) -> Result<Self, String> {
+    fn new(gpu: &Gpu, frames: usize, lines: usize) -> Result<Self, String> {
+        // Each line has its own earlier rows before its new ones.
+        let rows = lines * LEAD + frames * HOPS;
+        let wide = (frames * HOPS * CONVNEXT).max((lines * (WINDOW - 1) + frames) * 3 * DIM);
         Ok(Self {
             frames,
-            ids: try_alloc(frames * 40)?,
-            x: Buf::new((LEAD + frames * HOPS) * DIM)?,
-            y: Buf::new((LEAD + frames * HOPS) * DIM)?,
-            wide: Buf::new(frames * HOPS * CONVNEXT)?,
-            wide2: Buf::new(frames * FFN)?,
+            ids: gpu.alloc(frames * 40)?,
+            x: Buf::new(gpu, rows * DIM)?,
+            y: Buf::new(gpu, rows * DIM)?,
+            wide: Buf::new(gpu, wide)?,
+            wide2: Buf::new(gpu, frames * FFN)?,
         })
     }
 }
@@ -148,14 +171,19 @@ pub(super) struct Decoder {
     first: Conv,
     blocks: Vec<Block>,
     last: Tail,
+    /// For streams.
     scratch: Scratch,
+    /// For whole lines, sized for the longest so far. Apart from `scratch`, so that streams can go on between the
+    /// parts of a line.
+    whole: Option<Scratch>,
+    /// Hold nothing between two calls, or between two parts of a line.
     conv: [Buf; 2],
     precision: Precision,
 }
 
 impl Decoder {
     /// The transformer and the upsampling are always float32; `precision` is that of the convolution stack.
-    pub fn load(store: &SafetensorsStore, precision: Precision) -> Result<Self, String> {
+    pub fn load(gpu: &Gpu, store: &SafetensorsStore, precision: Precision) -> Result<Self, String> {
         let mut books = Vec::new();
         for (c, &size) in BOOK_SIZES.iter().enumerate() {
             let p = match c {
@@ -170,7 +198,7 @@ impl Decoder {
         }
         let name = "quantizer.post_module.freqs_cis";
         let rope = upload_bytes(&read_as(store, name, "BF16", 2, &[MAX_FRAMES, 32, 2])?)?;
-        let conv = || Buf::new((CHUNK + MARGIN) * VALUES_PER_FRAME * precision.bytes() / 4);
+        let conv = || Buf::new(gpu, (CHUNK + MARGIN) * VALUES_PER_FRAME * precision.bytes() / 4);
         Ok(Self {
             books: upload(&books)?,
             rope,
@@ -180,7 +208,8 @@ impl Decoder {
             first: Conv::load_as(store, "decoder.model.0", WIDTH, DIM, TAPS, 1, precision)?,
             blocks: (0..STRIDES.len()).map(|i| Block::load(store, i, precision)).collect::<Result<_, _>>()?,
             last: Tail::load(store, "decoder.model.5", "decoder.model.6", WIDTH >> STRIDES.len(), precision)?,
-            scratch: Scratch::new(CHUNK)?,
+            scratch: Scratch::new(gpu, CHUNK, MAX_STREAMS)?,
+            whole: Some(Scratch::new(gpu, CHUNK, 1)?),
             conv: [conv()?, conv()?],
             precision,
         })
@@ -190,33 +219,52 @@ impl Decoder {
         self.precision
     }
 
-    pub fn decode(&mut self, gpu: &Gpu, frames: &[[u16; 10]], trace: &mut Trace) -> Result<Vec<f32>, String> {
+    /// Takes the buffers for a whole line of `frames` frames; `give_back` keeps them for the next one. The GPU
+    /// must not be using them.
+    pub fn take_whole(&mut self, gpu: &Gpu, frames: usize) -> Result<Scratch, String> {
+        match self.whole.take().filter(|s| s.frames >= frames) {
+            Some(s) => Ok(s),
+            None => Scratch::new(gpu, frames.next_multiple_of(CHUNK), 1),
+        }
+    }
+
+    /// Keeps the larger ones if a line in a pause of this one has left its own. The GPU must not be using them.
+    pub fn give_back(&mut self, whole: Scratch) {
+        if self.whole.as_ref().is_none_or(|s| s.frames < whole.frames) {
+            self.whole = Some(whole);
+        }
+    }
+
+    /// Part `part` of `BEFORE_CHUNKS + chunks(frames.len()).len()` of a whole line; appends the samples it makes.
+    /// What one part leaves for the next is in `whole` only.
+    pub fn decode_part(
+        &self, gpu: &Gpu, whole: &Scratch, frames: &[[u16; 10]], part: usize, samples: &mut Vec<f32>, trace: &mut Trace,
+    ) -> Result<(), String> {
         gpu.forget_error();
         let n = frames.len();
-        if n > self.scratch.frames {
-            self.scratch = Scratch::new(n.next_multiple_of(CHUNK))?;
-        }
-        let Scratch { ids, x, y, wide, wide2, .. } = &self.scratch;
+        let Scratch { ids, x, y, wide, wide2, .. } = whole;
         let mut keep = |name: &str, p, b: &Buf, from, rows, c| record(trace, gpu, name, p, b, from, rows, c);
-        copy_to_device(ids, &to_bytes(&table_rows(frames), i32::to_ne_bytes))?;
-        unsafe { fuego_codec_embed(ids.ptr as *const i32, f32s(&self.books), x.rows(0, n, DIM), n as i32, gpu.stream) };
-        keep("latent", F32, x, 0, n, DIM)?;
-        for (i, layer) in self.layers.iter().enumerate() {
-            layer.run(gpu, x, y, wide, wide2, &self.rope, WINDOW, n, &mut None)?;
-            keep(&format!("layer.{i}"), F32, x, 0, n, DIM)?;
+        if part == 0 {
+            gpu.fill(ids, &to_bytes(&table_rows(frames), i32::to_ne_bytes))?;
+            unsafe { fuego_codec_embed(ids.ptr as *const i32, f32s(&self.books), x.rows(0, n, DIM), n as i32, gpu.stream) };
+            keep("latent", F32, x, 0, n, DIM)?;
         }
-        let p = x.rows(0, n, DIM);
-        unsafe { fuego_codec_norm(p, f32s(&self.norm), std::ptr::null(), p, n as i32, 0, RMS_EPS, gpu.stream) };
-        keep("transformer", F32, x, 0, n, DIM)?;
-        self.upsample[0].run(gpu, x, 0, y, wide, n, &mut None)?;
-        keep("upsample.0", F32, y, 0, n * UPSAMPLE, DIM)?;
-        self.upsample[1].run(gpu, y, 0, x, wide, n * UPSAMPLE, &mut None)?;
-        keep("upsample.1", F32, x, 0, n * HOPS, DIM)?;
-
-        let p = self.precision;
-        let mut samples = Vec::with_capacity(n * FRAME_SAMPLES);
-        let [mut a, mut b] = self.conv.each_ref();
-        for (from, start, end) in chunks(n) {
+        if part < LAYERS {
+            self.layers[part].run(gpu, x, y, wide, wide2, &self.rope, WINDOW, n, &mut None)?;
+            keep(&format!("layer.{part}"), F32, x, 0, n, DIM)?;
+        } else if part == LAYERS {
+            let p = x.rows(0, n, DIM);
+            unsafe { fuego_codec_norm(p, f32s(&self.norm), std::ptr::null(), p, n as i32, 0, RMS_EPS, gpu.stream) };
+            keep("transformer", F32, x, 0, n, DIM)?;
+            self.upsample[0].run(gpu, x, 0, y, wide, n, &mut None)?;
+            keep("upsample.0", F32, y, 0, n * UPSAMPLE, DIM)?;
+        } else if part == LAYERS + 1 {
+            self.upsample[1].run(gpu, y, 0, x, wide, n * UPSAMPLE, &mut None)?;
+            keep("upsample.1", F32, x, 0, n * HOPS, DIM)?;
+        } else {
+            let p = self.precision;
+            let [mut a, mut b] = self.conv.each_ref();
+            let (from, start, end) = chunks(n)[part - BEFORE_CHUNKS];
             // `lead` of the `t` rows come before the kept ones.
             let (mut t, mut lead) = ((end - from) * HOPS, (start - from) * HOPS);
             let history = self.first.history().min(from * HOPS);
@@ -240,50 +288,57 @@ impl Decoder {
             }
             let skip = lead.saturating_sub(margins[STRIDES.len()]);
             (t, lead) = (t - skip, lead - skip);
-            self.last.run(gpu, a.rows_as(p, skip, t, self.last.input), b.rows(0, t, 1), t, 0)?;
-            samples.extend(download(b.rows(lead, t - lead, 1), t - lead)?);
+            self.last.run(gpu, a.rows_as(p, skip, t, self.last.input), 0, b.rows(0, t, 1), 1, t, 0)?;
+            samples.extend(gpu.download(b.rows(lead, t - lead, 1), t - lead)?);
         }
-        ok("a kernel launch", unsafe { fuego_cuda_last_error() })?;
-        Ok(samples)
+        // Read here, so that the error of a stream in the next pause is not taken for one of this line.
+        ok("a kernel launch", unsafe { fuego_cuda_last_error() })
     }
 
-    /// The samples of at most CHUNK frames that follow the `position` frames a stream has had. `memory`
-    /// is what it carries: `stream_bytes`, zeros before its first frame.
+    /// The samples that follow what each stream has had: `frames` holds the same number of frames for
+    /// every line, at most CHUNK in all, and the samples come line after line. A line is its memory,
+    /// `stream_bytes` that are zeros before its first frame, and the frames it has had. The trace is for a
+    /// single line only.
     pub fn decode_next(
-        &self, gpu: &Gpu, memory: &DeviceBuf, position: usize, frames: &[[u16; 10]], trace: &mut Trace,
+        &mut self, gpu: &Gpu, lines: Vec<(&DeviceBuf, usize)>, frames: &[[u16; 10]], trace: &mut Trace,
     ) -> Result<Vec<f32>, String> {
         gpu.forget_error();
-        let (n, p) = (frames.len(), self.precision);
-        assert!(n <= CHUNK, "{n} frames in one step of a stream");
-        let mut carry = Some(Carry { memory, used: 0, position });
+        let (count, total, p) = (lines.len(), frames.len(), self.precision);
+        let n = total / count;
+        assert!(total <= CHUNK && n * count == total && count <= MAX_STREAMS, "{total} frames for {count} streams in one step");
+        let bytes = lines[0].0.bytes;
+        let mut carry = Some(Carry::new(lines));
         let Scratch { ids, x, y, wide, wide2, .. } = &self.scratch;
-        let mut keep = |name: &str, p, b: &Buf, from, rows, c| record(trace, gpu, name, p, b, from, rows, c);
-        copy_to_device(ids, &to_bytes(&table_rows(frames), i32::to_ne_bytes))?;
-        unsafe { fuego_codec_embed(ids.ptr as *const i32, f32s(&self.books), x.rows(0, n, DIM), n as i32, gpu.stream) };
+        let mut keep = |name: &str, p, b: &Buf, from, rows, c| if count == 1 { record(trace, gpu, name, p, b, from, rows, c) } else { Ok(()) };
+        gpu.fill(ids, &to_bytes(&table_rows(frames), i32::to_ne_bytes))?;
+        unsafe { fuego_codec_embed(ids.ptr as *const i32, f32s(&self.books), x.rows(0, total, DIM), total as i32, gpu.stream) };
         keep("latent", F32, x, 0, n, DIM)?;
         for (i, layer) in self.layers.iter().enumerate() {
             layer.run(gpu, x, y, wide, wide2, &self.rope, WINDOW, n, &mut carry)?;
             keep(&format!("layer.{i}"), F32, x, 0, n, DIM)?;
         }
-        let latent = x.rows(0, n, DIM);
-        unsafe { fuego_codec_norm(latent, f32s(&self.norm), std::ptr::null(), latent, n as i32, 0, RMS_EPS, gpu.stream) };
+        let latent = x.rows(0, total, DIM);
+        unsafe { fuego_codec_norm(latent, f32s(&self.norm), std::ptr::null(), latent, total as i32, 0, RMS_EPS, gpu.stream) };
         keep("transformer", F32, x, 0, n, DIM)?;
         self.upsample[0].run(gpu, x, 0, y, wide, n, &mut carry)?;
         keep("upsample.0", F32, y, LEAD, n * UPSAMPLE, DIM)?;
         self.upsample[1].run(gpu, y, LEAD, x, wide, n * UPSAMPLE, &mut carry)?;
         keep("upsample.1", F32, x, LEAD, n * HOPS, DIM)?;
 
-        // From here on every activation starts at row LEAD, with its history before it.
+        // From here on every line of an activation starts with LEAD rows for its history.
         let [mut a, mut b] = self.conv.each_ref();
         let mut t = n * HOPS;
-        let mut input = x.rows(LEAD, t, DIM) as *mut c_void;
+        let mut input = x.lines_as(F32, LEAD, count, t, DIM);
         if p == F16 {
-            let half = b.rows_as(p, LEAD, t, DIM);
-            unsafe { fuego_codec_to_half(input as *const f32, half, (t * DIM) as i64, gpu.stream) };
+            let half = b.lines_as(p, LEAD, count, t, DIM);
+            // All rows from the first new one on; the gaps are filled below.
+            let values = (count * (LEAD + t) - LEAD) * DIM;
+            unsafe { fuego_codec_to_half(input as *const f32, half, values as i64, gpu.stream) };
             input = half;
         }
-        carry.as_mut().unwrap().swap(gpu, input, self.first.history(), t, DIM * p.bytes())?;
-        self.first.apply(gpu, input, a.rows_as(p, LEAD, t, WIDTH), t, self.first.history(), false)?;
+        let history = self.first.history();
+        carry.as_mut().unwrap().swap(gpu, input, history, t, DIM * p.bytes())?;
+        self.first.apply_lines(gpu, (input, LEAD), (a.lines_as(p, LEAD, count, t, WIDTH), LEAD), count, t, history, false)?;
         keep("decoder.0", p, a, LEAD, t, WIDTH)?;
         for (i, block) in self.blocks.iter().enumerate() {
             block.run(gpu, a, LEAD, b, t, &mut carry)?;
@@ -291,11 +346,12 @@ impl Decoder {
             t *= STRIDES[i];
             keep(&format!("decoder.{}", i + 1), p, a, LEAD, t, block.out)?;
         }
-        let (rows, c) = (a.rows_as(p, LEAD, t, self.last.input), carry.as_mut().unwrap());
+        let (rows, c) = (a.lines_as(p, LEAD, count, t, self.last.input), carry.as_mut().unwrap());
         c.swap(gpu, rows, TAPS - 1, t, self.last.input * p.bytes())?;
-        assert_eq!(c.used, memory.bytes, "a stream carries all of its memory over");
-        self.last.run(gpu, rows, b.rows(0, t, 1), t, TAPS - 1)?;
-        let samples = download(b.rows(0, t, 1), t)?;
+        assert_eq!(c.used, bytes, "a stream carries all of its memory over");
+        let out = b.rows(0, count * t, 1);
+        self.last.run(gpu, rows, LEAD, out, count, t, TAPS - 1)?;
+        let samples = gpu.download(out, count * t)?;
         ok("a kernel launch", unsafe { fuego_cuda_last_error() })?;
         Ok(samples)
     }
@@ -340,8 +396,9 @@ mod tests {
         let mut rows = HOPS;
         for (i, stride) in STRIDES.iter().enumerate() {
             rows *= stride;
-            assert!((LEAD + CHUNK * rows) * (WIDTH >> (i + 1)) <= (CHUNK + MARGIN) * VALUES_PER_FRAME);
+            assert!((MAX_STREAMS * LEAD + CHUNK * rows) * (WIDTH >> (i + 1)) <= (CHUNK + MARGIN) * VALUES_PER_FRAME);
         }
+        assert!((MAX_STREAMS * LEAD + CHUNK * HOPS) * WIDTH <= (CHUNK + MARGIN) * VALUES_PER_FRAME);
     }
 
     #[test]

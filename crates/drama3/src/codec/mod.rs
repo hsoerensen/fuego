@@ -1,12 +1,17 @@
 //! The Drama 3 sound codec: ten codes per frame to mono 44.1 kHz samples, and voice clips to codes.
 
 mod audio_in;
+mod bf16;
+mod clips;
 mod decoder;
 mod encoder;
 mod ops;
 mod stream;
 
 pub use audio_in::{read_wav, Clip, MAX_CLIP_BYTES, MAX_CLIP_SECONDS};
+pub use bf16::SglangSamples;
+pub use clips::{ClipCodes, ClipEncoder, ClipMode, ClipSamples};
+pub use ops::MAX_STREAMS;
 pub use stream::StreamState;
 
 use crate::files::{check, Listed};
@@ -55,46 +60,99 @@ impl Codec {
 
     fn load_as(path: &str, precision: ops::Precision) -> Result<Self, String> {
         let store = open(path)?;
-        Ok(Self { gpu: ops::Gpu::new()?, decoder: decoder::Decoder::load(&store, precision)?, encoder: None, store, trace: None })
+        let gpu = ops::Gpu::new()?;
+        let decoder = decoder::Decoder::load(&gpu, &store, precision)?;
+        Ok(Self { gpu, decoder, encoder: None, store, trace: None })
     }
 
     /// `frames.len() * FRAME_SAMPLES` samples in [-1, 1]. Every call starts from silence. As in the
     /// reference, a code beyond its codebook counts as the last entry.
     pub fn decode(&mut self, frames: &[[u16; 10]]) -> Result<Vec<f32>, String> {
+        self.decode_with(frames, |_| {})
+    }
+
+    /// `decode`, with the same bytes, and pauses in which `between` can use the codec for something that must not
+    /// wait for the whole line, such as the next piece of a stream. A pause comes before every CHUNK frames of the
+    /// convolution stack, and in a line longer than that also after every layer before it. Nothing done in a
+    /// pause changes the line, and no error in it ends the line. Streams are what pauses are for: another whole
+    /// line in one takes and frees GPU memory, for which the engine may have to wait.
+    pub fn decode_with(&mut self, frames: &[[u16; 10]], mut between: impl FnMut(&mut Codec)) -> Result<Vec<f32>, String> {
         if frames.len() > MAX_FRAMES {
             return Err(format!("{} frames; the codec takes at most {MAX_FRAMES}", frames.len()));
         }
         if frames.is_empty() {
             return Ok(Vec::new());
         }
-        self.decoder.decode(&self.gpu, frames, &mut self.trace)
+        let whole = self.decoder.take_whole(&self.gpu, frames.len())?;
+        let mut trace = self.trace.take(); // of this line, not of what comes between
+        let made = self.decode_parts(&whole, frames, &mut trace, &mut between);
+        if made.is_err() {
+            let _ = self.gpu.wait(); // the buffers may still be in use
+        }
+        self.trace = trace;
+        self.decoder.give_back(whole);
+        made
+    }
+
+    fn decode_parts(
+        &mut self, whole: &decoder::Scratch, frames: &[[u16; 10]], trace: &mut Option<BTreeMap<String, Vec<f32>>>, between: &mut impl FnMut(&mut Codec),
+    ) -> Result<Vec<f32>, String> {
+        let mut samples = Vec::with_capacity(frames.len() * FRAME_SAMPLES);
+        let chunks = ops::chunks(frames.len()).len();
+        for part in 0..decoder::BEFORE_CHUNKS + chunks {
+            // Up to CHUNK frames, all layers together take less time than one part of the convolution stack.
+            if part >= decoder::BEFORE_CHUNKS || (part > 0 && chunks > 1) {
+                self.gpu.wait()?; // else `between` would wait for parts that are only queued
+                between(self);
+            }
+            self.decoder.decode_part(&self.gpu, whole, frames, part, &mut samples, trace)?;
+        }
+        Ok(samples)
     }
 
     /// Codes of mono samples at `SAMPLE_RATE`, one row per started frame.
     pub fn encode(&mut self, samples: &[f32]) -> Result<Vec<[u16; 10]>, String> {
-        if samples.is_empty() {
-            return Err("no samples to encode".into());
-        }
-        if samples.len() > MAX_FRAMES * FRAME_SAMPLES {
-            return Err(format!("{} samples; the codec takes at most {}", samples.len(), MAX_FRAMES * FRAME_SAMPLES));
-        }
         if self.encoder.is_none() {
             self.encoder = Some(encoder::Encoder::load(&self.store)?);
         }
-        self.encoder.as_ref().unwrap().encode(&self.gpu, samples, &mut self.trace)
+        self.encoder.as_mut().unwrap().encode(&self.gpu, samples, &mut self.trace)
     }
 }
 
-/// How many codes of these frames are beyond their codebook, so that the codec takes its last entry. The model
-/// draws from 4096 codes for every codebook, and nine of them have fewer entries.
+/// The ten codes of a frame the model made, for the codec. The model draws from 4096 codes for every codebook, and
+/// nine of them have fewer entries. The reference takes a code beyond its codebook as the last entry, so that is
+/// what the codec gets; the model hears the code it drew. A code that the model cannot draw is an error.
+pub fn frame_codes(frame: &crate::Frame) -> Result<[u16; 10], String> {
+    for (book, code) in frame[1..].iter().enumerate() {
+        if !(0..crate::CODEBOOK_SIZE as i32).contains(code) {
+            return Err(format!("code {code} for codebook {book} is not one the model can draw"));
+        }
+    }
+    Ok(std::array::from_fn(|c| (frame[c + 1] as usize).min(decoder::BOOK_SIZES[c] - 1) as u16))
+}
+
+/// How many codes of these frames are beyond their codebook, so that the codec takes its last entry.
 pub fn limited_codes(frames: &[crate::Frame]) -> usize {
     frames.iter().flat_map(|f| f[1..].iter().zip(decoder::BOOK_SIZES)).filter(|&(&code, size)| code >= size as i32).count()
 }
 
+/// 16-bit little-endian samples.
+pub fn pcm16(samples: &[f32]) -> Vec<u8> {
+    samples.iter().flat_map(|s| ((s.clamp(-1.0, 1.0) * 32767.0).round() as i16).to_le_bytes()).collect()
+}
+
 /// A mono 16-bit WAV file.
 pub fn wav_pcm16(samples: &[f32], rate: u32) -> Vec<u8> {
-    let bytes = samples.len() as u32 * 2;
-    let mut out = Vec::with_capacity(44 + bytes as usize);
+    let mut out = wav_header(samples.len(), rate);
+    out.reserve_exact(samples.len() * 2);
+    out.extend(pcm16(samples));
+    out
+}
+
+/// What stands before the samples of a mono 16-bit WAV file.
+pub fn wav_header(samples: usize, rate: u32) -> Vec<u8> {
+    let bytes = samples as u32 * 2;
+    let mut out = Vec::with_capacity(44);
     out.extend(b"RIFF");
     out.extend((36 + bytes).to_le_bytes());
     out.extend(b"WAVEfmt ");
@@ -107,7 +165,6 @@ pub fn wav_pcm16(samples: &[f32], rate: u32) -> Vec<u8> {
     out.extend(16u16.to_le_bytes());
     out.extend(b"data");
     out.extend(bytes.to_le_bytes());
-    out.extend(samples.iter().flat_map(|s| ((s.clamp(-1.0, 1.0) * 32767.0).round() as i16).to_le_bytes()));
     out
 }
 
@@ -141,12 +198,19 @@ mod tests {
     }
 
     #[test]
-    fn codes_beyond_their_codebook_are_counted() {
+    fn codes_beyond_their_codebook_are_limited_and_others_refused() {
         let mut frame = [1023; 11];
-        (frame[0], frame[1]) = (250_000, 4095); // the main token is no code
+        frame[1] = 4095;
+        assert_eq!(frame_codes(&frame).unwrap()[..2], [4095, 1023]);
         assert_eq!(limited_codes(&[frame]), 0);
         (frame[2], frame[7], frame[10]) = (1024, 1706, 4095);
+        assert_eq!(frame_codes(&frame).unwrap(), [4095, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023]);
         assert_eq!(limited_codes(&[[0; 11], frame]), 3);
+        for (at, code) in [(1, 4096), (1, -1), (2, 4096), (10, 4096), (10, -1)] {
+            let mut bad = frame;
+            bad[at] = code;
+            assert!(frame_codes(&bad).is_err(), "{at} {code}");
+        }
     }
 
     #[test]

@@ -2,9 +2,9 @@
 //! transformer, ten residual quantizers.
 //!
 //! The mirror image of the decoder, from the same layers and equally causal: history lies in the
-//! rows before row 0, and a clip starts from silence. A clip is encoded once and its codes are
-//! kept, so the buffers live only as long as the call. Everything is float32: the clip's codes steer
-//! every line spoken with it, and FP16 changes many of them.
+//! rows before row 0, and a clip starts from silence. The buffers stay between calls, sized for the
+//! longest clip so far (`Room`): about 240 MB for 30 s, about 680 MB for the longest one allowed.
+//! Everything is float32: the clip's codes steer every line spoken with it, and FP16 changes many of them.
 
 use super::ops::{Precision::F32, *};
 use super::{FRAME_SAMPLES, MAX_FRAMES};
@@ -136,9 +136,34 @@ pub(super) struct Encoder {
     downsample: Vec<(Conv, ConvNext)>,
     pre: Transformer,
     quantizers: Vec<Quantizer>,
+    room: Option<Room>,
+}
+
+/// Buffers for clips of up to `frames` frames. They stay between calls, because taking and freeing GPU memory
+/// may wait for every stream.
+struct Room { frames: usize, x: Buf, y: Buf, wide: Buf, wide2: Buf, projected: Buf, codes: DeviceBuf, conv: [Buf; 2] }
+
+impl Room {
+    fn new(gpu: &Gpu, frames: usize) -> Result<Self, String> {
+        let buf = |values: usize| Buf::new(gpu, values);
+        let conv = || buf(frames.min(CHUNK + MARGIN) * VALUES_PER_FRAME);
+        Ok(Self {
+            frames, x: buf(frames * HOPS * DIM)?, y: buf(frames * HOPS * DIM)?, wide: buf(frames * HOPS * FFN)?, wide2: buf(frames * HOPS * FFN)?,
+            projected: buf(frames * CODE_DIM)?, codes: gpu.alloc(frames * BOOK_SIZES.len() * 4)?, conv: [conv()?, conv()?],
+        })
+    }
 }
 
 impl Encoder {
+    /// Makes room for clips of `frames` frames.
+    pub fn reserve(&mut self, gpu: &Gpu, frames: usize) -> Result<(), String> {
+        if self.room.as_ref().is_none_or(|r| r.frames < frames) {
+            self.room = None; // first, so that not both need memory
+            self.room = Some(Room::new(gpu, frames.next_multiple_of(CHUNK))?);
+        }
+        Ok(())
+    }
+
     pub fn load(store: &SafetensorsStore) -> Result<Self, String> {
         Ok(Self {
             first: Conv::load_as(store, "encoder.block.0", WIDTH, 1, TAPS, 1, F32)?,
@@ -151,53 +176,56 @@ impl Encoder {
             }).collect::<Result<_, String>>()?,
             pre: Transformer::load(store, "quantizer.pre_module", 8, MAX_FRAMES, 128)?,
             quantizers: (0..BOOK_SIZES.len()).map(|c| Quantizer::load(store, c)).collect::<Result<_, _>>()?,
+            room: None,
         })
     }
 
     /// One row of codes per started frame; the last frame is filled up with zeros.
-    pub fn encode(&self, gpu: &Gpu, samples: &[f32], trace: &mut Trace) -> Result<Vec<[u16; 10]>, String> {
+    pub fn encode(&mut self, gpu: &Gpu, samples: &[f32], trace: &mut Trace) -> Result<Vec<[u16; 10]>, String> {
+        if samples.is_empty() {
+            return Err("no samples to encode".into());
+        }
+        if samples.len() > MAX_FRAMES * FRAME_SAMPLES {
+            return Err(format!("{} samples; the codec takes at most {}", samples.len(), MAX_FRAMES * FRAME_SAMPLES));
+        }
         gpu.forget_error();
+        let _idle = gpu.idle_at_end();
         let n = samples.len().div_ceil(FRAME_SAMPLES);
+        self.reserve(gpu, n)?;
+        let Some(Room { x, y, wide, wide2, projected, codes, conv, .. }) = &self.room else { unreachable!("reserved") };
         // Appends `rows` rows starting at row `from`.
         let mut keep = |name: &str, b: &Buf, from: usize, rows: usize, c: usize| -> Result<(), String> {
             if let Some(t) = trace {
-                t.entry(name.to_string()).or_default().extend(download(b.rows(from, rows, c), rows * c)?);
+                t.entry(name.to_string()).or_default().extend(gpu.download(b.rows(from, rows, c), rows * c)?);
             }
             Ok(())
         };
-        let (x, y) = (Buf::new(n * HOPS * DIM)?, Buf::new(n * HOPS * DIM)?);
-        self.convolutions(gpu, samples, n, &x, &mut keep)?;
-
-        let (wide, wide2) = (Buf::new(n * HOPS * FFN)?, Buf::new(n * HOPS * FFN)?);
+        self.convolutions(gpu, samples, n, conv, x, &mut keep)?;
         let t = n * HOPS;
-        self.transformer.run(gpu, &x, &y, &wide, &wide2, t, "encoder.layer", "encoder.transformer", &mut keep)?;
+        self.transformer.run(gpu, x, y, wide, wide2, t, "encoder.layer", "encoder.transformer", &mut keep)?;
         self.last.apply(gpu, x.rows(0, t, DIM) as *const _, y.rows(0, t, DIM) as *mut _, t, 0, false)?;
-        keep("latent", &y, 0, t, DIM)?;
-        let (mut from, mut to, mut t) = (&y, &x, t);
+        keep("latent", y, 0, t, DIM)?;
+        let (mut from, mut to, mut t) = (y, x, t);
         for (i, (down, mix)) in self.downsample.iter().enumerate() {
             t /= DOWNSAMPLE;
             down.apply(gpu, from.rows(0, t, DOWNSAMPLE * DIM) as *const _, to.rows(0, t, DIM) as *mut _, t, 0, false)?;
-            mix.run(gpu, to, from, &wide, t, &mut None)?;
+            mix.run(gpu, to, from, wide, t, &mut None)?;
             keep(&format!("downsample.{i}"), to, 0, t, DIM)?;
             (from, to) = (to, from);
         }
         // Two steps, so the result is back in y.
-        self.pre.run(gpu, &y, &x, &wide, &wide2, n, "layer", "transformer", &mut keep)?;
+        self.pre.run(gpu, y, x, wide, wide2, n, "layer", "transformer", &mut keep)?;
 
-        let (projected, codes) = (Buf::new(n * CODE_DIM)?, try_alloc(n * BOOK_SIZES.len() * 4)?);
         for (c, q) in self.quantizers.iter().enumerate() {
             q.run(gpu, y.rows(0, n, DIM), projected.rows(0, n, CODE_DIM), unsafe { (codes.ptr as *mut i32).add(c * n) }, n)?;
         }
-        let mut host = vec![0i32; n * BOOK_SIZES.len()];
-        ok("copy to host", unsafe { spark_cuda_memcpy_d2h(host.as_mut_ptr() as *mut _, codes.ptr, host.len() * 4) })?;
+        let host = gpu.download(codes.ptr as *const i32, n * BOOK_SIZES.len())?;
         ok("a kernel launch", unsafe { fuego_cuda_last_error() })?;
         Ok(to_frames(&host, n))
     }
 
     /// Samples to `n * HOPS` rows of DIM in `out`, in the same pieces as the decoder.
-    fn convolutions(&self, gpu: &Gpu, samples: &[f32], n: usize, out: &Buf, keep: Keep) -> Result<(), String> {
-        let buf = || Buf::new(n.min(CHUNK + MARGIN) * VALUES_PER_FRAME);
-        let bufs = [buf()?, buf()?];
+    fn convolutions(&self, gpu: &Gpu, samples: &[f32], n: usize, bufs: &[Buf; 2], out: &Buf, keep: Keep) -> Result<(), String> {
         let [mut a, mut b] = bufs.each_ref();
         for (from, start, end) in chunks(n) {
             // `lead` of the `t` rows come before the kept ones.
@@ -205,7 +233,7 @@ impl Encoder {
             let mut piece = samples[from * FRAME_SAMPLES..samples.len().min(end * FRAME_SAMPLES)].to_vec();
             piece.resize(t, 0.0);
             let bytes = to_bytes(&piece, f32::to_ne_bytes);
-            ok("copy to device", unsafe { spark_cuda_memcpy_h2d(b.rows(0, t, 1) as *mut _, bytes.as_ptr() as *const _, bytes.len()) })?;
+            gpu.send(b.rows(0, t, 1) as *mut _, &bytes)?;
             self.first.apply(gpu, b.rows(0, t, 1) as *const _, a.rows(0, t, WIDTH) as *mut _, t, 0, false)?;
             keep("conv.0", a, lead, t - lead, WIDTH)?;
             for (i, block) in self.blocks.iter().enumerate() {
@@ -267,8 +295,8 @@ mod tests {
             };
             let (x, projected, codes) = (upload(&rows).unwrap(), DeviceBuf::alloc(n * CODE_DIM * 4), DeviceBuf::alloc(n * 4));
             q.run(&gpu, x.ptr as *mut f32, projected.ptr as *mut f32, codes.ptr as *mut i32, n).unwrap();
-            let left = download(f32s(&x), n * DIM).unwrap();
-            let codes: Vec<usize> = download(f32s(&codes), n).unwrap().iter().map(|c| c.to_bits() as usize).collect();
+            let left = gpu.download(f32s(&x), n * DIM).unwrap();
+            let codes: Vec<usize> = gpu.download(f32s(&codes), n).unwrap().iter().map(|c| c.to_bits() as usize).collect();
             assert_eq!(codes[tied], 300, "of equal entries the first wins");
             for (r, row) in rows.chunks_exact(DIM).enumerate() {
                 assert_eq!(codes[r], nearest(&book, row), "{entries} entries, row {r}");

@@ -16,12 +16,13 @@
 #include <math.h>
 #include <stdint.h>
 
+#include "spark.h"
+
 namespace {
 
 constexpr int HEADS = 16;
 constexpr int HEAD_DIM = 64;
 constexpr int DIM = HEADS * HEAD_DIM;
-constexpr int MAX_WINDOW = 512;
 constexpr int CODEBOOKS = 10;
 constexpr int DW_TAPS = 7;
 
@@ -74,32 +75,58 @@ struct SiluMul {
     __device__ void operator()(int64_t i) const { gate[i] = gate[i] / (1.0f + expf(-gate[i])) * up[i]; }
 };
 
-// x += (y + bias) * gamma
+// Several lines in one buffer: `t` rows of each, `pitch` rows from one line to the next.
+__device__ __forceinline__ int64_t row_of_line(int64_t row, int t, int pitch) { return row / t * pitch + row % t; }
+
+// x += (y + bias) * gamma; the lines of x are `pitch` rows apart, those of y have no gaps.
 struct ScaledAdd {
-    float* x; const float* y; const float* bias; const float* gamma; int c;
+    float* x; const float* y; const float* bias; const float* gamma; int c, t, pitch;
     __device__ void operator()(int64_t i) const {
         int k = i % c;
-        x[i] += (bias ? y[i] + bias[k] : y[i]) * gamma[k];
+        float* to = x + row_of_line(i / c, t, pitch) * c + k;
+        // Written out: whether the compiler fuses x + y * gamma by itself depends on the code around it.
+        *to = fmaf(bias ? y[i] + bias[k] : y[i], gamma[k], *to);
     }
 };
 
 struct Depthwise {
-    const float* x; const float* w; const float* bias; float* y; int c;
+    const float* x; const float* w; const float* bias; float* y; int c, t, pitch;
     __device__ void operator()(int64_t i) const {
         int k = i % c;
+        const float* now = x + row_of_line(i / c, t, pitch) * c + k;
         float sum = bias[k];
-        for (int j = 0; j < DW_TAPS; ++j) sum += w[k * DW_TAPS + j] * x[i - (int64_t)(DW_TAPS - 1 - j) * c];
+        for (int j = 0; j < DW_TAPS; ++j) sum += w[k * DW_TAPS + j] * now[-(int64_t)(DW_TAPS - 1 - j) * c];
         y[i] = sum;
     }
 };
 
+// Moves `t` rows of c values of each line to where the lines are `to_pitch` rows apart.
+struct MoveRows {
+    const float* from; float* to; int c, t, from_pitch, to_pitch;
+    __device__ void operator()(int64_t i) const {
+        to[row_of_line(i / c, t, to_pitch) * c + i % c] = from[row_of_line(i / c, t, from_pitch) * c + i % c];
+    }
+};
+
+// Four-byte words between each line's own memory [rows, width] and `rows` rows of the line at x.
+struct CarryRows {
+    uint32_t* kept[MAX_LINES]; uint32_t* x; int64_t line_pitch, pitch, width; int rows, save;
+    __device__ void operator()(int64_t i) const {
+        int64_t line = i / (rows * width), word = i % (rows * width);
+        uint32_t* here = x + line * line_pitch + word / width * pitch + word % width;
+        if (save) kept[line][word] = *here;
+        else *here = kept[line][word];
+    }
+};
+
 // q and k of a [q | k | v] row, by the row's cos and sin in BF16 (the precision of the checkpoint's table).
+// Each line has `t` rows, the first at table row `start`.
 struct Rope {
-    float* qkv; const __nv_bfloat16* table;
+    float* qkv; const __nv_bfloat16* table; int t_line; int start[MAX_LINES];
     __device__ void operator()(int64_t i) const {
         int64_t t = i / DIM;               // i counts the DIM pairs of q and k
         int pair = i % DIM;
-        const __nv_bfloat16* f = table + (t * (HEAD_DIM / 2) + pair % (HEAD_DIM / 2)) * 2;
+        const __nv_bfloat16* f = table + ((start[t / t_line] + t % t_line) * (HEAD_DIM / 2) + pair % (HEAD_DIM / 2)) * 2;
         float c = __bfloat162float(f[0]), s = __bfloat162float(f[1]);
         float* p = qkv + t * 3 * DIM + 2 * pair;
         float a = p[0], b = p[1];
@@ -141,39 +168,96 @@ __global__ void norm_kernel(const float* x, const float* w, const float* bias, f
     }
 }
 
-// One block per row and head, one thread per key of the window (t - window, t]. The `history` rows
-// before qkv are keys and values too; there is nothing before them.
-__global__ void attention_kernel(const float* qkv, float* out, int history) {
-    __shared__ float weight[MAX_WINDOW];
-    __shared__ float shared[MAX_WINDOW / 32];
-    const int window = blockDim.x;
-    int64_t t = blockIdx.x / HEADS;
-    int h = blockIdx.x % HEADS, j = threadIdx.x;
-    const float* q = qkv + t * 3 * DIM + h * HEAD_DIM;
-    int64_t key = t - (window - 1) + j;
-    float score = -INFINITY;
-    if (key >= -history) {
-        const float* k = qkv + key * 3 * DIM + DIM + h * HEAD_DIM;
-        float dot = 0.0f;
-        for (int d = 0; d < HEAD_DIM; ++d) dot += q[d] * k[d];
-        score = dot * 0.125f;  // 1 / sqrt(64)
+// A block does `group` rows of one head, at most CODEC_GROUP, so that these rows share one read of their keys and values.
+// Thread j weighs key j of each row's window (t - window, t]. The `history` rows before a line's first are
+// keys and values too; there is nothing before them. qkv holds `t_line` rows of each line, `pitch` rows
+// apart, and out the same rows without gaps.
+struct Lines { int t_line, pitch, group; int history[MAX_LINES]; };
+template <int WINDOW>
+__global__ void __launch_bounds__(WINDOW) attention_kernel(const float* qkv, float* out, Lines lines) {
+    constexpr int WARPS = WINDOW / 32, MINE = CODEC_GROUP * HEAD_DIM / WINDOW;
+    __shared__ alignas(16) float queries[HEAD_DIM][CODEC_GROUP];
+    __shared__ float weight[CODEC_GROUP][WINDOW];
+    __shared__ float part[CODEC_GROUP][WARPS];
+    const int groups = (lines.t_line + lines.group - 1) / lines.group, h = blockIdx.x % HEADS, j = threadIdx.x, warp = j / 32;
+    const int line = blockIdx.x / HEADS / groups, first = blockIdx.x / HEADS % groups * lines.group;
+    const int rows = min(lines.group, lines.t_line - first), history = lines.history[line];
+    // Row r of the group sees key c of the block as key c - r of its window.
+    const int oldest = first - (WINDOW - 1), keys = WINDOW - 1 + rows;
+    qkv += (int64_t)line * lines.pitch * 3 * DIM + h * HEAD_DIM;
+    for (int i = j; i < rows * HEAD_DIM; i += WINDOW) {
+        const int r = i / HEAD_DIM, d = i % HEAD_DIM;
+        queries[d][r] = qkv[(int64_t)(first + r) * 3 * DIM + d];
     }
-    weight[j] = score;
     __syncthreads();
-    float top = -INFINITY;
-    for (int i = 0; i < window; ++i) top = fmaxf(top, weight[i]);
-    __syncthreads();
-    float e = key >= -history ? expf(score - top) : 0.0f;
-    float total = block_sum(e, shared);
-    weight[j] = e / total;
-    __syncthreads();
-    if (j < HEAD_DIM) {
-        float sum = 0.0f;
-        for (int i = 0; i < window; ++i) {
-            int64_t r = t - (window - 1) + i;
-            if (r >= -history) sum += weight[i] * qkv[r * 3 * DIM + 2 * DIM + h * HEAD_DIM + j];
+    for (int c = j; c < keys; c += WINDOW) {
+        const int key = oldest + c;
+        const float* k = qkv + (int64_t)key * 3 * DIM + DIM;
+        float dot[CODEC_GROUP];
+#pragma unroll
+        for (int r = 0; r < CODEC_GROUP; ++r) dot[r] = 0.0f;
+        if (key >= -history) {
+            for (int d = 0; d < HEAD_DIM; ++d) {
+                const float kd = k[d];
+#pragma unroll
+                for (int r = 0; r < CODEC_GROUP; r += 4) {
+                    if (r >= rows) break;
+                    const float4 q = *(const float4*)(queries[d] + r);
+                    dot[r] = fmaf(q.x, kd, dot[r]); dot[r + 1] = fmaf(q.y, kd, dot[r + 1]);
+                    dot[r + 2] = fmaf(q.z, kd, dot[r + 2]); dot[r + 3] = fmaf(q.w, kd, dot[r + 3]);
+                }
+            }
         }
-        out[t * DIM + h * HEAD_DIM + j] = sum;
+#pragma unroll
+        for (int r = 0; r < CODEC_GROUP; ++r) {
+            const int i = c - r;
+            if (r < rows && i >= 0 && i < WINDOW) weight[r][i] = key >= -history ? dot[r] * 0.125f : -INFINITY;  // 1 / sqrt(64)
+        }
+    }
+    __syncthreads();
+    // Softmax of each row over its window.
+    for (int r = 0; r < rows; ++r) {
+        float top = weight[r][j];
+        for (int off = 16; off > 0; off >>= 1) top = fmaxf(top, __shfl_xor_sync(0xFFFFFFFFu, top, off));
+        if (j % 32 == 0) part[r][warp] = top;
+    }
+    __syncthreads();
+    float mine[CODEC_GROUP];
+    for (int r = 0; r < rows; ++r) {
+        float top = -INFINITY;
+        for (int w = 0; w < WARPS; ++w) top = fmaxf(top, part[r][w]);
+        mine[r] = oldest + r + j >= -history ? expf(weight[r][j] - top) : 0.0f;
+    }
+    __syncthreads();
+    for (int r = 0; r < rows; ++r) {
+        const float v = warp_sum(mine[r]);
+        if (j % 32 == 0) part[r][warp] = v;
+    }
+    __syncthreads();
+    for (int r = 0; r < rows; ++r) {
+        float total = 0.0f;
+        for (int w = 0; w < WARPS; ++w) total += part[r][w];
+        weight[r][j] = mine[r] / total;
+    }
+    __syncthreads();
+    // Thread j sums value j % 64 of every (WINDOW / 64)th row.
+    const int d = j % HEAD_DIM, r0 = j / HEAD_DIM;
+    float sum[MINE];
+#pragma unroll
+    for (int m = 0; m < MINE; ++m) sum[m] = 0.0f;
+    for (int c = max(0, -history - oldest); c < keys; ++c) {
+        const float v = qkv[(int64_t)(oldest + c) * 3 * DIM + 2 * DIM + d];
+#pragma unroll
+        for (int m = 0; m < MINE; ++m) {
+            const int r = r0 + m * (WINDOW / HEAD_DIM), i = c - r;
+            if (r < rows && i >= 0 && i < WINDOW) sum[m] = fmaf(weight[r][i], v, sum[m]);
+        }
+    }
+    out += ((int64_t)line * lines.t_line + first) * DIM + h * HEAD_DIM + d;
+#pragma unroll
+    for (int m = 0; m < MINE; ++m) {
+        const int r = r0 + m * (WINDOW / HEAD_DIM);
+        if (r < rows) out[(int64_t)r * DIM] = sum[m];
     }
 }
 
@@ -185,12 +269,9 @@ struct ConvArgs {
     int lines, t, in, out, taps, dilation, x_rows, x_start, history, y_rows, y_start, add, half;
 };
 
-constexpr int CONV_ROWS = 128;   // output rows of a block
-constexpr int CONV_COLS = 96;    // output channels of a block
 constexpr int CONV_TAPS = 7;
 constexpr int CONV_HALO = 54;    // (7 taps - 1) * dilation 9
-constexpr int CONV_THREADS = 128;
-constexpr int SLICE_BYTES = 32;  // input channels handled at a time, in bytes
+static_assert(CONV_THREADS == CONV_ROWS / CONV_R * (CONV_COLS / 4 / CONV_V), "a thread for every sum");
 
 // v + sin(a v)^2 / a. sin^2 has period pi, so only the fraction of a v / pi matters.
 // The Snake activation as in the Descript Audio Codec (MIT, LICENSES/descript-audio-codec.txt).
@@ -218,8 +299,8 @@ __device__ __forceinline__ void load_f32(const ConvArgs& a, const float* x, cons
 }
 
 // Weights are packed [output block][slice][tap][channel in slice][output].
-__global__ void conv_f32_kernel(ConvArgs a) {
-    constexpr int K = SLICE_BYTES / 4, R = 4, V = 6;  // a thread sums 4 rows of 6 x 4 outputs
+__global__ void __launch_bounds__(CONV_THREADS) conv_f32_kernel(ConvArgs a) {
+    constexpr int K = SLICE_BYTES / 4, R = CONV_R, V = CONV_V;
     __shared__ alignas(16) float xs[K * (CONV_ROWS + CONV_HALO)];
     __shared__ alignas(16) float ws[CONV_TAPS * K * CONV_COLS];
     const int col_blocks = (a.out + CONV_COLS - 1) / CONV_COLS, row_blocks = (a.t + CONV_ROWS - 1) / CONV_ROWS;
@@ -228,7 +309,7 @@ __global__ void conv_f32_kernel(ConvArgs a) {
     const int halo = (a.taps - 1) * a.dilation, slices = (a.in + K - 1) / K, step = a.taps * K * CONV_COLS;
     const float* x = (const float*)a.x + (line * a.x_rows + a.x_start) * a.in;
     const float* w = (const float*)a.w + (int64_t)col_block * slices * step;
-    const int row = threadIdx.x / 4 * R, col = threadIdx.x % 4 * V;
+    const int row = threadIdx.x / (CONV_COLS / 4 / V) * R, col = threadIdx.x % (CONV_COLS / 4 / V) * V;
     float4 sum[R][V];
 #pragma unroll
     for (int r = 0; r < R; ++r)
@@ -250,8 +331,8 @@ __global__ void conv_f32_kernel(ConvArgs a) {
                     float4 q = wk[i * (CONV_COLS / 4) + v];
 #pragma unroll
                     for (int r = 0; r < R; ++r) {
-                        sum[r][v].x += q.x * in[r]; sum[r][v].y += q.y * in[r];
-                        sum[r][v].z += q.z * in[r]; sum[r][v].w += q.w * in[r];
+                        sum[r][v].x = fmaf(q.x, in[r], sum[r][v].x); sum[r][v].y = fmaf(q.y, in[r], sum[r][v].y);
+                        sum[r][v].z = fmaf(q.z, in[r], sum[r][v].z); sum[r][v].w = fmaf(q.w, in[r], sum[r][v].w);
                     }
                 }
             }
@@ -289,15 +370,14 @@ __device__ __forceinline__ void multiply_add(float c[4], const uint32_t a[4], co
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
 }
 
-// FP16 on tensor cores. Weights are packed [panel of 32 outputs][slice][tap][output][channel in
+// FP16 on tensor cores. Weights are packed [panel of CONV_PANEL outputs][slice][tap][output][channel in
 // slice]. A warp sums 16 * M rows of 8 * N outputs; a block has WR x WC warps. Many rows per block
 // share one read of the weights; small blocks spread a short input over more of the GPU.
-constexpr int PANEL = 32;
 template <int M_, int N_, int WR_, int WC_>
 struct Shape {
     static constexpr int M = M_, N = N_, WR = WR_, WC = WC_;
     static constexpr int ROWS = 16 * M * WR, COLS = 8 * N * WC, THREADS = 32 * WR * WC;
-    static_assert(COLS % PANEL == 0 && N % 2 == 0, "whole panels and pairs of tiles");
+    static_assert(COLS % CONV_PANEL == 0 && N % 2 == 0, "whole panels and pairs of tiles");
 };
 
 // The same Snake for FP16 results: a short series for sin(pi f), |f| <= 1/2, off by at most 4e-6.
@@ -316,9 +396,9 @@ __global__ void conv_f16_kernel(ConvArgs a) {
     const int col_blocks = (a.out + S::COLS - 1) / S::COLS, row_blocks = (a.t + S::ROWS - 1) / S::ROWS;
     const int col_block = blockIdx.x % col_blocks, row_block = blockIdx.x / col_blocks % row_blocks;
     const int64_t line = blockIdx.x / col_blocks / row_blocks;
-    const int halo = (a.taps - 1) * a.dilation, slices = (a.in + K - 1) / K, step = a.taps * K * PANEL;
+    const int halo = (a.taps - 1) * a.dilation, slices = (a.in + K - 1) / K, step = a.taps * K * CONV_PANEL;
     const int64_t panel_size = (int64_t)slices * step;
-    const int first_panel = col_block * (S::COLS / PANEL), panels = (a.out + PANEL - 1) / PANEL;
+    const int first_panel = col_block * (S::COLS / CONV_PANEL), panels = (a.out + CONV_PANEL - 1) / CONV_PANEL;
     const int first_row = row_block * S::ROWS;
     const half* x = (const half*)a.x + (line * a.x_rows + a.x_start) * a.in;
     const half* w = (const half*)a.w + first_panel * panel_size;
@@ -332,7 +412,7 @@ __global__ void conv_f16_kernel(ConvArgs a) {
         for (int n = 0; n < N; ++n)
 #pragma unroll
             for (int j = 0; j < 4; ++j) sum[m][n][j] = 0.0f;
-    constexpr int PER_TAP = PANEL * K / 8, PANELS = S::COLS / PANEL;  // vectors of a panel
+    constexpr int PER_TAP = CONV_PANEL * K / 8, PANELS = S::COLS / CONV_PANEL;  // vectors of a panel
     constexpr int XN = ((S::ROWS + CONV_HALO) * (K / 4) + S::THREADS - 1) / S::THREADS;
     constexpr int WN = (CONV_TAPS * PER_TAP * PANELS + S::THREADS - 1) / S::THREADS;
     uint2 next_x[XN];
@@ -421,9 +501,8 @@ int blocks_of(const ConvArgs& a) { return a.lines * ((a.t + S::ROWS - 1) / S::RO
 template <class S>
 void run_f16(const ConvArgs& a, cudaStream_t s) { conv_f16_kernel<S><<<blocks_of<S>(a), S::THREADS, 0, s>>>(a); }
 
-using Large = Shape<2, 12, 8, 1>;  // 256 rows, 96 outputs
-using Small = Shape<1, 2, 2, 2>;   // 32 rows, 32 outputs
-constexpr int FEW_BLOCKS = 48;     // about one per core of the GPU; fewer Large blocks leave it idle
+using Large = Shape<CONV_LARGE[0], CONV_LARGE[1], CONV_LARGE[2], CONV_LARGE[3]>;
+using Small = Shape<CONV_SMALL[0], CONV_SMALL[1], CONV_SMALL[2], CONV_SMALL[3]>;
 
 // tanh(conv(snake(x)) + bias) onto one channel. A warp walks down 32 rows; every lane keeps the
 // partial sums of the seven rows its channels still contribute to.
@@ -470,11 +549,12 @@ bool rows_fit(const ConvArgs& a) {
 
 extern "C" {
 
-// A stream and a cuBLAS handle that works on it. Both are null after an error.
+// A stream and a cuBLAS handle that works on it. Both are null after an error. The stream does not wait for the
+// default one, nor the other way round, so every copy and every clearing for it must be on it too.
 int fuego_codec_open(cudaStream_t* s, cublasHandle_t* blas) {
     *s = nullptr;
     *blas = nullptr;
-    int rc = cudaStreamCreate(s);
+    int rc = cudaStreamCreateWithFlags(s, cudaStreamNonBlocking);
     if (rc != 0) { *s = nullptr; return rc; }
     rc = cublasCreate(blas);
     if (rc == 0 && (rc = cublasSetStream(*blas, *s)) == 0) return 0;
@@ -484,6 +564,16 @@ int fuego_codec_open(cudaStream_t* s, cublasHandle_t* blas) {
     *blas = nullptr;
     return rc;
 }
+
+// To or from the host, in the order of the stream. On a machine whose GPU reads the host's memory itself, the copy may
+// still run when this returns: wait for the stream before the host memory is used or freed.
+int fuego_codec_copy(void* to, const void* from, int64_t bytes, cudaStream_t s) {
+    return cudaMemcpyAsync(to, from, bytes, cudaMemcpyDefault, s);
+}
+
+int fuego_codec_clear(void* p, int64_t bytes, cudaStream_t s) { return cudaMemsetAsync(p, 0, bytes, s); }
+
+int fuego_codec_wait(cudaStream_t s) { return cudaStreamSynchronize(s); }
 
 void fuego_codec_close(cudaStream_t s, cublasHandle_t blas) {
     cudaStreamSynchronize(s);
@@ -504,7 +594,8 @@ int fuego_codec_conv(const ConvArgs* a, cudaStream_t s) {
     if (blocks <= 0) return 0;
     if (a->half) {
         if (a->in % 4 || a->out % 2) return (int)cudaErrorInvalidValue;  // vector reads and writes
-        if (a->t <= Small::ROWS || blocks_of<Large>(*a) < FEW_BLOCKS) run_f16<Small>(*a, s);
+        // Fewer Large blocks than cores leave the GPU idle.
+        if (a->t <= Small::ROWS || blocks_of<Large>(*a) < GPU_CORES) run_f16<Small>(*a, s);
         else run_f16<Large>(*a, s);
         return 0;
     }
@@ -536,13 +627,43 @@ void fuego_codec_silu_mul(float* gate, const float* up, int c, int t, cudaStream
     each((int64_t)t * c, SiluMul{gate, up}, s);
 }
 void fuego_codec_scaled_add(float* x, const float* y, const float* bias, const float* gamma, int c, int t, cudaStream_t s) {
-    each((int64_t)t * c, ScaledAdd{x, y, bias, gamma, c}, s);
+    each((int64_t)t * c, ScaledAdd{x, y, bias, gamma, c, t, t}, s);
 }
-void fuego_codec_depthwise(const float* x, const float* w, const float* bias, float* y, int c, int t, cudaStream_t s) {
-    each((int64_t)t * c, Depthwise{x, w, bias, y, c}, s);
+void fuego_codec_lines_scaled_add(
+    float* x, const float* y, const float* bias, const float* gamma, int c, int lines, int t, int pitch, cudaStream_t s
+) {
+    each((int64_t)lines * t * c, ScaledAdd{x, y, bias, gamma, c, t, pitch}, s);
 }
-void fuego_codec_rope(float* qkv, const void* table, int t, cudaStream_t s) {
-    each((int64_t)t * DIM, Rope{qkv, (const __nv_bfloat16*)table}, s);
+void fuego_codec_depthwise(const float* x, const float* w, const float* bias, float* y, int c, int lines, int t, int pitch, cudaStream_t s) {
+    each((int64_t)lines * t * c, Depthwise{x, w, bias, y, c, t, pitch}, s);
+}
+// `start`: the table row of each line's first row.
+int fuego_codec_rope(float* qkv, const void* table, const int* start, int lines, int t, cudaStream_t s) {
+    if (lines < 1 || lines > MAX_LINES || t < 1) return (int)cudaErrorInvalidValue;
+    Rope rope{qkv, (const __nv_bfloat16*)table, t, {}};
+    for (int i = 0; i < lines; ++i) rope.start[i] = start[i];
+    each((int64_t)lines * t * DIM, rope, s);
+    return 0;
+}
+// `from` and `to` are the first row of the first line.
+void fuego_codec_move_rows(const float* from, int from_pitch, float* to, int to_pitch, int c, int lines, int t, cudaStream_t s) {
+    each((int64_t)lines * t * c, MoveRows{from, to, c, t, from_pitch, to_pitch}, s);
+}
+// fuego_codec_carry for several lines, whose first new rows are `line_pitch` bytes apart, each with its
+// own memory. All byte counts are multiples of four.
+int fuego_codec_lines_carry(
+    void* x, void* const* kept, int lines, int64_t line_pitch, int rows, int t, int64_t width, int64_t pitch, cudaStream_t s
+) {
+    if (lines < 1 || lines > MAX_LINES || rows < 1 || width > pitch || (rows + t) * pitch > line_pitch) return (int)cudaErrorInvalidValue;
+    if (line_pitch % 4 || width % 4 || pitch % 4) return (int)cudaErrorInvalidValue;
+    uint32_t* before = (uint32_t*)((char*)x - rows * pitch);
+    CarryRows carry{{}, before, line_pitch / 4, pitch / 4, width / 4, rows, 0};
+    for (int i = 0; i < lines; ++i) carry.kept[i] = (uint32_t*)kept[i];
+    each(lines * rows * carry.width, carry, s);
+    carry.x = before + t * carry.pitch;
+    carry.save = 1;
+    each(lines * rows * carry.width, carry, s);
+    return 0;
 }
 // Puts the `rows` rows in `kept` before the `t` rows at x, then keeps the last `rows` of them all. Rows
 // at x are `pitch` bytes apart, and `width` bytes of each are carried.
@@ -555,10 +676,19 @@ int fuego_codec_carry(void* x, void* kept, int rows, int t, int64_t width, int64
 void fuego_codec_norm(const float* x, const float* w, const float* bias, float* y, int t, int center, float eps, cudaStream_t s) {
     norm_kernel<<<t, 256, 0, s>>>(x, w, bias, y, center, eps);
 }
-// `window` rows per query, itself included: a multiple of 32 from HEAD_DIM to MAX_WINDOW.
-int fuego_codec_attention(const float* qkv, float* out, int t, int window, int history, cudaStream_t s) {
-    if (history < 0 || window < HEAD_DIM || window > MAX_WINDOW || window % 32) return (int)cudaErrorInvalidValue;
-    attention_kernel<<<t * HEADS, window, 0, s>>>(qkv, out, history);
+// `window` rows per query, itself included: 128 or 512. qkv is the first
+// new row of the first of the lines, which are `pitch` rows apart; `history` rows before each are read.
+int fuego_codec_lines_attention(const float* qkv, float* out, int lines, int t, int pitch, int window, const int* history, cudaStream_t s) {
+    if (lines < 1 || lines > MAX_LINES || t < 1 || (window != 128 && window != 512)) return (int)cudaErrorInvalidValue;
+    // Few rows go to more blocks, so that all cores have work.
+    Lines all{t, pitch, min(CODEC_GROUP, max(1, lines * t * HEADS / (2 * GPU_CORES))), {}};
+    for (int i = 0; i < lines; ++i) {
+        if (history[i] < 0 || (lines > 1 && history[i] > pitch - t)) return (int)cudaErrorInvalidValue;
+        all.history[i] = history[i];
+    }
+    const int blocks = lines * ((t + all.group - 1) / all.group) * HEADS;
+    if (window == 512) attention_kernel<512><<<blocks, 512, 0, s>>>(qkv, out, all);
+    else attention_kernel<128><<<blocks, 128, 0, s>>>(qkv, out, all);
     return 0;
 }
 

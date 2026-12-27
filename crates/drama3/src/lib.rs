@@ -13,12 +13,15 @@ mod packed;
 mod prompt;
 pub mod record;
 mod sampling;
+mod spark;
 
 pub use codec::Codec;
 pub use config::Drama3Config;
-pub use engine::{Drama3Runner, RowCheck, Sampled, Snapshot};
+pub use engine::batch::{BatchError, Drama3Batch, LineId, StepOut, MAX_LINES, PROMPT_TIME};
+pub use engine::{Drama3Runner, JoinedPrompts, RowCheck, Sampled, Snapshot};
 pub use prompt::{build_prompt, Prompt, SpokenPart};
 pub use sampling::{ras_window, SamplerParams, CODE_TOP_K, RAS_TEMPERATURE, RAS_TOP_K, RAS_TOP_P, RAS_WINDOW};
+pub use spark::DEFAULT_MAX_SEQ;
 
 pub const NUM_CODEBOOKS: usize = 10;
 pub const CODEBOOK_SIZE: usize = 4096;

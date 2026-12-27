@@ -10,10 +10,15 @@ use super::once::Products;
 use super::packed::pack;
 use super::{ras_window, Drama3Config, Frame, Prompt, SamplerParams, CODEBOOK_SIZE, NUM_CODEBOOKS, RAS_WINDOW};
 use fuego_model::safetensors::{SafetensorsStore, TensorMeta};
+use crate::spark::{PASS_ROWS, PROMPT_ROWS};
 use crate::ffi::*;
 use fuego_kernels::*;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
+
+/// Several lines at once; a child of this module, because it runs on this module's weights.
+#[path = "batch.rs"]
+pub mod batch;
 
 const H: usize = 2048;
 const COLS: usize = NUM_CODEBOOKS + 1;
@@ -32,8 +37,8 @@ const GDN_STATE: usize = LINEAR_HEADS * 128 * 128 * 4;
 const CONV_STATE: usize = 3 * LINEAR_QKV * 2;
 const SHARED_LAYERS: usize = 4;
 const TOWER_LAYERS: usize = SHARED_LAYERS + NUM_CODEBOOKS - 1;
-/// Rows per prefill pass; bounds the scratch memory.
-const CHUNK: usize = 1024;
+/// Rows of one sequence per prompt pass.
+const CHUNK: usize = PROMPT_ROWS;
 const CANDIDATES: usize = CODEBOOK_SIZE + 1;
 
 const STEP_AT: usize = std::mem::size_of::<SamplerParams>();
@@ -46,6 +51,53 @@ fn at(buf: &DeviceBuf, bytes: usize) -> *mut c_void {
 
 fn bytes_of(v: &[i32]) -> Vec<u8> {
     v.iter().flat_map(|x| x.to_ne_bytes()).collect()
+}
+
+/// Distance between queries, offset of a gate from its query, rotary pairs interleaved. The backbone's
+/// q_proj interleaves [query, gate] per head; the tower's wqkv holds all queries, then all gates.
+const TEXT_LAYOUT: (i32, i32, bool) = (512, 256, false);
+const TOWER_LAYOUT: (i32, i32, bool) = (256, ATTN as i32, true);
+
+/// The sampler's input: settings, step and the window of the last main tokens (STEP_AT, WINDOW_AT).
+fn control(params: &SamplerParams, step: u32, rows: &[Frame]) -> Vec<u8> {
+    let mut control = Vec::with_capacity(WINDOW_AT + RAS_WINDOW * 4);
+    control.extend(params.seed.to_ne_bytes());
+    control.extend(params.temperature.to_ne_bytes());
+    control.extend(params.top_p.to_ne_bytes());
+    control.extend(params.top_k.to_ne_bytes());
+    control.extend(params.greedy.to_ne_bytes());
+    control.extend(step.to_ne_bytes());
+    control.extend(bytes_of(&ras_window(rows)));
+    control
+}
+
+/// Captures `pass` without running it. A pass may depend on nothing but device memory at fixed
+/// addresses. During a capture CUDA refuses calls such as cudaMalloc in every thread of the process, so
+/// captures belong into loading.
+fn capture(stream: CudaStream, pass: impl FnOnce() -> Result<(), String>) -> Result<CudaGraphExec, String> {
+    unsafe { fuego_cuda_last_error() }; // of an earlier call; the check below must not see it
+    let rc = unsafe { spark_cuda_graph_begin(stream) };
+    if rc != 0 {
+        return Err(format!("graph capture did not start: CUDA error {rc}"));
+    }
+    let done = pass();
+    let mut exec: CudaGraphExec = std::ptr::null_mut();
+    let rc = unsafe { spark_cuda_graph_end_instantiate(stream, &mut exec) };
+    // Launches return nothing; a graph that lacks one of them must not be kept.
+    let launch = unsafe { fuego_cuda_last_error() };
+    if done.is_err() || rc != 0 || launch != 0 {
+        if !exec.is_null() {
+            unsafe { spark_cuda_graph_destroy(exec) };
+        }
+        done?;
+        return Err(format!("graph capture failed: CUDA error {rc}, launch {launch}"));
+    }
+    Ok(exec)
+}
+
+fn launch(graph: CudaGraphExec, stream: CudaStream) -> Result<(), String> {
+    let rc = unsafe { spark_cuda_graph_launch(graph, stream) };
+    if rc != 0 { Err(format!("graph launch failed: CUDA error {rc}")) } else { Ok(()) }
 }
 
 fn upload(dst: *mut c_void, src: &[u8]) {
@@ -292,7 +344,8 @@ fn rope_table(theta: f64, max_seq: usize) -> DeviceBuf {
     device(&t)
 }
 
-/// Buffers every pass reuses, sized for CHUNK rows.
+/// Buffers every pass reuses. One sequence has at most CHUNK rows in a pass; a pass over several
+/// takes all their rows, at most PASS_ROWS.
 struct Scratch {
     normed: DeviceBuf, out: DeviceBuf, wide_a: DeviceBuf, wide_b: DeviceBuf, wide_c: DeviceBuf,
     small_a: DeviceBuf, small_b: DeviceBuf, router: DeviceBuf, ids: DeviceBuf, route: DeviceBuf, perm: DeviceBuf,
@@ -302,15 +355,16 @@ struct Scratch {
 
 impl Scratch {
     fn new() -> Self {
-        let rows = |bytes: usize| DeviceBuf::alloc(CHUNK * bytes);
+        let all = |bytes: usize| DeviceBuf::alloc(PASS_ROWS * bytes);
         Self {
-            normed: rows(H * 2), out: rows(H * 2),
-            wide_a: rows(PROJ * 2), wide_b: rows(LINEAR_QKV * 2), wide_c: rows(LINEAR_QKV * 2),
-            small_a: rows(LINEAR_HEADS * 2), small_b: rows(LINEAR_HEADS * 2),
-            router: rows(EXPERTS * 4), ids: rows(TOP_K * 4), route: rows(TOP_K * 4), perm: rows(TOP_K * 4),
-            items: rows(TOP_K * 3 * 4), xq: rows(TOP_K * EXPERT_I), xs: rows(TOP_K * 4 * 4),
-            act: rows(TOP_K * EXPERT_I * 2), pair_out: rows(TOP_K * H * 2),
-            tower_x: rows(H * 2), tower_e: rows(H * 2), tower_extra: rows(H * 2),
+            normed: all(H * 2), out: all(H * 2),
+            // wide_c holds values of the linear attention, or the output of the shared expert.
+            wide_a: all(PROJ * 2), wide_b: all(LINEAR_QKV * 2), wide_c: all(LINEAR_V * 2),
+            small_a: all(LINEAR_HEADS * 2), small_b: all(LINEAR_HEADS * 2),
+            router: all(EXPERTS * 4), ids: all(TOP_K * 4), route: all(TOP_K * 4), perm: all(TOP_K * 4),
+            items: all(TOP_K * 3 * 4), xq: all(TOP_K * EXPERT_I), xs: all(TOP_K * 4 * 4),
+            act: all(TOP_K * EXPERT_I * 2), pair_out: all(TOP_K * H * 2),
+            tower_x: all(H * 2), tower_e: all(H * 2), tower_extra: all(H * 2),
             logits: DeviceBuf::alloc(CANDIDATES * 4),
             mass: DeviceBuf::alloc(66 * 8),
         }
@@ -327,6 +381,22 @@ pub struct RowCheck {
     pub blocks: Vec<(String, f64, f64)>,
     /// Blocks whose packed output is not added exactly to the stream they read.
     pub misplaced: Vec<String>,
+}
+
+/// Where the state of one sequence is: the runner's own, or a slot of a batch, in the same layout.
+#[derive(Clone, Copy)]
+struct Place {
+    linear: *mut c_void,
+    conv: *mut c_void,
+    /// [cache, max_seq, 512] BF16
+    kv: *mut c_void,
+    /// Position of the first row of a pass, for the backbone and for the tower.
+    pos: *const i32,
+    tower_pos: *const i32,
+}
+
+fn past(ptr: *mut c_void, bytes: usize) -> *mut c_void {
+    unsafe { (ptr as *mut u8).add(bytes) as *mut c_void }
 }
 
 /// A sampled frame and the two largest logits of each of its ten draws.
@@ -353,6 +423,77 @@ impl Snapshot {
 
     pub fn device_bytes(&self) -> usize {
         self.linear.bytes + self.conv.bytes + self.kv.bytes + self.hidden.bytes
+    }
+
+    /// Makes the linear attention's state not a number, so that a line gets such numbers in the middle of
+    /// its next pass. For checks.
+    #[doc(hidden)]
+    pub fn spoil(&self) {
+        let rc = unsafe { spark_cuda_memset(self.linear.ptr, 0xFF, self.linear.bytes) };
+        assert_eq!(rc, 0, "cudaMemset failed: {rc}");
+    }
+
+    /// Whether every byte is the same, also those that `same_state` leaves out. For checks.
+    #[doc(hidden)]
+    pub fn same_bytes(&self, other: &Self) -> bool {
+        self.same_state(other) && host(self.kv.ptr, self.kv.bytes) == host(other.kv.ptr, other.kv.bytes)
+    }
+
+    /// Whether both continue the same rows from the same bytes. The tower's caches of the last row do not
+    /// count unless `sample` wrote them: the next draw does.
+    pub fn same_state(&self, other: &Self) -> bool {
+        let bytes = |b: &DeviceBuf| host(b.ptr, b.bytes);
+        let same = |a: &DeviceBuf, b: &DeviceBuf| a.bytes == b.bytes && bytes(a) == bytes(b);
+        if self.rows != other.rows || self.sampled != other.sampled || self.kv.bytes != other.kv.bytes {
+            return false;
+        }
+        let (a, b, used) = (bytes(&self.kv), bytes(&other.kv), self.rows.len() * KV_ROW);
+        let backbone = a.len() - 2 * TOWER_LAYERS * used;
+        let kv = a.chunks(used.max(1)).zip(b.chunks(used.max(1))).enumerate().all(|(c, (a, b))| {
+            let n = if c * used >= backbone && self.sampled.is_none() { used - KV_ROW } else { used };
+            a[..n] == b[..n]
+        });
+        kv && same(&self.linear, &other.linear) && same(&self.conv, &other.conv) && same(&self.hidden, &other.hidden)
+    }
+}
+
+/// Proof that cuBLASLt has the algorithms of the joined prompt products, see `Drama3Runner::join_prompts`.
+pub struct JoinedPrompts(());
+
+/// The BF16 weights of the prompt passes, outputs x inputs, and the number of the algorithm that cuBLASLt 13.1.1 chooses
+/// for 512 rows. All bytes of the joined products were compared with these.
+const JOINED_PRODUCTS: [(usize, usize, i32); 9] = [
+    (LINEAR_QKV, H, 67), (LINEAR_V, H, 67), (LINEAR_HEADS, H, 67), (PROJ, H, 67), (EXPERT_I, H, 67), (TOWER_I, H, 67),
+    (H, ATTN, 67), (H, EXPERT_I, 21), (H, TOWER_I, 67),
+];
+const JOINED_CUBLASLT: i32 = 130_101;
+
+impl JoinedPrompts {
+    /// The name in records and in `/health`. Another algorithm needs another name.
+    pub const NAME: &str = "joined-512";
+
+    /// Needs no weights, so that a server that cannot join ends its start at once. Nothing falls back to the usual products.
+    pub fn prepare() -> Result<Self, String> {
+        for (m, k, want) in JOINED_PRODUCTS {
+            let (mut version, mut algorithm, mut rows) = (0, 0, 0);
+            let rc = unsafe { fuego_d3_join_prepare(m as i32, k as i32, PASS_ROWS as i32, &mut version, &mut algorithm, &mut rows) };
+            Self::check((m, k, want), rc, version, algorithm, rows)?;
+        }
+        Ok(Self(()))
+    }
+
+    fn check((m, k, want): (usize, usize, i32), rc: i32, version: i32, algorithm: i32, rows: i32) -> Result<(), String> {
+        let what = format!("joined prompt products: weights {m} x {k}");
+        if version != JOINED_CUBLASLT {
+            return Err(format!("joined prompt products need cuBLASLt {JOINED_CUBLASLT}, and this is {version}"));
+        }
+        match rc {
+            0 if algorithm != want => Err(format!("{what}: cuBLASLt chose algorithm {algorithm} and not {want}, which would give other bytes")),
+            0 if rows != 0 => Err(format!("{what}: algorithm {want} does not take {rows} rows")),
+            0 => Ok(()),
+            _ if rc < 0 => Err(format!("{what}: CUDA error {}", -rc)),
+            _ => Err(format!("{what}: cuBLASLt has no algorithm, status {rc}")),
+        }
     }
 }
 
@@ -394,7 +535,7 @@ pub struct Drama3Runner {
     d_fault: DeviceBuf,
     stream: CudaStream,
     products: Products,
-    /// Captured by `load`: `draw_frame` and `append_one`.
+    /// `draw_frame` and `append_one`.
     graphs: [CudaGraphExec; 2],
     /// Runs single rows like longer passes, without the packed products; set only by `check_row_products`.
     plain: bool,
@@ -459,8 +600,8 @@ impl Drama3Runner {
             graphs: [std::ptr::null_mut(); 2],
             plain: false,
         };
-        runner.capture(DRAW, Self::draw_frame)?;
-        runner.capture(APPEND, Self::append_one)?;
+        runner.graphs[DRAW] = capture(runner.stream, || runner.draw_frame())?;
+        runner.graphs[APPEND] = capture(runner.stream, || runner.append_one())?;
         Ok(runner)
     }
 
@@ -490,7 +631,7 @@ impl Drama3Runner {
     pub fn voice(&mut self, prompt: &Prompt) -> Result<Snapshot, String> {
         self.reset();
         self.advance(&prompt.rows[..prompt.reference_rows])?;
-        Ok(self.snapshot())
+        self.snapshot()
     }
 
     /// `prefill` for a prompt whose reference turn `voice` already ran; refuses any other voice.
@@ -506,9 +647,7 @@ impl Drama3Runner {
         if self.rows.len() + rows.len() > self.max_seq {
             return Err(format!("{} rows do not fit the context of {}", self.rows.len() + rows.len(), self.max_seq));
         }
-        if let Some(row) = rows.iter().find(|r| r[0] < 0 || r[0] as usize >= self.cfg.vocab) {
-            return Err(format!("token {} is outside the vocabulary", row[0]));
-        }
+        self.check_tokens(rows)?;
         for chunk in rows.chunks(CHUNK) {
             let (pos, n) = (self.rows.len(), chunk.len());
             upload(at(&self.d_frames, COLS * 4), &bytes_of(chunk.as_flattened()));
@@ -533,6 +672,13 @@ impl Drama3Runner {
         self.finish()
     }
 
+    fn check_tokens(&self, rows: &[Frame]) -> Result<(), String> {
+        match rows.iter().find(|r| r[0] < 0 || r[0] as usize >= self.cfg.vocab) {
+            Some(row) => Err(format!("token {} is outside the vocabulary", row[0])),
+            None => Ok(()),
+        }
+    }
+
     fn append_one(&mut self) -> Result<(), String> {
         self.backbone(1);
         Ok(())
@@ -542,56 +688,29 @@ impl Drama3Runner {
         self.draw_with(self.d_sampled.ptr as *const i32)
     }
 
-    /// Captures `pass` without running it. A pass may depend on nothing but device memory at fixed
-    /// addresses. `load` does this for both passes, because during a capture CUDA refuses calls such as
-    /// cudaMalloc in every thread of the process.
-    fn capture(&mut self, graph: usize, pass: fn(&mut Self) -> Result<(), String>) -> Result<(), String> {
-        unsafe { fuego_cuda_last_error() }; // of an earlier call; the check below must not see it
-        let rc = unsafe { spark_cuda_graph_begin(self.stream) };
-        if rc != 0 {
-            return Err(format!("graph capture did not start: CUDA error {rc}"));
-        }
-        let done = pass(self);
-        let mut exec: CudaGraphExec = std::ptr::null_mut();
-        let rc = unsafe { spark_cuda_graph_end_instantiate(self.stream, &mut exec) };
-        // Launches return nothing; a graph that lacks one of them must not be kept.
-        let launch = unsafe { fuego_cuda_last_error() };
-        if done.is_err() || rc != 0 || launch != 0 {
-            if !exec.is_null() {
-                unsafe { spark_cuda_graph_destroy(exec) };
-            }
-            done?;
-            return Err(format!("graph capture failed: CUDA error {rc}, launch {launch}"));
-        }
-        self.graphs[graph] = exec;
-        Ok(())
-    }
-
     /// Runs a captured pass. While tracing it runs directly, because `tap` copies to the host.
     fn replay(&mut self, graph: usize, pass: fn(&mut Self) -> Result<(), String>) -> Result<(), String> {
         if self.trace.is_some() {
             return pass(self);
         }
-        let rc = unsafe { spark_cuda_graph_launch(self.graphs[graph], self.stream) };
-        if rc != 0 { Err(format!("graph launch failed: CUDA error {rc}")) } else { Ok(()) }
+        launch(self.graphs[graph], self.stream)
     }
 
     /// Draws the frame after the last row. `step` selects the random numbers. With `forced`, the
     /// tower follows that frame's codes instead of the drawn ones, as in teacher forcing.
     pub fn sample(&mut self, params: &SamplerParams, step: u32, forced: Option<&Frame>) -> Result<Sampled, String> {
+        self.sample_with(params, step, forced, RAS_WINDOW)
+    }
+
+    /// `sample` with the repeat rule looking at the last `window` rows only. For checks, which count with 0
+    /// where the rule drew again.
+    #[doc(hidden)]
+    pub fn sample_with(&mut self, params: &SamplerParams, step: u32, forced: Option<&Frame>, window: usize) -> Result<Sampled, String> {
         params.validate()?;
         if self.rows.is_empty() {
             return Err("there is no row to sample from".into());
         }
-        let mut control = Vec::with_capacity(self.d_control.bytes);
-        control.extend(params.seed.to_ne_bytes());
-        control.extend(params.temperature.to_ne_bytes());
-        control.extend(params.top_p.to_ne_bytes());
-        control.extend(params.top_k.to_ne_bytes());
-        control.extend(params.greedy.to_ne_bytes());
-        control.extend(step.to_ne_bytes());
-        control.extend(bytes_of(&ras_window(&self.rows)));
-        upload(self.d_control.ptr, &control);
+        upload(self.d_control.ptr, &control(params, step, &self.rows[self.rows.len().saturating_sub(window)..]));
         upload(self.d_tower_pos.ptr, &((self.rows.len() - 1) as i32).to_ne_bytes());
         if let Some(f) = forced {
             upload(self.d_forced.ptr, &bytes_of(f));
@@ -622,7 +741,7 @@ impl Drama3Runner {
         self.draw(0)?;
         self.tower_begin(0, 1);
         for i in 0..TOWER_LAYERS {
-            self.tower_layer(i, labels, 1);
+            self.tower_layer(&self.place(), i, labels, 1);
             if let Some(head) = &self.tower[i].row_head {
                 let col = i - SHARED_LAYERS + 1;
                 self.row(head, self.s.tower_x.ptr, Out::F32, self.s.logits.ptr);
@@ -633,30 +752,43 @@ impl Drama3Runner {
         Ok(())
     }
 
-    pub fn snapshot(&self) -> Snapshot {
-        let clone = |src: *const c_void, bytes: usize| {
-            let b = DeviceBuf::alloc(bytes);
-            self.copy(b.ptr, src, bytes);
-            b
-        };
-        let used = self.rows.len() * KV_ROW;
-        let caches = self.kv.bytes / (self.max_seq * KV_ROW);
-        let kv = DeviceBuf::alloc(caches * used);
-        for c in 0..caches {
-            self.copy(at(&kv, c * used), at(&self.kv, c * self.max_seq * KV_ROW), used);
-        }
-        let snap = Snapshot {
-            rows: self.rows.clone(),
-            sampled: self.sampled,
-            linear: clone(self.linear_state.ptr, self.linear_state.bytes),
-            conv: clone(self.conv_state.ptr, self.conv_state.bytes),
-            kv,
-            hidden: clone(self.hidden.ptr, H * 2),
-        };
+    /// An error means that GPU memory is short; the state itself stays as it is.
+    pub fn snapshot(&self) -> Result<Snapshot, String> {
+        self.save(&self.rows, self.sampled, [self.linear_state.ptr, self.conv_state.ptr, self.kv.ptr, self.hidden.ptr])
+    }
+
+    /// Keys and values of every full-attention layer, backbone first, then the tower.
+    fn caches(&self) -> usize {
+        self.kv.bytes / (self.max_seq * KV_ROW)
+    }
+
+    /// Copies a state in the runner's layout: linear attention, convolution, caches, hidden row.
+    fn save(&self, rows: &[Frame], sampled: Option<Frame>, [linear, conv, all_kv, hidden]: [*mut c_void; 4]) -> Result<Snapshot, String> {
+        let snap = self.blank(rows, sampled)?;
+        self.copy(snap.linear.ptr, linear, snap.linear.bytes);
+        self.copy(snap.conv.ptr, conv, snap.conv.bytes);
+        self.copy(snap.hidden.ptr, hidden, H * 2);
+        self.save_caches(&snap, all_kv);
         // Another runner may read it from its own stream.
         let rc = unsafe { spark_cuda_stream_sync(self.stream) };
         assert_eq!(rc, 0, "cudaStreamSynchronize failed: {rc}");
-        snap
+        Ok(snap)
+    }
+
+    /// A snapshot after these rows, with nothing copied yet.
+    fn blank(&self, rows: &[Frame], sampled: Option<Frame>) -> Result<Snapshot, String> {
+        Ok(Snapshot {
+            rows: rows.to_vec(), sampled, linear: try_alloc(self.linear_state.bytes)?, conv: try_alloc(self.conv_state.bytes)?,
+            kv: try_alloc(self.caches() * rows.len() * KV_ROW)?, hidden: try_alloc(H * 2)?,
+        })
+    }
+
+    /// Copies the keys and values of the snapshot's rows, which later rows leave as they are.
+    fn save_caches(&self, snap: &Snapshot, all_kv: *mut c_void) {
+        let used = snap.rows.len() * KV_ROW;
+        for c in 0..self.caches() {
+            self.copy(at(&snap.kv, c * used), past(all_kv, c * self.max_seq * KV_ROW), used);
+        }
     }
 
     /// Continues exactly where the snapshot was taken. For a new prompt use `resume`.
@@ -668,7 +800,7 @@ impl Drama3Runner {
         self.copy(self.conv_state.ptr, snap.conv.ptr, snap.conv.bytes);
         self.copy(self.hidden.ptr, snap.hidden.ptr, H * 2);
         let used = snap.rows.len() * KV_ROW;
-        for c in 0..self.kv.bytes / (self.max_seq * KV_ROW) {
+        for c in 0..self.caches() {
             self.copy(at(&self.kv, c * self.max_seq * KV_ROW), at(&snap.kv, c * used), used);
         }
         if let Some(last) = snap.rows.last() {
@@ -678,6 +810,13 @@ impl Drama3Runner {
         self.rows.clone_from(&snap.rows);
         self.sampled = snap.sampled;
         self.finish()
+    }
+
+    fn place(&self) -> Place {
+        Place {
+            linear: self.linear_state.ptr, conv: self.conv_state.ptr, kv: self.kv.ptr,
+            pos: self.d_pos.ptr as *const i32, tower_pos: self.d_tower_pos.ptr as *const i32,
+        }
     }
 
     /// Whether a pass of n rows uses the packed one-row products.
@@ -753,9 +892,9 @@ impl Drama3Runner {
                 i_full += 1;
                 Vec::new()
             };
-            self.compare_block(&mut out, format!("layer {i} attention"), h, &states, true, &|r, from, to| r.attention_block(i, index, from, to, 1));
+            self.compare_block(&mut out, format!("layer {i} attention"), h, &states, true, &|r, from, to| r.attention_block(&r.place(), i, index, from, to, 1));
             self.plain = true;
-            self.attention_block(i, index, h, h, 1);
+            self.attention_block(&self.place(), i, index, h, h, 1);
             // The shared expert is most of the output, so the FP8 experts are also compared alone.
             self.compare_block(&mut out, format!("layer {i} FP8 experts"), h, &[], true, &|r, from, to| r.fp8_experts_block(i, from, to));
             self.compare_block(&mut out, format!("layer {i} experts"), h, &[], true, &|r, from, to| r.expert_block(i, from, to, 1));
@@ -779,9 +918,9 @@ impl Drama3Runner {
             self.compare_block(&mut out, format!("tower {i} mix"), x, &[], false, &|r, from, to| r.tower_mix(i, labels, from, to, 1));
             self.plain = true;
             self.tower_mix(i, labels, x, x, 1);
-            self.compare_block(&mut out, format!("tower {i} attention"), x, &[], true, &|r, from, to| r.tower_attention(i, from, to, 1));
+            self.compare_block(&mut out, format!("tower {i} attention"), x, &[], true, &|r, from, to| r.tower_attention(&r.place(), i, from, to, 1));
             self.plain = true;
-            self.tower_attention(i, x, x, 1);
+            self.tower_attention(&self.place(), i, x, x, 1);
             self.compare_block(&mut out, format!("tower {i} mlp"), x, &[], true, &|r, from, to| r.tower_mlp(i, from, to, 1));
             self.plain = true;
             self.tower_mlp(i, x, x, 1);
@@ -838,12 +977,18 @@ impl Drama3Runner {
         out.blocks.push((name, distance(&bf16(&packed), &plain), distance(&bf16(&moved), &plain)));
     }
 
-    fn finish(&self) -> Result<(), String> {
+    /// Waits for everything launched so far.
+    fn synced(&self) -> Result<(), String> {
         let rc = unsafe { spark_cuda_stream_sync(self.stream) };
         let launch = unsafe { fuego_cuda_last_error() };
         if rc != 0 || launch != 0 {
             return Err(format!("CUDA error: sync {rc}, launch {launch}"));
         }
+        Ok(())
+    }
+
+    fn finish(&self) -> Result<(), String> {
+        self.synced()?;
         let mut fault = [0u8; 4];
         self.d_fault.copy_to_slice(&mut fault);
         if fault != [0; 4] {
@@ -855,6 +1000,13 @@ impl Drama3Runner {
     fn copy(&self, dst: *mut c_void, src: *const c_void, bytes: usize) {
         let rc = unsafe { spark_cuda_memcpy_d2d_async(dst, src, bytes, self.stream) };
         assert_eq!(rc, 0, "cudaMemcpyAsync D2D failed: {rc}");
+    }
+
+    /// From now on the BF16 products of a prompt pass take the rows of all its pieces at once, and those of a prompt read
+    /// alone use the same algorithm, so that a line has the same bytes alone and in any company. They are not the bytes
+    /// of the usual products. For the whole life of the runner: a voice read before belongs to the other products.
+    pub fn join_prompts(&mut self, _: JoinedPrompts) {
+        self.products.joined = true;
     }
 
     fn row(&self, r: &Row, x: *const c_void, out: Out, y: *mut c_void) {
@@ -932,19 +1084,18 @@ impl Drama3Runner {
 
     /// h -> h
     fn backbone_layer(&self, i: usize, index: (usize, usize), h: *mut c_void, n: usize) {
-        self.attention_block(i, index, h, h, n);
+        self.attention_block(&self.place(), i, index, h, h, n);
         self.expert_block(i, h, h, n);
     }
 
     /// to += attention of layer i on the stream `from`, which may be `to`. `index` counts the
     /// linear-attention and full-attention layers before this one.
-    fn attention_block(&self, i: usize, index: (usize, usize), from: *const c_void, to: *mut c_void, n: usize) {
+    fn attention_block(&self, at: &Place, i: usize, index: (usize, usize), from: *const c_void, to: *mut c_void, n: usize) {
         let layer = &self.layers[i];
         self.rms_norm(from, &layer.attn_norm, self.s.normed.ptr, n);
         match &layer.attn {
-            Attention::Linear(a) => self.linear_attention(a, index.0, to, n),
-            // q_proj interleaves [query, gate] per head.
-            Attention::Full(a) => self.full_attention(a, index.1, &self.text_rope, &self.d_pos, (512, 256, false), to, n),
+            Attention::Linear(a) => self.linear_attention(at, a, index.0, to, n),
+            Attention::Full(a) => self.full_attention(at.kv, at.pos, a, index.1, &self.text_rope, TEXT_LAYOUT, to, n),
         }
     }
 
@@ -981,7 +1132,7 @@ impl Drama3Runner {
     }
 
     /// h += attention(normed)
-    fn linear_attention(&self, a: &LinearAttention, index: usize, h: *mut c_void, n: usize) {
+    fn linear_attention(&self, place: &Place, a: &LinearAttention, index: usize, h: *mut c_void, n: usize) {
         let s = &self.s;
         let x = s.normed.ptr;
         let (mut pa, mut pb, mut z) = (s.small_a.ptr, s.small_b.ptr, s.wide_a.ptr);
@@ -996,10 +1147,10 @@ impl Drama3Runner {
             self.products.linear(&a.b, x, pb, LINEAR_HEADS, H, n);
         }
         unsafe {
-            fuego_launch_d3_conv(s.wide_a.ptr, a.conv.ptr, at(&self.conv_state, index * CONV_STATE), s.wide_b.ptr, n as i32, self.stream);
+            fuego_launch_d3_conv(s.wide_a.ptr, a.conv.ptr, past(place.conv, index * CONV_STATE), s.wide_b.ptr, n as i32, self.stream);
             fuego_launch_d3_gdn(
                 s.wide_b.ptr, pb, pa, a.a_log.ptr, a.dt_bias.ptr,
-                at(&self.linear_state, index * GDN_STATE) as *mut f32, s.wide_c.ptr, n as i32, self.stream,
+                past(place.linear, index * GDN_STATE) as *mut f32, s.wide_c.ptr, n as i32, self.stream,
             );
         }
         if !self.packed(n) {
@@ -1019,12 +1170,14 @@ impl Drama3Runner {
         }
     }
 
-    /// h += attention(normed). `layout` is (distance between queries, offset of a gate from its query,
-    /// rotary pairs interleaved).
-    fn full_attention(&self, a: &FullAttention, index: usize, rope: &DeviceBuf, d_pos: &DeviceBuf, layout: (i32, i32, bool), h: *mut c_void, n: usize) {
+    /// h += attention(normed)
+    #[allow(clippy::too_many_arguments)]
+    fn full_attention(
+        &self, kv: *mut c_void, d_pos: *const i32, a: &FullAttention, index: usize, rope: &DeviceBuf, layout: (i32, i32, bool), h: *mut c_void, n: usize,
+    ) {
         let s = &self.s;
         let cache = self.max_seq * KV_ROW;
-        let (k, v) = (at(&self.kv, 2 * index * cache), at(&self.kv, (2 * index + 1) * cache));
+        let (k, v) = (past(kv, 2 * index * cache), past(kv, (2 * index + 1) * cache));
         let (stride, gate, interleaved) = layout;
         if self.packed(n) {
             self.row(&a.row_proj, s.normed.ptr, Out::Plain, s.wide_a.ptr);
@@ -1034,20 +1187,20 @@ impl Drama3Runner {
         unsafe {
             fuego_launch_d3_qk_norm_rope(
                 s.wide_a.ptr, a.q_norm.ptr, a.k_norm.ptr, rope.ptr as *const f32, k, v,
-                d_pos.ptr as *const i32, n as i32, stride, interleaved as i32, self.cfg.eps, self.stream,
+                d_pos, n as i32, stride, interleaved as i32, self.cfg.eps, self.stream,
             );
-            fuego_launch_d3_attention(s.wide_a.ptr, k, v, s.wide_b.ptr, d_pos.ptr as *const i32, n as i32, stride, gate, self.stream);
+            fuego_launch_d3_attention(s.wide_a.ptr, k, v, s.wide_b.ptr, d_pos, n as i32, stride, gate, self.stream);
         }
         self.project_out(&a.o, &a.row_o, s.wide_b.ptr, h, n);
     }
 
-    /// normed -> y through wide_a, wide_b.
-    fn swiglu(&self, m: &SwiGlu, y: &DeviceBuf, n: usize) {
+    /// x -> y through wide_a, wide_b.
+    fn swiglu(&self, m: &SwiGlu, x: *const c_void, y: *mut c_void, n: usize) {
         let s = &self.s;
-        self.products.linear(&m.gate, s.normed.ptr, s.wide_a.ptr, m.width, H, n);
-        self.products.linear(&m.up, s.normed.ptr, s.wide_b.ptr, m.width, H, n);
+        self.products.linear(&m.gate, x, s.wide_a.ptr, m.width, H, n);
+        self.products.linear(&m.up, x, s.wide_b.ptr, m.width, H, n);
         unsafe { spark_launch_swiglu(s.wide_a.ptr, s.wide_b.ptr, s.wide_a.ptr, (n * m.width) as i32, self.stream) };
-        self.products.linear(&m.down, s.wide_a.ptr, y.ptr, H, m.width, n);
+        self.products.linear(&m.down, s.wide_a.ptr, y, H, m.width, n);
     }
 
     /// The router, the shared expert's activations and its gate for one row.
@@ -1069,20 +1222,27 @@ impl Drama3Runner {
         }
     }
 
-    /// normed -> the routed outputs, the shared output and its gate, for `expert_sum`.
+    /// normed -> router, pair_out, and the shared expert's output and gate in wide_c and small_a.
     fn expert_parts(&self, e: &Experts, n: usize) {
+        let (s, x) = (&self.s, self.s.normed.ptr);
+        self.linear_f32(&e.router, x, s.router.ptr, EXPERTS, H, n);
+        self.routed_experts(e, n);
+        self.swiglu(&e.shared, x, s.wide_c.ptr, n);
+        self.linear_f32(&e.shared_gate, x, s.small_a.ptr, 1, H, n);
+    }
+
+    /// normed, router -> pair_out for all rows of a pass.
+    fn routed_experts(&self, e: &Experts, rows: usize) {
         let s = &self.s;
-        self.linear_f32(&e.router, s.normed.ptr, s.router.ptr, EXPERTS, H, n);
+        assert!(rows <= PASS_ROWS);
         unsafe {
             fuego_launch_d3_experts(
                 s.router.ptr as *const f32, s.normed.ptr, e.w13.ptr as *const u8, e.s13.ptr as *const f32,
                 e.w2.ptr as *const u8, e.s2.ptr as *const f32, s.ids.ptr as *mut i32, s.route.ptr as *mut f32,
                 s.perm.ptr as *mut i32, s.items.ptr as *mut i32, s.xq.ptr as *mut u8, s.xs.ptr as *mut f32,
-                s.act.ptr, s.pair_out.ptr, self.d_fault.ptr as *mut i32, n as i32, self.stream,
+                s.act.ptr, s.pair_out.ptr, self.d_fault.ptr as *mut i32, rows as i32, self.stream,
             );
         }
-        self.swiglu(&e.shared, &s.wide_c, n);
-        self.linear_f32(&e.shared_gate, s.normed.ptr, s.small_a.ptr, 1, H, n);
     }
 
     /// Those parts -> out
@@ -1096,7 +1256,7 @@ impl Drama3Runner {
         self.tower_begin(first, n);
         let labels = at(&self.d_frames, (first + 1) * COLS * 4) as *const i32;
         for i in 0..TOWER_LAYERS {
-            self.tower_layer(i, labels, n);
+            self.tower_layer(&self.place(), i, labels, n);
             self.tap(&format!("tower.{i}"), self.s.tower_x.ptr, n * H * 2);
         }
     }
@@ -1112,10 +1272,10 @@ impl Drama3Runner {
     }
 
     /// tower_x -> tower_x
-    fn tower_layer(&self, i: usize, labels: *const i32, n: usize) {
+    fn tower_layer(&self, at: &Place, i: usize, labels: *const i32, n: usize) {
         let x = self.s.tower_x.ptr;
         self.tower_mix(i, labels, x, x, n);
-        self.tower_attention(i, x, x, n);
+        self.tower_attention(at, i, x, x, n);
         self.tower_mlp(i, x, x, n);
         self.rms_norm(x, &self.tower[i].out_norm, x, n);
     }
@@ -1144,12 +1304,11 @@ impl Drama3Runner {
     }
 
     /// to += attention of tower layer i on `from`, which may be `to`.
-    fn tower_attention(&self, i: usize, from: *const c_void, to: *mut c_void, n: usize) {
+    fn tower_attention(&self, at: &Place, i: usize, from: *const c_void, to: *mut c_void, n: usize) {
         let l = &self.tower[i];
         self.rms_norm(from, &l.attn_norm, self.s.normed.ptr, n);
         let n_full = self.cfg.linear_layers.iter().filter(|&&l| !l).count();
-        // wqkv holds all queries, then all gates.
-        self.full_attention(&l.attn, n_full + i, &self.tower_rope, &self.d_tower_pos, (256, ATTN as i32, true), to, n);
+        self.full_attention(at.kv, at.tower_pos, &l.attn, n_full + i, &self.tower_rope, TOWER_LAYOUT, to, n);
     }
 
     /// to += SwiGLU of tower layer i on `from`, which may be `to`.
@@ -1160,7 +1319,7 @@ impl Drama3Runner {
             self.row(&l.row_mlp, s.normed.ptr, Out::Glu, s.wide_a.ptr);
             self.row(&l.mlp.row_down, s.wide_a.ptr, Out::Add, to);
         } else {
-            self.swiglu(&l.mlp, &s.out, n);
+            self.swiglu(&l.mlp, s.normed.ptr, s.out.ptr, n);
             self.add(to, &s.out, n);
         }
     }

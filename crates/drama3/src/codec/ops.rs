@@ -2,6 +2,7 @@
 
 use fuego_model::safetensors::SafetensorsStore;
 use crate::ffi::*;
+use crate::spark::{CONV_COLS, CONV_PANEL, SLICE_BYTES};
 use fuego_kernels::*;
 use std::ffi::c_void;
 
@@ -16,40 +17,69 @@ pub(super) const RMS_EPS: f32 = 1e-5;
 pub(super) const LAYER_NORM_EPS: f32 = 1e-6;
 
 /// Frames the convolution stack handles at once; bounds its memory.
-pub(super) const CHUNK: usize = 128;
+pub(super) const CHUNK: usize = crate::spark::CODEC_FRAMES;
 /// Earlier frames each chunk runs again, enough to cover what its samples depend on.
 pub(super) const MARGIN: usize = 4;
 /// Values before row 0 of every buffer: the longest history of a convolution, 54 rows of 768.
 pub(super) const HEAD: usize = (TAPS - 1) * DILATIONS[2] * 768;
 
-/// Rows kept free before the new ones in the buffers of a stream: the longest history of a convolution.
-pub(super) const LEAD: usize = (TAPS - 1) * DILATIONS[2];
+/// Rows kept free before the new ones of each line in the buffers of a stream: the longest history of a
+/// convolution, in whole steps of every transposed one (`Conv::apply_joined`).
+pub(super) const LEAD: usize = ((TAPS - 1) * DILATIONS[2]).next_multiple_of(8);
 /// Bytes of a rotary table row: cos and sin in BF16 for the 32 pairs of a head.
 const ROPE_ROW: usize = 32 * 2 * 2;
 
-/// What one stream carries from call to call, during one call. Every operation takes its part in the
-/// order the operations run, which is the same in every call.
-pub(super) struct Carry<'a> { pub memory: &'a DeviceBuf, pub used: usize, pub position: usize }
+/// Lines one call of a stream takes at most.
+pub const MAX_STREAMS: usize = crate::spark::MAX_LINES;
 
-impl Carry<'_> {
-    /// Puts the `rows` rows that came before the `t` rows at `x` in front of them, and keeps the last
-    /// `rows` of them all for the next call.
-    pub fn swap(&mut self, gpu: &Gpu, x: *mut c_void, rows: usize, t: usize, width: usize) -> Result<(), String> {
-        self.swap_part(gpu, x, rows, t, width, width)
+/// What the streams of a call carry from call to call, during one call. Every operation takes its part in
+/// the order the operations run, which is the same in every call.
+pub(super) struct Carry<'a> {
+    /// Memory and position of each line.
+    lines: Vec<(&'a DeviceBuf, usize)>,
+    pub used: usize,
+}
+
+impl<'a> Carry<'a> {
+    pub fn new(lines: Vec<(&'a DeviceBuf, usize)>) -> Self {
+        assert!((1..=MAX_STREAMS).contains(&lines.len()), "{} streams in one call", lines.len());
+        Self { lines, used: 0 }
     }
 
-    /// The same for `width` bytes of rows that are `pitch` bytes apart.
-    fn swap_part(&mut self, gpu: &Gpu, x: *mut c_void, rows: usize, t: usize, width: usize, pitch: usize) -> Result<(), String> {
+    /// Puts the `rows` rows that came before the `t` rows at `x` in front of them, and keeps the last
+    /// `rows` of them all for the next call. Of several lines, `x` is the first new row of the first, and
+    /// each has LEAD rows before its new ones.
+    pub fn swap(&mut self, gpu: &Gpu, x: *mut c_void, rows: usize, t: usize, width: usize) -> Result<(), String> {
+        self.swap_part(gpu, x, rows, t, width, width, LEAD)
+    }
+
+    /// The same for `width` bytes of rows that are `pitch` bytes apart, and `lead` rows before each line.
+    #[allow(clippy::too_many_arguments)]
+    fn swap_part(&mut self, gpu: &Gpu, x: *mut c_void, rows: usize, t: usize, width: usize, pitch: usize, lead: usize) -> Result<(), String> {
         let from = self.used;
         self.used += rows * width;
-        assert!(self.used <= self.memory.bytes, "a stream's memory holds {} bytes, not {}", self.memory.bytes, self.used);
-        let kept = unsafe { (self.memory.ptr as *mut u8).add(from) } as *mut c_void;
-        ok("carrying rows over", unsafe { fuego_codec_carry(x, kept, rows as i32, t as i32, width as i64, pitch as i64, gpu.stream) })
+        let kept: Vec<_> = self.lines.iter().map(|(memory, _)| {
+            assert!(self.used <= memory.bytes, "a stream's memory holds {} bytes, not {}", memory.bytes, self.used);
+            unsafe { (memory.ptr as *mut u8).add(from) as *mut c_void }
+        }).collect();
+        let (r, n, w, p) = (rows as i32, t as i32, width as i64, pitch as i64);
+        ok("carrying rows over", match kept[..] {
+            [one] => unsafe { fuego_codec_carry(x, one, r, n, w, p, gpu.stream) },
+            _ => unsafe { fuego_codec_lines_carry(x, kept.as_ptr(), kept.len() as i32, ((lead + t) * pitch) as i64, r, n, w, p, gpu.stream) },
+        })
     }
 }
 
-/// The stream and cuBLAS handle of one loaded codec; its decoder and encoder share them. CUDA orders
-/// this kind of stream with the host copies, which use the default stream.
+/// Lines of a call: one, unless streams are decoded together.
+pub(super) fn lines_of(carry: &Option<Carry>) -> usize {
+    carry.as_ref().map_or(1, |c| c.lines.len())
+}
+
+/// The stream and cuBLAS handle of one loaded codec; its decoder and encoder share them. The stream is apart from
+/// the default one, so that kernels and copies of the codec and the engine do not wait for each other: after loading,
+/// everything the codec copies or clears goes through this. They still wait where GPU memory is taken or freed, which
+/// may wait for all streams: in the first call of a stream, and when a buffer has to grow. The
+/// first `encode` also loads the encoder's weights through the default stream.
 pub(super) struct Gpu { pub stream: CudaStream, blas: *mut c_void }
 
 unsafe impl Send for Gpu {}
@@ -61,15 +91,73 @@ impl Gpu {
         Ok(Self { stream, blas })
     }
 
+    /// Host bytes to the device; they are read when this returns. Unlike `DeviceBuf::copy_from_slice` it does not
+    /// panic: a failed copy must not end the thread that serves every line.
+    pub fn send(&self, to: *mut c_void, v: &[u8]) -> Result<(), String> {
+        let _idle = self.idle_at_end();
+        ok("copy to device", unsafe { fuego_codec_copy(to, v.as_ptr() as *const c_void, v.len() as i64, self.stream) })?;
+        self.wait()
+    }
+
+    /// The same to the start of a buffer, if they fit.
+    pub fn fill(&self, b: &DeviceBuf, v: &[u8]) -> Result<(), String> {
+        if v.len() > b.bytes {
+            return Err(format!("codec: {} bytes do not fit a buffer of {}", v.len(), b.bytes));
+        }
+        self.send(b.ptr, v)
+    }
+
+    /// GPU memory. If there is none, the caller's other new buffers go next, so the stream is waited for.
+    pub fn alloc(&self, bytes: usize) -> Result<DeviceBuf, String> {
+        try_alloc(bytes).inspect_err(|_| drop(self.idle_at_end()))
+    }
+
+    pub fn clear(&self, b: &DeviceBuf) -> Result<(), String> {
+        ok("clearing a buffer", unsafe { fuego_codec_clear(b.ptr, b.bytes as i64, self.stream) })
+    }
+
+    /// `n` values on the host, once everything launched so far is done.
+    pub fn download<T: Copy + Default>(&self, src: *const T, n: usize) -> Result<Vec<T>, String> {
+        let mut out = vec![T::default(); n];
+        let _idle = self.idle_at_end();
+        ok("copy to host", unsafe { fuego_codec_copy(out.as_mut_ptr() as *mut c_void, src as *const c_void, std::mem::size_of_val(&out[..]) as i64, self.stream) })?;
+        self.wait()?;
+        Ok(out)
+    }
+
+    pub fn wait(&self) -> Result<(), String> {
+        ok("waiting for the GPU", unsafe { fuego_codec_wait(self.stream) })
+    }
+
+    /// Waits for the stream when it is dropped. Declared after buffers, it goes before them: an early return with an
+    /// error then frees nothing that a kernel still uses.
+    pub fn idle_at_end(&self) -> Idle<'_> {
+        Idle(self)
+    }
+
     /// Drops an error that an earlier call on this thread left: CUDA keeps it until it is read, and a
     /// call that ended early did not. Without this the next good call would report it as its own.
     pub fn forget_error(&self) {
         unsafe { fuego_cuda_last_error() };
     }
 
+    /// Copies `t` rows of `c` values of each line; `from` and `to` are (first row of the first line, rows
+    /// from one line to the next).
+    pub fn move_rows(&self, from: (*const f32, usize), to: (*mut f32, usize), c: usize, lines: usize, t: usize) {
+        unsafe { fuego_codec_move_rows(from.0, from.1 as i32, to.0, to.1 as i32, c as i32, lines as i32, t as i32, self.stream) }
+    }
+
     /// y = beta * y + x W^T for `t` rows, W being [m, k].
     pub fn gemm(&self, w: *const f32, x: *const f32, y: *mut f32, m: usize, k: usize, t: usize, beta: f32) -> Result<(), String> {
         ok("matrix product", unsafe { fuego_codec_gemm(w, x, y, m as i32, k as i32, t as i32, beta, self.blas) })
+    }
+}
+
+pub(super) struct Idle<'a>(&'a Gpu);
+
+impl Drop for Idle<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.wait(); // the call already has its error, or everything is done
     }
 }
 
@@ -90,7 +178,7 @@ impl Precision {
 
     /// Outputs that the convolution kernel's weights are grouped by.
     fn panel(self) -> usize {
-        match self { Self::F32 => 96, Self::F16 => 32 }
+        match self { Self::F32 => CONV_COLS, Self::F16 => CONV_PANEL }
     }
 }
 
@@ -98,9 +186,9 @@ impl Precision {
 pub(super) struct Buf { mem: DeviceBuf, values: usize }
 
 impl Buf {
-    pub fn new(values: usize) -> Result<Self, String> {
-        let mem = try_alloc((HEAD + values) * 4)?;
-        ok("clearing a buffer", unsafe { spark_cuda_memset(mem.ptr, 0, mem.bytes) })?;
+    pub fn new(gpu: &Gpu, values: usize) -> Result<Self, String> {
+        let mem = gpu.alloc((HEAD + values) * 4)?;
+        gpu.clear(&mem).inspect_err(|_| drop(gpu.idle_at_end()))?;
         Ok(Self { mem, values })
     }
 
@@ -117,33 +205,28 @@ impl Buf {
     }
 }
 
+impl Buf {
+    /// Row `lead` of a buffer that holds `lead + t` rows of each of `lines` lines, one after another.
+    pub fn lines_as(&self, p: Precision, lead: usize, lines: usize, t: usize, c: usize) -> *mut c_void {
+        self.rows_as(p, 0, lines * (lead + t), c);
+        self.rows_as(p, lead, t, c)
+    }
+}
+
 pub(super) fn to_bytes<T: Copy, const N: usize>(v: &[T], bytes: fn(T) -> [u8; N]) -> Vec<u8> {
     v.iter().flat_map(|&x| bytes(x)).collect()
 }
 
-/// Unlike `DeviceBuf::copy_from_slice`, which panics: a failed copy is an error that the caller
-/// can handle.
-pub(super) fn copy_to_device(b: &DeviceBuf, v: &[u8]) -> Result<(), String> {
-    if v.len() > b.bytes {
-        return Err(format!("codec: {} bytes do not fit a buffer of {}", v.len(), b.bytes));
-    }
-    ok("copy to device", unsafe { spark_cuda_memcpy_h2d(b.ptr, v.as_ptr() as *const c_void, v.len()) })
-}
-
+/// For loading: on the default stream, and there when this returns, so any stream may read it.
 pub(super) fn upload_bytes(v: &[u8]) -> Result<DeviceBuf, String> {
     let b = try_alloc(v.len())?;
-    copy_to_device(&b, v)?;
+    ok("copy to device", unsafe { spark_cuda_memcpy_h2d(b.ptr, v.as_ptr() as *const c_void, v.len()) })?;
+    ok("loading", unsafe { spark_cuda_sync() })?;
     Ok(b)
 }
 
 pub(super) fn upload(v: &[f32]) -> Result<DeviceBuf, String> {
     upload_bytes(&to_bytes(v, f32::to_ne_bytes))
-}
-
-pub(super) fn download(src: *const f32, n: usize) -> Result<Vec<f32>, String> {
-    let mut out = vec![0f32; n];
-    ok("copy to host", unsafe { spark_cuda_memcpy_d2h(out.as_mut_ptr() as *mut c_void, src as *const c_void, n * 4) })?;
-    Ok(out)
 }
 
 pub(super) fn ok(what: &str, rc: i32) -> Result<(), String> {
@@ -215,9 +298,6 @@ pub(super) fn project_book(book: &[f32], w: &[f32], bias: &[f32]) -> Vec<f32> {
 pub(super) fn chunks(frames: usize) -> Vec<(usize, usize, usize)> {
     (0..frames).step_by(CHUNK).map(|s| (s.saturating_sub(MARGIN), s, (s + CHUNK).min(frames))).collect()
 }
-
-/// Input channels the convolution kernel reads at a time, in bytes.
-const SLICE_BYTES: usize = 32;
 
 /// [taps, out, in] to the order the kernel reads: [panel of outputs, slice, tap], then [channel, output]
 /// for float32 and [output, channel] for FP16, with zeros where the last panel or slice is not full.
@@ -325,13 +405,17 @@ impl Conv {
         (self.taps - 1) * self.dilation
     }
 
-    /// One line, `history` rows of which lie before `x`.
-    fn args(&self, x: *const c_void, y: *mut c_void, t: usize, history: usize) -> CodecConvArgs {
+    /// `x` and `y` are (first new row of the first line, rows that each line has before its new ones).
+    fn args(&self, x: (*const c_void, usize), y: (*mut c_void, usize), lines: usize, t: usize, history: usize) -> CodecConvArgs {
+        let b = self.precision.bytes();
+        // A single line may read its history from before its rows; it has no neighbor there.
+        let (x_lead, y_lead) = if lines == 1 { (0, 0) } else { (x.1, y.1) };
+        let (x, y) = unsafe { ((x.0 as *const u8).sub(x_lead * self.input * b), (y.0 as *mut u8).sub(y_lead * self.out * b)) };
         CodecConvArgs {
-            x, w: self.w.ptr, alpha: self.alpha.as_ref().map_or(std::ptr::null(), f32s), bias: f32s(&self.bias),
-            y, lines: 1, t: t as i32, input: self.input as i32, out: self.out as i32,
-            taps: self.taps as i32, dilation: self.dilation as i32,
-            x_rows: t as i32, x_start: 0, history: history as i32, y_rows: t as i32, y_start: 0, add: 0,
+            x: x as *const c_void, w: self.w.ptr, alpha: self.alpha.as_ref().map_or(std::ptr::null(), f32s), bias: f32s(&self.bias),
+            y: y as *mut c_void, lines: lines as i32, t: t as i32, input: self.input as i32, out: self.out as i32,
+            taps: self.taps as i32, dilation: self.dilation as i32, history: history as i32, add: 0,
+            x_rows: (x_lead + t) as i32, x_start: x_lead as i32, y_rows: (y_lead + t) as i32, y_start: y_lead as i32,
             half: (self.precision == Precision::F16) as i32,
         }
     }
@@ -339,8 +423,34 @@ impl Conv {
     /// y = conv(snake(x)) + bias in the convolution's precision; with `add`, on top of what is in y.
     /// `history` rows before x are read, earlier ones count as silence.
     pub fn apply(&self, gpu: &Gpu, x: *const c_void, y: *mut c_void, t: usize, history: usize, add: bool) -> Result<(), String> {
+        self.apply_lines(gpu, (x, 0), (y, 0), 1, t, history, add)
+    }
+
+    /// `apply_lines` for a transposed convolution: `y` has `stride` rows for each output row here, and its
+    /// lead counts those rows.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_joined(
+        &self, gpu: &Gpu, x: (*const c_void, usize), y: (*mut c_void, usize), stride: usize, lines: usize, t: usize, history: usize,
+    ) -> Result<(), String> {
         history_fits(history, self.input)?;
-        let args = CodecConvArgs { add: add as i32, ..self.args(x, y, t, history) };
+        let mut args = self.args(x, (y.0, 0), lines, t, history);
+        if lines > 1 {
+            // The gap before each line has to be whole output rows; the first line's first row stays where it is.
+            if y.1 % stride != 0 {
+                return Err(format!("codec: {} rows before a line are no multiple of the stride {stride}", y.1));
+            }
+            args.y_rows = (y.1 / stride + t) as i32;
+        }
+        ok("convolution", unsafe { fuego_codec_conv(&args, gpu.stream) })
+    }
+
+    /// `apply` for `t` rows of each of several lines; `x` and `y` as in `args`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_lines(
+        &self, gpu: &Gpu, x: (*const c_void, usize), y: (*mut c_void, usize), lines: usize, t: usize, history: usize, add: bool,
+    ) -> Result<(), String> {
+        history_fits(history, self.input)?;
+        let args = CodecConvArgs { add: add as i32, ..self.args(x, y, lines, t, history) };
         ok("convolution", unsafe { fuego_codec_conv(&args, gpu.stream) })
     }
 }
@@ -359,14 +469,18 @@ impl Tail {
         })
     }
 
-    /// `t` rows of `x`, with `history` rows before them, to `t` float32 samples.
-    pub fn run(&self, gpu: &Gpu, x: *const c_void, y: *mut f32, t: usize, history: usize) -> Result<(), String> {
+    /// `t` rows of each line of `x`, with `history` rows before them, to `t` float32 samples of each.
+    /// `x` is the first new row of the first line; each has `lead` rows before its new ones.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run(&self, gpu: &Gpu, x: *const c_void, lead: usize, y: *mut f32, lines: usize, t: usize, history: usize) -> Result<(), String> {
         history_fits(history, self.input)?;
+        let lead = if lines == 1 { 0 } else { lead };
+        let x = unsafe { (x as *const u8).sub(lead * self.input * self.precision.bytes()) } as *const c_void;
         let rows = t as i32;
         let args = CodecConvArgs {
             x, w: self.w.ptr, alpha: f32s(&self.alpha), bias: f32s(&self.bias), y: y as *mut c_void,
-            lines: 1, t: rows, input: self.input as i32, out: 1, taps: TAPS as i32, dilation: 1,
-            x_rows: rows, x_start: 0, history: history as i32, y_rows: rows, y_start: 0, add: 0,
+            lines: lines as i32, t: rows, input: self.input as i32, out: 1, taps: TAPS as i32, dilation: 1,
+            x_rows: lead as i32 + rows, x_start: lead as i32, history: history as i32, y_rows: rows, y_start: 0, add: 0,
             half: (self.precision == Precision::F16) as i32,
         };
         ok("last convolution", unsafe { fuego_codec_tail(&args, gpu.stream) })
@@ -398,25 +512,37 @@ impl Layer {
         })
     }
 
-    /// Updates `t` rows of `x` in place. `a` [t, DIM], `wide` and `wide2` [t, FFN] are scratch; a query
-    /// sees `window` rows, itself included. A stream carries the keys and values of `window - 1` rows.
+    /// Updates `t` rows of each line of `x` in place, without gaps between the lines. `a` [t, DIM], `wide`
+    /// and `wide2` [t, FFN] are scratch; a query sees `window` rows, itself included. A stream carries the
+    /// keys and values of `window - 1` rows, which need as many more rows of `wide` per line.
     #[allow(clippy::too_many_arguments)]
     pub fn run(
         &self, gpu: &Gpu, x: &Buf, a: &Buf, wide: &Buf, wide2: &Buf, rope: &DeviceBuf, window: usize, t: usize, carry: &mut Option<Carry>,
     ) -> Result<(), String> {
-        let (lead, position) = carry.as_ref().map_or((0, 0), |c| (window - 1, c.position));
-        assert!((position + t) * ROPE_ROW <= rope.bytes, "position {} is beyond the rotary table", position + t);
-        let qkv = wide.rows(lead, t, 3 * DIM);
+        let start: Vec<i32> = carry.as_ref().map_or(vec![0], |c| c.lines.iter().map(|l| l.1 as i32).collect());
+        let last = *start.iter().max().unwrap() as usize + t;
+        assert!(last * ROPE_ROW <= rope.bytes, "position {last} is beyond the rotary table");
+        let (lines, lead, each) = (start.len(), if carry.is_some() { window - 1 } else { 0 }, t);
+        let qkv = wide.lines_as(Precision::F32, lead, lines, t, 3 * DIM) as *mut f32;
+        // The product needs rows without gaps.
+        let t = lines * t;
+        let joined = if lines == 1 { qkv } else { wide2.rows(0, t, 3 * DIM) };
         let (x, a, wide, wide2) = (x.rows(0, t, DIM), a.rows(0, t, DIM), wide.rows(0, t, FFN), wide2.rows(0, t, FFN));
         let (n, null) = (t as i32, std::ptr::null());
         unsafe {
             fuego_codec_norm(x, f32s(&self.attn_norm), null, a, n, 0, RMS_EPS, gpu.stream);
-            gpu.gemm(f32s(&self.qkv), a, qkv, 3 * DIM, DIM, t, 0.0)?;
-            fuego_codec_rope(qkv, (rope.ptr as *const u8).add(position * ROPE_ROW) as *const c_void, n, gpu.stream);
-            if let Some(c) = carry {
-                c.swap_part(gpu, qkv.add(DIM) as *mut c_void, window - 1, t, 2 * DIM * 4, 3 * DIM * 4)?;
+            gpu.gemm(f32s(&self.qkv), a, joined, 3 * DIM, DIM, t, 0.0)?;
+            ok("rotary table", fuego_codec_rope(joined, rope.ptr, start.as_ptr(), lines as i32, each as i32, gpu.stream))?;
+            if lines > 1 {
+                gpu.move_rows((joined, each), (qkv, lead + each), 3 * DIM, lines, each);
             }
-            ok("attention", fuego_codec_attention(qkv, a, n, window as i32, position.min(window - 1) as i32, gpu.stream))?;
+            if let Some(c) = carry {
+                c.swap_part(gpu, qkv.add(DIM) as *mut c_void, window - 1, each, 2 * DIM * 4, 3 * DIM * 4, lead)?;
+            }
+            let history: Vec<i32> = start.iter().map(|&s| s.min(window as i32 - 1)).collect();
+            ok("attention", fuego_codec_lines_attention(
+                qkv, a, lines as i32, each as i32, (lead + each) as i32, window as i32, history.as_ptr(), gpu.stream,
+            ))?;
             gpu.gemm(f32s(&self.o), a, wide, DIM, DIM, t, 0.0)?;
             fuego_codec_scaled_add(x, wide, null, f32s(&self.attn_scale), DIM as i32, n, gpu.stream);
 
@@ -453,22 +579,26 @@ impl ConvNext {
         })
     }
 
-    /// Updates `t` rows of `y` in place, in a stream from row LEAD; `x` [t, DIM] and `wide` [t, CONVNEXT]
-    /// are scratch.
+    /// Updates `t` rows of each line of `y` in place, in a stream after LEAD rows of each line; `x`
+    /// [t, DIM] and `wide` [t, CONVNEXT] are scratch.
     pub fn run(&self, gpu: &Gpu, y: &Buf, x: &Buf, wide: &Buf, t: usize, carry: &mut Option<Carry>) -> Result<(), String> {
         let lead = if carry.is_some() { LEAD } else { 0 };
-        let (x, y, wide) = (x.rows(0, t, DIM), y.rows(lead, t, DIM), wide.rows(0, t, CONVNEXT));
+        let (lines, each) = (lines_of(carry), t);
+        let y = y.lines_as(Precision::F32, lead, lines, t, DIM) as *mut f32;
+        let t = lines * t;
+        let (x, wide) = (x.rows(0, t, DIM), wide.rows(0, t, CONVNEXT));
         if let Some(c) = carry {
-            c.swap(gpu, y as *mut c_void, TAPS - 1, t, DIM * 4)?;
+            c.swap(gpu, y as *mut c_void, TAPS - 1, each, DIM * 4)?;
         }
         let (n, d) = (t as i32, DIM as i32);
+        let (l, e, pitch) = (lines as i32, each as i32, (lead + each) as i32);
         unsafe {
-            fuego_codec_depthwise(y, f32s(&self.depthwise), f32s(&self.depthwise_bias), x, d, n, gpu.stream);
+            fuego_codec_depthwise(y, f32s(&self.depthwise), f32s(&self.depthwise_bias), x, d, l, e, pitch, gpu.stream);
             fuego_codec_norm(x, f32s(&self.norm), f32s(&self.norm_bias), x, n, 1, LAYER_NORM_EPS, gpu.stream);
             gpu.gemm(f32s(&self.wide), x, wide, CONVNEXT, DIM, t, 0.0)?;
             fuego_codec_gelu(wide, f32s(&self.wide_bias), CONVNEXT as i32, n, gpu.stream);
             gpu.gemm(f32s(&self.narrow), wide, x, DIM, CONVNEXT, t, 0.0)?;
-            fuego_codec_scaled_add(y, x, f32s(&self.narrow_bias), f32s(&self.gamma), d, n, gpu.stream);
+            fuego_codec_lines_scaled_add(y, x, f32s(&self.narrow_bias), f32s(&self.gamma), d, l, e, pitch, gpu.stream);
         }
         Ok(())
     }
@@ -486,16 +616,18 @@ impl Residual {
         })
     }
 
-    /// Updates `t` rows of `y` in place, in a stream from row LEAD; `x` is scratch of the same size.
+    /// Updates `t` rows of each line of `y` in place, in a stream after LEAD rows of each line; `x` is
+    /// scratch of the same size.
     pub fn run(&self, gpu: &Gpu, y: &Buf, x: &Buf, t: usize, carry: &mut Option<Carry>) -> Result<(), String> {
         let p = self.conv.precision;
         let (lead, history) = if carry.is_some() { (LEAD, self.conv.history()) } else { (0, 0) };
-        let (x, y) = (x.rows_as(p, 0, t, self.c), y.rows_as(p, lead, t, self.c));
+        let lines = lines_of(carry);
+        let (x, y) = (x.rows_as(p, 0, lines * t, self.c), y.lines_as(p, lead, lines, t, self.c));
         if let Some(c) = carry {
             c.swap(gpu, y, history, t, self.c * p.bytes())?;
         }
-        self.conv.apply(gpu, y, x, t, history, false)?;
-        self.mix.apply(gpu, x, y, t, 0, true)
+        self.conv.apply_lines(gpu, (y, lead), (x, 0), lines, t, history, false)?;
+        self.mix.apply_lines(gpu, (x, 0), (y, lead), lines, t, 0, true)
     }
 }
 
@@ -551,10 +683,10 @@ pub(super) mod tests {
     fn floats(gpu: &Gpu, b: &DeviceBuf, p: Precision, n: usize) -> Vec<f32> {
         let full = DeviceBuf::alloc(n * 4);
         match p {
-            Precision::F32 => return download(f32s(b), n).unwrap(),
+            Precision::F32 => return gpu.download(f32s(b), n).unwrap(),
             Precision::F16 => unsafe { fuego_codec_to_float(b.ptr, full.ptr as *mut f32, n as i64, gpu.stream) },
         }
-        download(f32s(&full), n).unwrap()
+        gpu.download(f32s(&full), n).unwrap()
     }
 
     /// The pointers are null: a call that is not refused would fail on the GPU.
@@ -590,6 +722,7 @@ pub(super) mod tests {
     #[ignore = "needs a GPU"]
     fn convolution_kernels_continue_every_line_from_its_history() {
         let gpu = Gpu::new().unwrap();
+        let mut all = Vec::new();
         let (lines, x_rows, x_start, y_rows, y_start) = (2, 360, 60, 300, 7);
         for (out, input, taps, dilation, precision, limit) in [
             (100, 24, 7, 9, Precision::F32, 1e-5), (100, 24, 7, 9, Precision::F16, 4e-3),
@@ -616,6 +749,7 @@ pub(super) mod tests {
                 };
                 assert_eq!(unsafe { if tail { fuego_codec_tail(&args, gpu.stream) } else { fuego_codec_conv(&args, gpu.stream) } }, 0);
                 let got = floats(&gpu, &dy, y_as, before.len());
+                all.extend(got.iter().flat_map(|v| v.to_ne_bytes()));
                 let snake = |line: usize, r: usize, i: usize| {
                     let (v, a) = (x[(line * x_rows + r) * input + i] as f64, alpha[i] as f64);
                     v + (a * v).sin().powi(2) / a
@@ -644,6 +778,39 @@ pub(super) mod tests {
                         }
                     }
                 }
+            }
+        }
+        same_as_before(&all, "8a056f8436b409bc");
+    }
+
+    /// Compares with the bytes of the kernels before they were made faster.
+    fn same_as_before(all: &[u8], hash: &str) {
+        assert_eq!(crate::record::sha256(all)[..16], *hash);
+    }
+
+    /// Lines with histories of different length, both windows, more rows than share their keys and values: each
+    /// line has the bytes it has alone.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn attention_does_not_mix_lines() {
+        let gpu = Gpu::new().unwrap();
+        let (lines, rows, before, width) = (3, 70, 511, 3 * DIM);
+        let per_line = before + rows;
+        let qkv = noise(lines * per_line * width, 6);
+        for window in [128, 512] {
+            let run = |x: &[f32], history: &[i32]| {
+                let (x, out) = (upload(x).unwrap(), DeviceBuf::alloc(history.len() * rows * DIM * 4));
+                let from = unsafe { f32s(&x).add(before * width) };
+                let rc = unsafe { fuego_codec_lines_attention(from, out.ptr as *mut f32, history.len() as i32, rows as i32, per_line as i32, window as i32, history.as_ptr(), gpu.stream) };
+                assert_eq!(rc, 0);
+                gpu.download(f32s(&out), history.len() * rows * DIM).unwrap()
+            };
+            let history = [0, 5, window as i32 - 1];
+            let together = run(&qkv, &history);
+            for (i, h) in history.iter().enumerate() {
+                let alone = run(&qkv[i * per_line * width..][..per_line * width], &[*h]);
+                let same = alone.iter().zip(&together[i * rows * DIM..]).all(|(a, b)| a.to_bits() == b.to_bits());
+                assert!(same, "window {window}: line {i} has other bytes than alone");
             }
         }
     }
@@ -687,7 +854,7 @@ pub(super) mod tests {
     #[ignore = "needs a GPU"]
     fn an_error_left_behind_is_dropped() {
         let gpu = Gpu::new().unwrap();
-        let b = Buf::new(8).unwrap();
+        let b = Buf::new(&gpu, 8).unwrap();
         // Rows wider than their distance.
         let fail = || assert_ne!(unsafe { fuego_codec_carry(b.rows(0, 1, 1) as *mut _, b.rows(4, 1, 1) as *mut _, 1, 1, 8, 4, gpu.stream) }, 0);
         fail();
@@ -710,12 +877,13 @@ pub(super) mod tests {
     #[test]
     #[ignore = "needs a GPU"]
     fn a_failed_copy_to_the_device_is_an_error() {
+        let gpu = Gpu::new().unwrap();
         let b = DeviceBuf::alloc(16);
-        assert!(copy_to_device(&b, &[0; 17]).unwrap_err().contains("17 bytes do not fit a buffer of 16"));
+        assert!(gpu.fill(&b, &[0; 17]).unwrap_err().contains("17 bytes do not fit a buffer of 16"));
         let nowhere = std::mem::ManuallyDrop::new(DeviceBuf { ptr: std::ptr::null_mut(), bytes: 16 });
-        assert!(copy_to_device(&nowhere, &[0; 16]).unwrap_err().contains("copy to device failed with status"));
+        assert!(gpu.fill(&nowhere, &[0; 16]).unwrap_err().contains("copy to device failed with status"));
         unsafe { fuego_cuda_last_error() };
-        copy_to_device(&b, &[7; 16]).unwrap();
+        gpu.fill(&b, &[7; 16]).unwrap();
         let mut back = [0; 16];
         b.copy_to_slice(&mut back);
         assert_eq!(back, [7; 16]);
@@ -734,15 +902,15 @@ pub(super) mod tests {
             let new = noise(t * c, 10 + i as u32);
             // Two rows more in front, which must stay as they are.
             let x = upload(&[vec![f32::NAN; (kept + 2) * c], new.clone()].concat()).unwrap();
-            let mut carry = Carry { memory: &memory, used: 0, position: 0 };
+            let mut carry = Carry::new(vec![(&memory, 0)]);
             let at = unsafe { (x.ptr as *mut f32).add((kept + 2) * c) } as *mut c_void;
             carry.swap(&gpu, at, kept, t, c * 4).unwrap();
-            let got = download(f32s(&x), (kept + 2 + t) * c).unwrap();
+            let got = gpu.download(f32s(&x), (kept + 2 + t) * c).unwrap();
             assert!(got[..2 * c].iter().all(|v| v.is_nan()), "{t} rows: written before the kept rows");
             let before = all[all.len() - kept * c..].to_vec();
             all.extend(&new);
             assert_eq!(got[2 * c..], [before, new].concat(), "{t} new rows after the kept ones");
-            assert_eq!(download(f32s(&memory), kept * c).unwrap(), all[all.len() - kept * c..], "kept after {t} new rows");
+            assert_eq!(gpu.download(f32s(&memory), kept * c).unwrap(), all[all.len() - kept * c..], "kept after {t} new rows");
         }
     }
 
@@ -756,8 +924,8 @@ pub(super) mod tests {
         let run = |x: &DeviceBuf, first: usize, t: usize, history: usize| {
             let out = DeviceBuf::alloc(t * DIM * 4);
             let from = unsafe { f32s(x).add(first * width) };
-            assert_eq!(unsafe { fuego_codec_attention(from, out.ptr as *mut f32, t as i32, window as i32, history as i32, gpu.stream) }, 0);
-            download(f32s(&out), t * DIM).unwrap()
+            assert_eq!(unsafe { fuego_codec_lines_attention(from, out.ptr as *mut f32, 1, t as i32, t as i32, window as i32, &(history as i32), gpu.stream) }, 0);
+            gpu.download(f32s(&out), t * DIM).unwrap()
         };
         let whole = run(&upload(&qkv).unwrap(), 0, rows, 0);
         let memory = DeviceBuf::alloc_zeroed((window - 1) * 2 * DIM * 4);
@@ -768,8 +936,8 @@ pub(super) mod tests {
             piece.extend(&qkv[start * width..(start + t) * width]);
             let x = upload(&piece).unwrap();
             let kv = unsafe { (x.ptr as *mut f32).add((window - 1) * width + DIM) } as *mut c_void;
-            let mut carry = Carry { memory: &memory, used: 0, position: start };
-            carry.swap_part(&gpu, kv, window - 1, t, 2 * DIM * 4, 3 * DIM * 4).unwrap();
+            let mut carry = Carry::new(vec![(&memory, start)]);
+            carry.swap_part(&gpu, kv, window - 1, t, 2 * DIM * 4, 3 * DIM * 4, window - 1).unwrap();
             assert_eq!(carry.used, memory.bytes);
             let got = run(&x, window - 1, t, start.min(window - 1));
             let same = got.iter().zip(&whole[start * DIM..]).all(|(a, b)| a.to_bits() == b.to_bits());
@@ -777,7 +945,7 @@ pub(super) mod tests {
             start += t;
         }
         assert_eq!(start, rows);
-        assert_ne!(unsafe { fuego_codec_attention(std::ptr::null(), std::ptr::null_mut(), 1, 128, -1, gpu.stream) }, 0);
+        assert_ne!(unsafe { fuego_codec_lines_attention(std::ptr::null(), std::ptr::null_mut(), 1, 1, 1, 128, &-1, gpu.stream) }, 0);
     }
 
     #[test]
@@ -798,9 +966,10 @@ pub(super) mod tests {
     #[test]
     #[ignore = "needs a GPU"]
     fn running_out_of_memory_is_an_error() {
-        assert!(Buf::new(1 << 46).err().unwrap().contains("no GPU memory"));
+        let gpu = Gpu::new().unwrap();
+        assert!(Buf::new(&gpu, 1 << 46).err().unwrap().contains("no GPU memory"));
         assert_eq!(unsafe { fuego_cuda_last_error() }, 0);
-        let b = Buf::new(8).unwrap();
+        let b = Buf::new(&gpu, 8).unwrap();
         assert!(std::panic::catch_unwind(|| b.rows(1, 2, 4)).is_err());
     }
 
