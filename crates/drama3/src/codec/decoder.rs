@@ -16,7 +16,7 @@ const LAYERS: usize = 8;
 /// Rows an attention query sees, itself included.
 const WINDOW: usize = 128;
 /// Entries of the main codebook, then of each of the nine residual ones.
-const BOOK_SIZES: [usize; 10] = [4096, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024];
+pub(super) const BOOK_SIZES: [usize; 10] = [4096, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024];
 const UPSAMPLE: usize = 2;
 /// Rows of the convolution stack's input per frame.
 const HOPS: usize = UPSAMPLE * UPSAMPLE;

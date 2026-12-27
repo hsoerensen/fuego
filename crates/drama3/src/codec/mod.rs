@@ -85,6 +85,12 @@ impl Codec {
     }
 }
 
+/// How many codes of these frames are beyond their codebook, so that the codec takes its last entry. The model
+/// draws from 4096 codes for every codebook, and nine of them have fewer entries.
+pub fn limited_codes(frames: &[crate::Frame]) -> usize {
+    frames.iter().flat_map(|f| f[1..].iter().zip(decoder::BOOK_SIZES)).filter(|&(&code, size)| code >= size as i32).count()
+}
+
 /// A mono 16-bit WAV file.
 pub fn wav_pcm16(samples: &[f32], rate: u32) -> Vec<u8> {
     let bytes = samples.len() as u32 * 2;
@@ -132,6 +138,15 @@ mod tests {
         for hash in [SOURCE_SHA256, SHA256] {
             assert!(script.contains(hash), "{hash}");
         }
+    }
+
+    #[test]
+    fn codes_beyond_their_codebook_are_counted() {
+        let mut frame = [1023; 11];
+        (frame[0], frame[1]) = (250_000, 4095); // the main token is no code
+        assert_eq!(limited_codes(&[frame]), 0);
+        (frame[2], frame[7], frame[10]) = (1024, 1706, 4095);
+        assert_eq!(limited_codes(&[[0; 11], frame]), 3);
     }
 
     #[test]

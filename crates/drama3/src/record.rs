@@ -1,5 +1,6 @@
 //! What a take and its sound were made from, for the files beside them.
 
+use crate::codec::limited_codes;
 use crate::files::{MODEL, REVISION};
 use crate::{
     Frame, Prompt, SamplerParams, CODE_TOP_K, NUM_CODEBOOKS, RAS_TEMPERATURE, RAS_TOP_K, RAS_TOP_P, RAS_WINDOW,
@@ -84,11 +85,12 @@ impl Take<'_> {
     /// The request, the prompt rows that ran, the settings, the result, the version and commit of this
     /// program, and the model revision its files were checked against. Not in it, because the program does
     /// not know them: hashes of the program file and the clips. `prompt` and `frames` are rows of the main token and the ten codes; the end
-    /// token is not a frame. `codes` holds the same frames as ten lists.
+    /// token is not a frame. `codes` holds the same frames as ten lists. Both are as the model drew them;
+    /// `limited_codes`, if it is there, counts those beyond their codebook, which the codec takes as its last entry.
     pub fn record(&self) -> Value {
         let heard = |parts: &[Heard]| parts.iter().map(|p| json!({"text": p.text, "codes": p.codes, "sha256": p.sha256})).collect::<Vec<_>>();
         let (p, greedy) = (self.params, self.params.greedy != 0);
-        json!({
+        let mut record = json!({
             "format": "fuego-drama3-take", "format_version": 1, "engine": engine(), "model": MODEL, "model_revision": REVISION,
             "text": self.text, "references": heard(self.references), "earlier_takes": heard(self.earlier_takes),
             "made": match self.made { Made::Alone => "alone", Made::Redone => "redone" },
@@ -99,7 +101,12 @@ impl Take<'_> {
             "voice_state": match self.voice_state { VoiceState::Fresh => "fresh" },
             "finish_reason": if self.ended { "stop" } else { "length" },
             "prompt": self.prompt.rows, "frames": self.frames, "codes": codebooks(self.frames),
-        })
+        });
+        let limited = limited_codes(self.frames);
+        if limited > 0 {
+            record["limited_codes"] = json!(limited);
+        }
+        record
     }
 }
 
@@ -136,6 +143,12 @@ mod tests {
         }
         assert_eq!((&d["codes"][0], &d["codes"][9]), (&json!([201, 301]), &json!([210, 310])));
         assert_eq!(d["engine"]["commit"], json!(fuego_build_commit::COMMIT));
+        assert!(d.get("limited_codes").is_none());
+
+        let mut beyond = row(300);
+        beyond[7] = 1706;
+        let d = Take { frames: &[row(200), beyond], ..take }.record();
+        assert_eq!((&d["limited_codes"], &d["codes"][6], &d["frames"][1]), (&json!(1), &json!([207, 1706]), &json!(beyond)), "the record keeps the drawn code");
 
         let greedy = SamplerParams { top_k: 5, ..SamplerParams::greedy() };
         let again = [heard("Another line.", "b.json"), heard("[calm] Hi.", "line01.json")];
