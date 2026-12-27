@@ -7,6 +7,7 @@ mod ffi;
 pub mod files;
 #[cfg(no_cuda)]
 mod no_cuda;
+mod once;
 mod packed;
 mod prompt;
 pub mod record;

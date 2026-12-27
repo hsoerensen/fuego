@@ -6,6 +6,7 @@
 //! It is a blocking stream (cudaStreamCreate), so CUDA orders it with the host copies, which use the
 //! default stream; those stay outside the backbone and tower passes, so the passes can be captured.
 
+use super::once::Products;
 use super::packed::pack;
 use super::{ras_window, Drama3Config, Frame, Prompt, SamplerParams, CODEBOOK_SIZE, NUM_CODEBOOKS, RAS_WINDOW};
 use fuego_model::safetensors::{SafetensorsStore, TensorMeta};
@@ -392,6 +393,7 @@ pub struct Drama3Runner {
     /// Set by the kernels when router or head logits are not finite; cleared with the state.
     d_fault: DeviceBuf,
     stream: CudaStream,
+    products: Products,
     /// Captured by `load`: `draw_frame` and `append_one`.
     graphs: [CudaGraphExec; 2],
     /// Runs single rows like longer passes, without the packed products; set only by `check_row_products`.
@@ -453,6 +455,7 @@ impl Drama3Runner {
             d_top2: DeviceBuf::alloc(NUM_CODEBOOKS * 8),
             d_fault: DeviceBuf::alloc_zeroed(4),
             stream,
+            products: Products::new(stream),
             graphs: [std::ptr::null_mut(); 2],
             plain: false,
         };
@@ -854,10 +857,6 @@ impl Drama3Runner {
         assert_eq!(rc, 0, "cudaMemcpyAsync D2D failed: {rc}");
     }
 
-    fn linear(&self, w: &DeviceBuf, x: *const c_void, y: *mut c_void, m: usize, k: usize, t: usize) {
-        unsafe { fuego_launch_ds_bf16_linear(w.ptr, x, std::ptr::null_mut(), y, m as i32, k as i32, t as i32, 1.0, self.stream) }
-    }
-
     fn row(&self, r: &Row, x: *const c_void, out: Out, y: *mut c_void) {
         self.row_out(r, x, out, y, y as *mut f32, y as *mut f32)
     }
@@ -992,9 +991,9 @@ impl Drama3Runner {
             pa = at(&s.wide_a, (LINEAR_QKV + LINEAR_V) * 2);
             pb = at(&s.wide_a, (LINEAR_QKV + LINEAR_V + LINEAR_HEADS) * 2);
         } else {
-            self.linear(&a.qkv, x, s.wide_a.ptr, LINEAR_QKV, H, n);
-            self.linear(&a.a, x, pa, LINEAR_HEADS, H, n);
-            self.linear(&a.b, x, pb, LINEAR_HEADS, H, n);
+            self.products.linear(&a.qkv, x, s.wide_a.ptr, LINEAR_QKV, H, n);
+            self.products.linear(&a.a, x, pa, LINEAR_HEADS, H, n);
+            self.products.linear(&a.b, x, pb, LINEAR_HEADS, H, n);
         }
         unsafe {
             fuego_launch_d3_conv(s.wide_a.ptr, a.conv.ptr, at(&self.conv_state, index * CONV_STATE), s.wide_b.ptr, n as i32, self.stream);
@@ -1004,7 +1003,7 @@ impl Drama3Runner {
             );
         }
         if !self.packed(n) {
-            self.linear(&a.z, x, z, LINEAR_V, H, n);
+            self.products.linear(&a.z, x, z, LINEAR_V, H, n);
         }
         unsafe { fuego_launch_d3_gated_norm(s.wide_c.ptr, z, a.norm.ptr, s.wide_b.ptr, n as i32, self.cfg.eps, self.stream) };
         self.project_out(&a.o, &a.row_o, s.wide_b.ptr, h, n);
@@ -1015,7 +1014,7 @@ impl Drama3Runner {
         if self.packed(n) {
             self.row(row, x, Out::Add, h);
         } else {
-            self.linear(w, x, self.s.out.ptr, H, row.k, n);
+            self.products.linear(w, x, self.s.out.ptr, H, row.k, n);
             self.add(h, &self.s.out, n);
         }
     }
@@ -1030,7 +1029,7 @@ impl Drama3Runner {
         if self.packed(n) {
             self.row(&a.row_proj, s.normed.ptr, Out::Plain, s.wide_a.ptr);
         } else {
-            self.linear(&a.proj, s.normed.ptr, s.wide_a.ptr, PROJ, H, n);
+            self.products.linear(&a.proj, s.normed.ptr, s.wide_a.ptr, PROJ, H, n);
         }
         unsafe {
             fuego_launch_d3_qk_norm_rope(
@@ -1045,10 +1044,10 @@ impl Drama3Runner {
     /// normed -> y through wide_a, wide_b.
     fn swiglu(&self, m: &SwiGlu, y: &DeviceBuf, n: usize) {
         let s = &self.s;
-        self.linear(&m.gate, s.normed.ptr, s.wide_a.ptr, m.width, H, n);
-        self.linear(&m.up, s.normed.ptr, s.wide_b.ptr, m.width, H, n);
+        self.products.linear(&m.gate, s.normed.ptr, s.wide_a.ptr, m.width, H, n);
+        self.products.linear(&m.up, s.normed.ptr, s.wide_b.ptr, m.width, H, n);
         unsafe { spark_launch_swiglu(s.wide_a.ptr, s.wide_b.ptr, s.wide_a.ptr, (n * m.width) as i32, self.stream) };
-        self.linear(&m.down, s.wide_a.ptr, y.ptr, H, m.width, n);
+        self.products.linear(&m.down, s.wide_a.ptr, y.ptr, H, m.width, n);
     }
 
     /// The router, the shared expert's activations and its gate for one row.
@@ -1140,7 +1139,7 @@ impl Drama3Runner {
             self.rms_norm(s.tower_e.ptr, &l.code_norm, s.normed.ptr, n);
             self.rms_norm(from, &l.hidden_norm, s.out.ptr, n);
             unsafe { fuego_launch_d3_concat(s.normed.ptr, s.out.ptr, s.wide_a.ptr, n as i32, self.stream) };
-            self.linear(&l.mix, s.wide_a.ptr, to, H, 2 * H, n);
+            self.products.linear(&l.mix, s.wide_a.ptr, to, H, 2 * H, n);
         }
     }
 

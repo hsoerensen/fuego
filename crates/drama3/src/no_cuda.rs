@@ -29,3 +29,6 @@ missing! {
     fuego_launch_d3_experts fuego_launch_d3_expert_sum fuego_launch_d3_experts_row fuego_launch_d3_row
     fuego_launch_d3_sample
 }
+
+// drama3_once.cu
+missing! { cublasLtGetVersion fuego_d3_rounds_between fuego_launch_d3_round }
