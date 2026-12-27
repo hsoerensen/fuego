@@ -28,6 +28,11 @@ fn main() {
         "drama3-prompt" => commands::run_prompt(&model_dir, &request, &out),
         "drama3-parity" => commands::run_parity(&model_dir, &request, &out, max_seq),
         "drama3-bench" => commands::run_bench(&model_dir, &request, &out, max_seq),
+        "drama3-wav" => commands::run_wav(&model_dir, &request, &out),
+        "drama3-encode" => commands::run_encode(&model_dir, &request, &out),
+        "drama3-encode-check" => commands::run_encode_check(&model_dir, &request, &out),
+        "drama3-codec-check" | "drama3-codec-check-f32" => commands::run_codec_check(&model_dir, &request, &out, mode.ends_with("-f32")),
+        "drama3-stream-check" | "drama3-stream-check-f32" => commands::run_stream_check(&model_dir, &request, &out, mode.ends_with("-f32")),
         _ => Err("unknown command; see crates/drama3/README.md".into()),
     };
     if let Err(e) = result {

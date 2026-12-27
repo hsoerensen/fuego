@@ -1,10 +1,11 @@
 //! Command-line entries for Drama 3: text and reference codes in, audio codes out.
 
 use fuego_drama3::{
-    build_prompt, Drama3Config, Drama3Runner, Frame, Prompt, SamplerParams, Sampled, SpokenPart,
+    build_prompt, Drama3Config, Drama3Runner, Frame, Prompt, SamplerParams, Sampled, SpokenPart, CODEBOOK_SIZE, NUM_CODEBOOKS,
 };
+use fuego_drama3::codec::{read_wav, wav_pcm16, Clip, Codec, FRAME_SAMPLES, MAX_CLIP_BYTES, MAX_FRAMES, SAMPLE_RATE, SHA256, SOURCE_SHA256};
 use fuego_drama3::files::read_model_file;
-use fuego_drama3::record::{sha256, Heard, Made, Take, VoiceState};
+use fuego_drama3::record::{engine, sha256, Heard, Made, Take, VoiceState};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -344,6 +345,335 @@ pub fn run_bench(model_dir: &str, input: &str, out: &str, max_seq: usize) -> Res
     write(Path::new(out), result.to_string().as_bytes())
 }
 
+#[derive(Deserialize)]
+struct CodesFile {
+    /// Ten lists of codes, as written by `drama3`.
+    codes: Vec<Vec<u16>>,
+}
+
+fn read_codes(path: &Path) -> Result<Vec<[u16; NUM_CODEBOOKS]>, String> {
+    codec_frames(&read_json::<CodesFile>(path)?.codes).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn codec_frames(books: &[Vec<u16>]) -> Result<Vec<[u16; NUM_CODEBOOKS]>, String> {
+    if books.len() != NUM_CODEBOOKS || books.iter().any(|b| b.len() != books[0].len()) {
+        return Err(format!("expected {NUM_CODEBOOKS} lists of codes of equal length"));
+    }
+    if books[0].is_empty() {
+        return Err("no frames".into());
+    }
+    if let Some(code) = books.iter().flatten().find(|&&c| c as usize >= CODEBOOK_SIZE) {
+        return Err(format!("code {code} is not one the model can draw; codes are below {CODEBOOK_SIZE}"));
+    }
+    Ok((0..books[0].len()).map(|t| std::array::from_fn(|c| books[c][t])).collect())
+}
+
+/// `drama3-wav --model-dir CODEC_DIR --request codes.json --out x.wav`: sound of the codes that
+/// `drama3` wrote. x.wav.json records what the sound was made from. CODEC_DIR is written by
+/// crates/drama3/scripts/drama3_codec_to_safetensors.py.
+pub fn run_wav(codec_dir: &str, request: &str, out: &str) -> Result<(), String> {
+    let record = format!("{out}.json");
+    for path in [out, &record] {
+        clear_output(Path::new(path), &[request, codec_dir])?;
+    }
+    let bytes = std::fs::read(request).map_err(|e| format!("read {request}: {e}"))?;
+    let codes: CodesFile = serde_json::from_slice(&bytes).map_err(|e| format!("{request}: {e}"))?;
+    let frames = codec_frames(&codes.codes).map_err(|e| format!("{request}: {e}"))?;
+    let t = Instant::now();
+    let mut codec = Codec::load(codec_dir)?;
+    let load_s = t.elapsed().as_secs_f64();
+    let t = Instant::now();
+    let samples = codec.decode(&frames)?;
+    let decode_ms = t.elapsed().as_secs_f64() * 1e3;
+    let wav = wav_pcm16(&samples, SAMPLE_RATE);
+    write(Path::new(out), &wav)?;
+    write(Path::new(&record), json!({
+        "format": "fuego-drama3-wav", "format_version": 1, "engine": engine(),
+        "codes": Path::new(request).file_name().map(|n| n.to_string_lossy()), "codes_sha256": sha256(&bytes), "codec_sha256": SHA256, "codec_source_sha256": SOURCE_SHA256,
+        "sample_rate": SAMPLE_RATE, "samples": samples.len(), "wav_sha256": sha256(&wav),
+    }).to_string().as_bytes())?;
+    println!(
+        "drama3-wav: load {load_s:.1} s, {} frames, {:.2} s of sound decoded in {decode_ms:.1} ms",
+        frames.len(), samples.len() as f64 / SAMPLE_RATE as f64
+    );
+    Ok(())
+}
+
+type Codes = Vec<[u16; NUM_CODEBOOKS]>;
+
+/// Name and codes of every NAME.json in a directory, shortest first.
+fn read_cases(input: &str) -> Result<Vec<(String, Codes)>, String> {
+    let mut cases = Vec::new();
+    for entry in std::fs::read_dir(input).map_err(|e| format!("read {input}: {e}"))? {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        if path.extension().is_some_and(|e| e == "json") {
+            cases.push((path.file_stem().unwrap().to_string_lossy().into_owned(), read_codes(&path)?));
+        }
+    }
+    cases.sort_by_key(|(_, f)| f.len());
+    Ok(cases)
+}
+
+/// `frames` cut into pieces of these sizes, over and over.
+fn pieces<'a>(frames: &'a [[u16; NUM_CODEBOOKS]], sizes: &'a [usize]) -> impl Iterator<Item = &'a [[u16; NUM_CODEBOOKS]]> {
+    let (mut rest, mut sizes) = (frames, sizes.iter().cycle());
+    std::iter::from_fn(move || {
+        let (piece, after) = rest.split_at((*sizes.next()?).min(rest.len()));
+        rest = after;
+        (!piece.is_empty()).then_some(piece)
+    })
+}
+
+fn joined(codec: &mut Codec, frames: &[[u16; NUM_CODEBOOKS]], sizes: &[usize]) -> Result<Vec<f32>, String> {
+    let (mut stream, mut samples) = (codec.stream(), Vec::new());
+    for piece in pieces(frames, sizes) {
+        samples.extend(codec.decode_next(&mut stream, piece)?);
+    }
+    Ok(samples)
+}
+
+/// `drama3-stream-check[-f32] --model-dir CODEC_DIR --request DIR --out DIR`: decodes every NAME.json with
+/// codes in DIR as a whole and in pieces. Writes the samples (NAME.whole.bin and NAME.PIECES.bin,
+/// float32) and per block the relative RMS of the joined pieces against the whole (blocks.json). Then
+/// checks that streams do not touch each other, and measures. Hold the GPU alone for the times.
+pub fn run_stream_check(codec_dir: &str, input: &str, out: &str, float32: bool) -> Result<(), String> {
+    clear_output(&Path::new(out).join("blocks.json"), &[Path::new(input).join("blocks.json")])?;
+    const PIECES: [(&str, &[usize]); 5] = [("1", &[1]), ("4", &[4]), ("5", &[5]), ("17", &[17]), ("mixed", &[3, 1, 130, 17, 2, 64, 5])];
+    let cases = read_cases(input)?;
+    let raw = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+    let mut codec = if float32 { Codec::load_float32(codec_dir)? } else { Codec::load(codec_dir)? };
+    let mut blocks = serde_json::Map::new();
+    for (name, frames) in &cases {
+        codec.trace = Some(Default::default());
+        let samples = codec.decode(frames)?;
+        let whole = codec.trace.take().unwrap();
+        write(&Path::new(out).join(format!("{name}.whole.bin")), &raw(&samples))?;
+        for (label, sizes) in PIECES {
+            codec.trace = Some(Default::default());
+            let samples = joined(&mut codec, frames, sizes)?;
+            let trace = codec.trace.take().unwrap();
+            write(&Path::new(out).join(format!("{name}.{label}.bin")), &raw(&samples))?;
+            let mut errors = serde_json::Map::new();
+            for (block, w) in &whole {
+                let v = trace.get(block).filter(|v| v.len() == w.len()).ok_or(format!("{name} in pieces of {label}: {block} has another size"))?;
+                let square = |x: f32| x as f64 * x as f64;
+                let (error, size) = v.iter().zip(w).fold((0.0, 0.0), |(e, s), (&v, &w)| (e + square(v - w), s + square(w)));
+                errors.insert(block.clone(), json!((error / size).sqrt()));
+            }
+            blocks.insert(format!("{name}.{label}"), errors.into());
+        }
+    }
+    write(&Path::new(out).join("blocks.json"), json!(blocks).to_string().as_bytes())?;
+
+    let [.., (_, second), (_, first)] = &cases[..] else { return Err("at least two cases are needed".into()) };
+    let (mixed, fives): (&[usize], &[usize]) = (PIECES[4].1, PIECES[2].1);
+    let alone = [joined(&mut codec, first, mixed)?, joined(&mut codec, second, fives)?];
+    let mut failed = Vec::new();
+    let mut verdict = |what: &str, good: bool| {
+        println!("{what}: {}", if good { "PASS" } else { "FAIL" });
+        if !good {
+            failed.push(what.to_string());
+        }
+    };
+    let (mut a, mut b) = (pieces(first, mixed), pieces(second, fives));
+    let (mut streams, mut samples) = ([codec.stream(), codec.stream()], [Vec::new(), Vec::new()]);
+    loop {
+        let next = [a.next(), b.next()];
+        for (i, piece) in next.iter().enumerate() {
+            if let Some(piece) = piece {
+                samples[i].extend(codec.decode_next(&mut streams[i], piece)?);
+            }
+        }
+        if next == [None, None] {
+            break;
+        }
+        // Whole lines use the same buffers.
+        codec.decode(&second[..3])?;
+    }
+    verdict("two streams in turn give the bytes of each alone", (0..2).all(|i| raw(&samples[i]) == raw(&alone[i])));
+    let bytes = streams[0].bytes();
+    drop(streams);
+    let mut cut = codec.stream();
+    codec.decode_next(&mut cut, &first[..first.len().min(150)])?;
+    drop(cut);
+    verdict("a stream after a dropped one gives the bytes of the stream alone", raw(&joined(&mut codec, second, fives)?) == raw(&alone[1]));
+    let mut full = codec.stream();
+    let last = vec![first[0]; MAX_FRAMES];
+    codec.decode_next(&mut full, &last)?;
+    verdict("a stream ends at the last position", codec.decode_next(&mut full, &last[..1]).is_err() && full.frames() == MAX_FRAMES);
+    drop(full);
+
+    println!("state of a stream: {bytes} bytes");
+    let median = |v: &mut Vec<f64>| { v.sort_by(f64::total_cmp); (v[v.len() / 2], v[v.len() * 95 / 100], v[v.len() - 1]) };
+    for size in [1, 4, 5, 17] {
+        let (mut starts, mut ms) = (Vec::new(), Vec::new());
+        for _ in 0..3 {
+            let mut stream = codec.stream();
+            for piece in first.chunks_exact(size) {
+                let t = Instant::now();
+                codec.decode_next(&mut stream, piece)?;
+                if stream.frames() == size { starts.push(t.elapsed().as_secs_f64() * 1e3) } else { ms.push(t.elapsed().as_secs_f64() * 1e3) }
+            }
+        }
+        let seconds = (size * FRAME_SAMPLES) as f64 / SAMPLE_RATE as f64;
+        let ((mid, high, max), calls) = (median(&mut ms), ms.len());
+        println!(
+            "{size} frames a call: median {mid:.2} ms, 95% within {high:.2}, longest {max:.2} ({calls} calls), {:.2} ms per second of speech; first call with its memory {:.2} ms",
+            mid / seconds, median(&mut starts).0
+        );
+    }
+    if failed.is_empty() { Ok(()) } else { Err(failed.join("; ")) }
+}
+
+/// `drama3-codec-check[-f32] --model-dir CODEC_DIR --request DIR --out DIR`: for every NAME.json with
+/// codes in DIR writes NAME.BLOCK.bin (float32) after each block, checks that the samples do not
+/// depend on earlier calls, and measures decoding. Hold the GPU alone for the times.
+pub fn run_codec_check(codec_dir: &str, input: &str, out: &str, float32: bool) -> Result<(), String> {
+    let cases = read_cases(input)?;
+    let raw = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+    let t = Instant::now();
+    let mut codec = if float32 { Codec::load_float32(codec_dir)? } else { Codec::load(codec_dir)? };
+    println!("load {:.2} s", t.elapsed().as_secs_f64());
+    let mut first = Vec::new();
+    for (name, frames) in &cases {
+        codec.trace = Some(Default::default());
+        let samples = codec.decode(frames)?;
+        for (block, values) in codec.trace.take().unwrap() {
+            write(&Path::new(out).join(format!("{name}.{block}.bin")), &raw(&values))?;
+        }
+        write(&Path::new(out).join(format!("{name}.audio.bin")), &raw(&samples))?;
+        first.push(samples);
+    }
+    // Longest first now, so every call follows a different one than before.
+    for ((name, frames), samples) in cases.iter().zip(&first).rev() {
+        let mut ms = Vec::new();
+        for _ in 0..5 {
+            let t = Instant::now();
+            let again = codec.decode(frames)?;
+            ms.push(t.elapsed().as_secs_f64() * 1e3);
+            if raw(&again) != raw(samples) {
+                return Err(format!("{name}: the samples depend on earlier calls"));
+            }
+        }
+        ms.sort_by(f64::total_cmp);
+        let seconds = samples.len() as f64 / SAMPLE_RATE as f64;
+        println!(
+            "{name}: {} frames, repeats identical, median {:.2} ms ({:.2} to {:.2}), {:.2} ms per second of speech",
+            frames.len(), ms[2], ms[0], ms[4], ms[2] / seconds
+        );
+    }
+    Ok(())
+}
+
+/// Ten lists of codes, one entry per frame: the form `drama3` reads references in.
+fn code_lists(frames: &[[u16; NUM_CODEBOOKS]]) -> Vec<Vec<u16>> {
+    (0..NUM_CODEBOOKS).map(|c| frames.iter().map(|f| f[c]).collect()).collect()
+}
+
+fn read_clip(path: &Path) -> Result<Clip, String> {
+    let fail = |e: String| format!("{}: {e}", path.display());
+    let size = std::fs::metadata(path).map_err(|e| fail(e.to_string()))?.len();
+    if size > MAX_CLIP_BYTES as u64 {
+        return Err(fail(format!("{size} bytes; at most {MAX_CLIP_BYTES} are accepted")));
+    }
+    read_wav(&std::fs::read(path).map_err(|e| fail(e.to_string()))?).map_err(fail)
+}
+
+/// `drama3-encode --model-dir CODEC_DIR --request clip.wav --out codes.json`: codes of a voice clip,
+/// for the `references` of a `drama3` request.
+pub fn run_encode(codec_dir: &str, request: &str, out: &str) -> Result<(), String> {
+    clear_output(Path::new(out), &[request, codec_dir])?;
+    let samples = read_clip(Path::new(request))?.to_mono_44k();
+    let mut codec = Codec::load(codec_dir)?;
+    let t = Instant::now();
+    let frames = codec.encode(&samples)?;
+    write(Path::new(out), json!(code_lists(&frames)).to_string().as_bytes())?;
+    println!(
+        "drama3-encode: {:.2} s of sound, {} frames, loaded and encoded in {:.1} ms",
+        samples.len() as f64 / SAMPLE_RATE as f64, frames.len(), t.elapsed().as_secs_f64() * 1e3
+    );
+    Ok(())
+}
+
+/// `drama3-encode-check --model-dir CODEC_DIR --request DIR --out DIR`: for every NAME.wav in DIR
+/// writes the 44.1 kHz samples (NAME.samples.bin, float32) and NAME.json, checks that the codes do not
+/// depend on earlier calls, and measures `Codec::encode` alone, from samples in memory to codes: reading
+/// and resampling the file are not in the times. If the output directory has a directory `blocks`,
+/// NAME.BLOCK.bin (float32) goes there after each block. Hold the GPU alone for the times.
+pub fn run_encode_check(codec_dir: &str, input: &str, out: &str) -> Result<(), String> {
+    let mut cases = Vec::new();
+    for entry in std::fs::read_dir(input).map_err(|e| format!("read {input}: {e}"))? {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        if path.extension().is_some_and(|e| e == "wav") {
+            cases.push((path.file_stem().unwrap().to_string_lossy().into_owned(), read_clip(&path)?.to_mono_44k()));
+        }
+    }
+    cases.sort_by_key(|(_, s)| s.len());
+    let raw = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+    let blocks = Path::new(out).join("blocks");
+    let mut codec = Codec::load(codec_dir)?;
+    let mut first = Vec::new();
+    for (name, samples) in &cases {
+        codec.trace = blocks.is_dir().then(Default::default);
+        let frames = codec.encode(samples)?;
+        for (block, values) in codec.trace.take().unwrap_or_default() {
+            write(&blocks.join(format!("{name}.{block}.bin")), &raw(&values))?;
+        }
+        write(&Path::new(out).join(format!("{name}.samples.bin")), &raw(samples))?;
+        write(&Path::new(out).join(format!("{name}.json")), json!(code_lists(&frames)).to_string().as_bytes())?;
+        first.push(frames);
+    }
+    // Longest first now, so every call follows a different one than before.
+    for ((name, samples), frames) in cases.iter().zip(&first).rev() {
+        let mut ms = Vec::new();
+        for _ in 0..3 {
+            let t = Instant::now();
+            let again = codec.encode(samples)?;
+            ms.push(t.elapsed().as_secs_f64() * 1e3);
+            if again != *frames {
+                return Err(format!("{name}: the codes depend on earlier calls"));
+            }
+        }
+        ms.sort_by(f64::total_cmp);
+        println!(
+            "{name}: {:.2} s, {} frames, repeats identical, median {:.2} ms ({:.2} to {:.2})",
+            samples.len() as f64 / SAMPLE_RATE as f64, frames.len(), ms[1], ms[0], ms[2]
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod codec_tests {
+    use super::{code_lists, codec_frames};
+
+    #[test]
+    fn code_lists_become_frames() {
+        let books: Vec<Vec<u16>> = (0..10).map(|c| vec![c, 100 + c]).collect();
+        let frames = codec_frames(&books).unwrap();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[1], [100, 101, 102, 103, 104, 105, 106, 107, 108, 109]);
+        assert_eq!(code_lists(&frames), books);
+    }
+
+    #[test]
+    fn uneven_missing_or_empty_lists_are_rejected() {
+        assert!(codec_frames(&vec![vec![1]; 9]).is_err());
+        let mut books = vec![vec![1, 2]; 10];
+        books[4].pop();
+        assert!(codec_frames(&books).is_err());
+        assert!(codec_frames(&vec![vec![]; 10]).is_err());
+    }
+
+    #[test]
+    fn only_codes_the_model_can_draw_are_taken() {
+        let mut books = vec![vec![4095]; 10];
+        assert_eq!(codec_frames(&books).unwrap(), [[4095; 10]]);
+        books[9][0] = 4096;
+        assert!(codec_frames(&books).unwrap_err().contains("code 4096"));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -376,15 +706,19 @@ mod tests {
         let none = dir.0.join("no-model").to_str().unwrap().to_string();
         let request = dir.file("request.json", r#"{"text":"Hi."}"#);
         let cases = dir.file("cases.json", r#"[{"text":"Hi."}]"#);
+        let codes = dir.file("codes.json", &json!({"codes": vec![vec![1]; 10]}).to_string());
+        let clip = dir.file("clip.wav", "");
         type Command = fn(&str, &str, &str) -> Result<(), String>;
-        let commands: [(&str, Command, &str); 3] = [
+        let commands: [(&str, Command, &str); 5] = [
             ("drama3", |m, r, o| run(m, r, o, 16384), &request), ("drama3-prompt", run_prompt, &cases),
             ("drama3-bench", |m, r, o| run_bench(m, r, o, 16384), &request),
+            ("drama3-wav", run_wav, &codes), ("drama3-encode", run_encode, &clip),
         ];
         for (name, command, input) in commands {
-            let out = dir.file("out", "an earlier take");
+            let (out, record) = (dir.file("out", "an earlier take"), dir.file("out.json", "its record"));
             assert!(command(&none, input, &out).is_err(), "{name}");
             assert!(!Path::new(&out).exists(), "{name} left the earlier output behind");
+            assert_eq!(Path::new(&record).exists(), name != "drama3-wav", "{name}: only drama3-wav owns OUT.json");
         }
     }
 
@@ -419,7 +753,11 @@ mod tests {
         let dir = Dir::new("inputs");
         let take = dir.file("take.json", &json!({"codes": vec![vec![1]; 10]}).to_string());
         let request = dir.file("request.json", r#"{"text":"Hi.","earlier_takes":[{"text":"Hi.","codes":"take.json"}]}"#);
-        for result in [run("none", &request, &take, 16384), run("none", &request, &request, 16384)] {
+        let results = [
+            run("none", &request, &take, 16384), run("none", &request, &request, 16384), run_wav("none", &take, &take),
+            run_wav("none", &take, take.strip_suffix(".json").unwrap()), // its record would be take.json
+        ];
+        for result in results {
             assert!(result.unwrap_err().contains("is an input"));
         }
         assert!(Path::new(&take).exists() && Path::new(&request).exists());
