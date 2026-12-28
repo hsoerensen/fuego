@@ -1,17 +1,23 @@
 #!/usr/bin/env python3
 """Checks a running `fuego-drama3 serve` on the real weights. Standard library only.
 
-  check_server.py --url http://127.0.0.1:8080 --scene scene.json --clips DIR --takes DIR [--program DIR]
+  check_server.py --url http://127.0.0.1:8080 --scene scene.json --clips DIR [--program DIR]
 
 scene.json: {"characters": {"0": {"wav": NAME, "text": TRANSCRIPT}, ...}, "lines": [["0", TEXT], ...]}, at least two characters.
---takes is the folder the server was started with. --program holds NN.json, the records `drama3` wrote for the lines alone, with
-seed 100 + NN and codes from `drama3-encode`; the server must make the same codes. two.json there is line 00 with the clips of
-the first two characters, in their order, as one voice.
+--program holds NN.json, the records `drama3` wrote for the lines alone, with seed 100 + NN and codes from `drama3-encode`; the
+server must make the same codes. two.json there is line 00 with the clips of the first two characters, in their order, as one voice.
+
+Only a scene with "return": "lines" gives the codes of its lines. For the answers of /v1/audio/speech this script compares the
+sound instead: byte for byte for whole lines, up to rounding for streamed ones. Not checked here, because no answer shows it:
+- the codes of streamed lines, and of whole ones that speak together outside a scene: `drama3-batch-check` compares the codes of
+  lines alone and together
+- the prompt rows and the settings that the server used: with --program, equal codes stand for them
+- whether a voice was read or was saved: the tests in src/server/tests.rs count that with a stand-in for the engine
 """
-import argparse, array, base64, concurrent.futures as cf, hashlib, http.client, io, json, math, pathlib, sys, time, urllib.parse, wave
+import argparse, array, base64, concurrent.futures as cf, http.client, io, json, math, pathlib, sys, threading, time, urllib.parse, wave
 
 a = argparse.ArgumentParser()
-for name in ("--url", "--scene", "--clips", "--takes"):
+for name in ("--url", "--scene", "--clips"):
     a.add_argument(name, required=True)
 a.add_argument("--program")
 a = a.parse_args()
@@ -57,8 +63,34 @@ def health():
     return out
 
 
-def record(headers):
-    return json.loads((pathlib.Path(a.takes) / f"{headers['x-fuego-take']}.json").read_text())
+def single(i, seed=None, **more):
+    """One line as a scene of its own: status, sound, codes, text"""
+    line = {"character": "x", "input": scene["lines"][i][1], "seed": 100 + i if seed is None else seed}
+    references = more.pop("references", None) or body(i)["references"]
+    c, r = call("POST", "/v1/experimental/drama3/scenes", {"characters": [{"name": "x", "references": references}], "lines": [{**line, **more}], "return": "lines"})
+    status, got = r.status, json.loads(r.read())
+    c.close()
+    got = got["lines"][0] if status == 200 else {}
+    return (status, base64.b64decode(got["audio"]), got["take"]["codes"], got["take"]["input"]) if "take" in got else (status, b"", None, None)
+
+
+def most_at_once(work):
+    """What `work` returns, and the most lines that /health showed speaking meanwhile"""
+    most, over = 0, threading.Event()
+
+    def look():
+        nonlocal most
+        while not over.is_set():
+            most = max(most, health()["speaking"])
+            time.sleep(0.02)
+
+    looks = threading.Thread(target=look)
+    looks.start()
+    try:
+        return work(), most
+    finally:
+        over.set()
+        looks.join()
 
 
 def pcm(wav):
@@ -86,26 +118,25 @@ n = min(12, len(scene["lines"]))
 check("health", health()["status"] == "ok", health())
 alone = [speak(body(i)) for i in range(n)]
 check("lines alone", all(x[0] == 200 for x in alone), [x[0] for x in alone])
-records = [record(x[1]) for x in alone]
-check("every line has its text and ended by itself", all(r["text"] == scene["lines"][i][1] and r["finish_reason"] == "stop" for i, r in enumerate(records)))
-check("the sound has the length of the codes", all(len(pcm(x[2])) == len(r["frames"]) * 4096 for x, r in zip(alone, records)))
+records = [single(i) for i in range(n)]
+codes = [r[2] for r in records]
+check("the same lines with their codes: the same sound", all(r[0] == 200 and r[1] == x[2] and r[3] == scene["lines"][i][1] for i, (r, x) in enumerate(zip(records, alone))))
+check("the sound has the length of the codes", all(c and len(pcm(x[2])) == len(c[0]) * 4096 for x, c in zip(alone, codes)))
 if a.program:
     made = {int(p.stem): json.loads(p.read_text()) for p in pathlib.Path(a.program).glob("[0-9]*.json") if p.stem.isdigit()}
-    same = {i: all(m[k] == records[i][k] for k in ("text", "seed", "prompt", "frames", "codes", "finish_reason", "temperature", "top_p", "top_k", "repeat_rule", "frame_limit")) for i, m in sorted(made.items()) if i < n}
-    check(f"same prompt, codes and settings as the program, {len(same)} lines", bool(same) and all(same.values()), same)
+    same = {i: (m["text"], m["seed"], m["codes"]) == (scene["lines"][i][1], 100 + i, codes[i]) for i, m in sorted(made.items()) if i < n}
+    check(f"same codes as the program, {len(same)} lines", bool(same) and all(same.values()), same)
     # Two different clips and transcripts make one voice, so both have to count, each with its own words.
     first, second = [{"data": base64.b64encode((pathlib.Path(a.clips) / c["wav"]).read_bytes()).decode(), "text": c["text"]} for c in list(scene["characters"].values())[:2]]
     by_program = json.loads((pathlib.Path(a.program) / "two.json").read_text())
     for name, references, equal in (("as the program", [first, second], True), ("in the other order: not that", [second, first], False)):
-        x = speak(body(0, references=references))
-        y = record(x[1]) if x[0] == 200 else {}
-        check(f"a voice of two different clips, {name}", x[0] == 200 and equal == all(y[k] == by_program[k] for k in ("seed", "prompt", "frames", "codes")), x[0])
+        x = single(0, references=references)
+        check(f"a voice of two different clips, {name}", x[0] == 200 and x[2] is not None and equal == (x[2] == by_program["codes"]), x[0])
 with cf.ThreadPoolExecutor(n) as pool:
-    together = list(pool.map(lambda i: speak(body(i)), range(n)))
-    streams = list(pool.map(lambda i: speak(body(i, stream=True, response_format="pcm")), range(n)))
-for name, takes in (("together", together), ("streamed together", streams)):
-    r = [record(x[1]) for x in takes]
-    check(f"{name}: the codes of each line alone, and more than one at once", all(x[0] == 200 and x[3] and y["frames"] == z["frames"] for x, y, z in zip(takes, r, records)) and max(y["largest_batch"] for y in r) > 1, f"up to {max(y['largest_batch'] for y in r)} at once")
+    together, most = most_at_once(lambda: list(pool.map(lambda i: speak(body(i)), range(n))))
+    streams, most_streams = most_at_once(lambda: list(pool.map(lambda i: speak(body(i, stream=True, response_format="pcm")), range(n))))
+for name, takes, k in (("together", together, most), ("streamed together", streams, most_streams)):
+    check(f"{name}: every line is complete, and more than one spoke at once", all(x[0] == 200 and x[3] for x in takes) and k > 1, f"up to {k} seen at once")
 check("together: the sound of each line alone, byte for byte", all(x[2] == y[2] for x, y in zip(together, alone)))
 far = [distance(pcm(x[2]), y[2]) if len(pcm(x[2])) == len(y[2]) else 9 for x, y in zip(alone, streams)]
 check("streamed: the sound of the whole line", max(far) < 0.01, f"largest difference {max(far):.1e}")
@@ -130,19 +161,13 @@ def speak_scene(**more):
 
 status, got = speak_scene(**{"return": "lines"})
 made = json.loads(got)["lines"]
-check("scene, single lines: each line as alone", status == 200 and all(base64.b64decode(x["audio"]) == y[2] and x["take"]["codes"] == z["codes"] for x, y, z in zip(made, alone, records)))
+check("scene, single lines: each line as alone", status == 200 and all(base64.b64decode(x["audio"]) == y[2] and x["take"]["codes"] == z for x, y, z in zip(made, alone, codes)))
 status, got = speak_scene(pause_ms=250)
 gap = bytes(44100 // 4 * 2)
 check("scene, one file: the lines with the pause between them", status == 200 and pcm(got) == gap.join(pcm(x[2]) for x in alone))
-for fresh in (False, True):
-    status, got = speak_scene(**{"return": "lines", "lines": [{**lines[0], "seed": 999, "previous_take": made[0]["take"], "fresh": fresh}]})
-    r = json.loads((pathlib.Path(a.takes) / f"{json.loads(got)['lines'][0]['name']}.json").read_text())
-    heard = r["earlier_takes"]
-    original = hashlib.sha256((pathlib.Path(a.takes) / f"{made[0]['name']}.json").read_bytes()).hexdigest()
-    # Lines with the same seed have the same codes, so several records may stand for the original.
-    twins = {hashlib.sha256(p.read_bytes()).hexdigest() for p in pathlib.Path(a.takes).glob("take??????.json") if json.loads(p.read_text())["codes"] == made[0]["take"]["codes"]}
-    check("a fresh redo hears no earlier take" if fresh else "a redo hears the earlier take and names it",
-          r["made"] == "alone" and not heard if fresh else r["made"] == "redone" and original in twins and [h["sha256"] in twins for h in heard] == [True])
+other, fresh, redone = single(0, 999), single(0, 999, previous_take=made[0]["take"], fresh=True), single(0, 999, previous_take=made[0]["take"])
+check("a fresh redo hears no earlier take: the line as without one", other[0] == fresh[0] == 200 and other[2] is not None and other[1:3] == fresh[1:3])
+check("a redo hears the earlier take: another line than without it", redone[0] == 200 and redone[2] is not None and redone[2] != other[2])
 
 
 def forget(references):
@@ -166,11 +191,8 @@ for streams_beside in (0, 2):
             forget(one["references"])
     status, got = speak_scene(**{"return": "lines"})
     made = json.loads(got)["lines"]
-    states = [json.loads((pathlib.Path(a.takes) / f"{x['name']}.json").read_text())["voice_state"] for x in made]
     check(f"scene with new voices beside {streams_beside} streams: each line as alone",
-          status == 200 and len(made) == n and all(base64.b64decode(x["audio"]) == y[2] and x["take"]["codes"] == z["codes"] for x, y, z in zip(made, alone, records)), states)
-    # Without streams all lines start together, so none can have a saved voice.
-    check("  and voices were read for it", "fresh" in states if streams_beside else set(states) == {"fresh"}, states.count("fresh"))
+          status == 200 and len(made) == n and all(base64.b64decode(x["audio"]) == y[2] and x["take"]["codes"] == z for x, y, z in zip(made, alone, codes)))
     for c, r in beside:
         r.close(); c.close()
 places = 60

@@ -16,7 +16,6 @@ mod connection;
 mod gather;
 mod request;
 mod sound;
-mod takes;
 #[cfg(test)]
 mod tests;
 mod worker;
@@ -40,7 +39,6 @@ use sound::{Codes, Decoder};
 use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
-use takes::Takes;
 use tokio::sync::{mpsc as channel, oneshot, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 use worker::{Ask, Engine, Finished, Job, Load, Reply, Waits};
@@ -108,7 +106,6 @@ struct Server {
     load: Arc<Load>,
     slots: usize,
     beside_streams: usize,
-    takes: Option<Arc<Takes>>,
 }
 
 fn ms(t: Duration) -> f64 {
@@ -117,12 +114,9 @@ fn ms(t: Duration) -> f64 {
 
 /// One accepted request until its answer is complete.
 struct Open {
-    line: Line,
-    streamed: bool,
+    text: String,
+    seed: u64,
     from: channel::UnboundedReceiver<Reply>,
-    /// Name in the folder of --takes, and the sound so far for it.
-    take: Option<(Arc<Takes>, String)>,
-    sound: Vec<f32>,
     /// What the model made, once the line is complete.
     frames: Vec<Frame>,
     started: Instant,
@@ -155,12 +149,9 @@ impl Open {
             Some(Reply::Begins(_)) => unreachable!("a line begins once"),
             Some(Reply::Sound(sound)) => {
                 self.first_sound.get_or_insert(self.started.elapsed());
-                if self.take.is_some() {
-                    self.sound.extend(&sound);
-                }
                 Ok(Some(sound))
             }
-            Some(Reply::Done(made)) => self.complete(*made).await.map(|_| None),
+            Some(Reply::Done(made)) => self.complete(*made).map(|_| None),
             Some(Reply::Failed(e)) => {
                 eprintln!("serve: a line failed after {:.2} s: {}", self.started.elapsed().as_secs_f64(), e.message);
                 Err(e)
@@ -169,31 +160,16 @@ impl Open {
         }
     }
 
-    async fn complete(&mut self, made: Finished) -> Result<(), ApiError> {
+    fn complete(&mut self, made: Finished) -> Result<(), ApiError> {
         let (frames, ended) = (made.frames.len(), made.ended);
-        self.frames.clone_from(&made.frames);
         eprintln!(
             "serve: {frames} frames in {:.2} s, {}, up to {} lines together; waited {:.0} ms, clips {:.0}, voice {:.0}, first frame {:.0}, first sound {:.0}{}",
             self.started.elapsed().as_secs_f64(), if ended { "complete" } else { "cut" }, made.largest_batch,
             ms(made.times.waited), ms(made.times.encoder), ms(made.times.voice), ms(made.times.first_frame), ms(self.first_sound.unwrap_or_default()),
             match limited_codes(&made.frames) { 0 => String::new(), 1 => "; 1 code beyond its codebook".into(), n => format!("; {n} codes beyond their codebook") }
         );
-        // Nobody may take a line without its end for a complete one, so it leaves no take.
-        if !ended {
-            return Err(ApiError::cut(frames));
-        }
-        if let Some((takes, name)) = self.take.take() {
-            let (sound, streamed) = (std::mem::take(&mut self.sound), self.streamed);
-            // The line is needed for the record only.
-            let line = std::mem::replace(&mut self.line, Line { text: String::new(), clips: Default::default(), voice: [0; 32], earlier: Vec::new(), params: SamplerParams::with_seed(0), limit: 0 });
-            let place = self.place.clone();
-            let written = tokio::task::spawn_blocking(move || {
-                let _place = place;
-                takes.write(&name, &line, streamed, &made, &sound)
-            }).await;
-            written.map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "take_not_written", "the take could not be written to the folder of --takes"))??;
-        }
-        Ok(())
+        self.frames = made.frames;
+        if ended { Ok(()) } else { Err(ApiError::cut(frames)) }
     }
 }
 
@@ -227,14 +203,11 @@ impl Places {
 impl Server {
     /// Gives a line to the engine.
     fn open(&self, line: Line, streamed: bool, place: Arc<OwnedSemaphorePermit>) -> Result<Open, ApiError> {
-        self.takes.as_ref().map_or(Ok(()), |t| t.has_room())?;
         let (reply, from) = channel::unbounded_channel();
-        // The engine gets the clips; what stays here is for the record.
-        let kept = Line { text: line.text.clone(), clips: Default::default(), earlier: line.earlier.clone(), ..line };
+        let (text, seed) = (line.text.clone(), line.params.seed);
         let job = Job { line, stream: streamed, sent: Instant::now(), keep_voice: true, _place: place.clone(), reply, asks: self.asks.clone() };
         self.asks.send(Ask::Speak(job)).map_err(|_| ApiError::stopped())?;
-        let take = self.takes.clone().map(|t| { let name = t.name(); (t, name) });
-        Ok(Open { line: kept, streamed, from, take, sound: Vec::new(), frames: Vec::new(), started: Instant::now(), first_sound: None, waited: Duration::ZERO, place })
+        Ok(Open { text, seed, from, frames: Vec::new(), started: Instant::now(), first_sound: None, waited: Duration::ZERO, place })
     }
 }
 
@@ -278,8 +251,7 @@ async fn speech(State(server): State<Server>, request: Request) -> Result<Respon
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid_request", "stream needs HTTP/1.1: before it, a client cannot tell a complete answer from one that broke off"));
     }
     let mut open = server.open(line, streamed, places.one())?;
-    let mut head = vec![("x-fuego-seed", open.line.params.seed.to_string())];
-    head.extend(open.take.iter().map(|(_, name)| ("x-fuego-take", name.clone())));
+    let mut head = vec![("x-fuego-seed", open.seed.to_string())];
     if !streamed {
         let sound = open.all().await?;
         head.push(("x-fuego-waited-ms", open.waited.as_millis().to_string()));
@@ -304,8 +276,7 @@ async fn scene(State(server): State<Server>, request: Request) -> Result<Respons
     for line in lines {
         open.push(server.open(line, false, places.one())?);
     }
-    let names: Option<Vec<String>> = open.iter().map(|o| o.take.as_ref().map(|t| t.1.clone())).collect();
-    let seeds: Vec<_> = open.iter().map(|o| o.line.params.seed).collect();
+    let seeds: Vec<_> = open.iter().map(|o| o.seed).collect();
     match cutting {
         Cutting::File { pause_ms } => {
             // All lines at once, so that the first error ends the others.
@@ -328,14 +299,13 @@ async fn scene(State(server): State<Server>, request: Request) -> Result<Respons
                 parts.push(sound);
             }
             parts[0] = wav_header(parts.iter().map(Vec::len).sum::<usize>() / 2, SAMPLE_RATE);
-            let mut head = vec![("x-fuego-seed", seeds.iter().map(u64::to_string).collect::<Vec<_>>().join(","))];
-            head.extend(names.map(|n| ("x-fuego-take", n.join(","))));
+            let head = vec![("x-fuego-seed", seeds.iter().map(u64::to_string).collect::<Vec<_>>().join(","))];
             Ok(answer("audio/wav", head, parts, held))
         }
         Cutting::Lines => {
             let mut parts = Vec::new();
             for (i, o) in open.iter_mut().enumerate() {
-                let input = o.line.text.clone();
+                let input = std::mem::take(&mut o.text);
                 let mut line = match o.all().await {
                     // One form at a time.
                     Ok(sound) => {
@@ -349,9 +319,6 @@ async fn scene(State(server): State<Server>, request: Request) -> Result<Respons
                     Err(e) => json!({"error": e.json()}),
                 };
                 line["seed"] = json!(seeds[i]);
-                if let Some(names) = &names {
-                    line["name"] = json!(names[i]);
-                }
                 parts.push(if i == 0 { b"{\"lines\":[".to_vec() } else { b",".to_vec() });
                 parts.push(line.to_string().into_bytes());
             }
@@ -434,7 +401,7 @@ fn router(server: Server) -> Router {
         .with_state(server)
 }
 
-struct Setup { slots: usize, beside_streams: usize, queue: usize, keep_voices: Duration, waits: Waits, takes: Option<Takes> }
+struct Setup { slots: usize, beside_streams: usize, queue: usize, keep_voices: Duration, waits: Waits }
 
 /// Marks the engine as stopped, however its thread ends.
 struct Alive(Arc<Load>);
@@ -472,7 +439,7 @@ async fn run<E: Engine, C: Clips, D: Decoder>(
     let all_places = setup.slots + setup.queue;
     let server = Server {
         asks, cx, load: counts, slots: setup.slots, beside_streams: setup.beside_streams, places: Arc::new(Semaphore::new(all_places)), all_places, bodies: connection::room_for_bodies(),
-        parsers: Arc::new(Semaphore::new(PARSERS)), idle: listener.idle(), is_local: at.ip().is_loopback(), takes: setup.takes.map(Arc::new),
+        parsers: Arc::new(Semaphore::new(PARSERS)), idle: listener.idle(), is_local: at.ip().is_loopback(),
     };
     axum::serve(listener, router(server).into_make_service_with_connect_info::<Conn>()).await.map_err(|e| e.to_string())
 }
@@ -583,11 +550,11 @@ pub fn joined_products(value: &str) -> Result<bool, String> {
 }
 
 #[derive(Debug)]
-struct Options { model_dir: String, codec_dir: String, bind: String, slots: usize, beside_streams: usize, queue: usize, max_seq: usize, voice_minutes: usize, takes: Option<String>, bf16_encoder: Option<String>, joined: bool }
+struct Options { model_dir: String, codec_dir: String, bind: String, slots: usize, beside_streams: usize, queue: usize, max_seq: usize, voice_minutes: usize, bf16_encoder: Option<String>, joined: bool }
 
 impl Options {
     fn read(args: &[String]) -> Result<Self, String> {
-        let (mut model_dir, mut codec_dir, mut takes, mut bf16_encoder, mut joined) = (None, None, None, None, false);
+        let (mut model_dir, mut codec_dir, mut bf16_encoder, mut joined) = (None, None, None, false);
         let (mut bind, mut slots, mut beside_streams, mut queue, mut max_seq, mut voice_minutes) = ("127.0.0.1:8080".to_string(), MAX_LINES, BESIDE_STREAMS, 24, 4096, VOICE_MINUTES);
         for pair in args.chunks(2) {
             let [option, value] = pair else { return Err(format!("{} needs a value", pair[0])) };
@@ -597,7 +564,6 @@ impl Options {
                 "--codec-dir" => codec_dir = Some(value.clone()),
                 "--bf16-encoder" => bf16_encoder = Some(value.clone()),
                 "--prompt-products" => joined = joined_products(value)?,
-                "--takes" => takes = Some(value.clone()),
                 "--bind" => bind = value.clone(),
                 "--slots" => slots = number()?,
                 "--slots-while-streaming" => beside_streams = number()?,
@@ -611,18 +577,17 @@ impl Options {
         if !(1..=MAX_LINES).contains(&slots) || !(1..=MAX_LINES).contains(&beside_streams) || queue > 1024 || voice_minutes > 7 * 24 * 60 {
             return Err(format!("--slots and --slots-while-streaming must be 1 to {MAX_LINES}, --queue at most 1024 and --voice-minutes at most a week"));
         }
-        Ok(Self { model_dir, codec_dir, bind, slots, beside_streams, queue, max_seq, voice_minutes, takes, bf16_encoder, joined })
+        Ok(Self { model_dir, codec_dir, bind, slots, beside_streams, queue, max_seq, voice_minutes, bf16_encoder, joined })
     }
 }
 
-/// `serve --model-dir DIR --codec-dir DIR [--bind 127.0.0.1:8080] [--slots 12] [--slots-while-streaming 4] [--queue 24] [--max-seq 4096] [--voice-minutes 15] [--takes DIR] [--bf16-encoder DIR] [--prompt-products per-piece]`
+/// `serve --model-dir DIR --codec-dir DIR [--bind 127.0.0.1:8080] [--slots 12] [--slots-while-streaming 4] [--queue 24] [--max-seq 4096] [--voice-minutes 15] [--bf16-encoder DIR] [--prompt-products per-piece]`
 pub fn serve(args: &[String]) -> Result<(), String> {
-    let Options { model_dir, codec_dir, bind, slots, beside_streams, queue, max_seq, voice_minutes, takes, bf16_encoder, joined } = Options::read(args)?;
+    let Options { model_dir, codec_dir, bind, slots, beside_streams, queue, max_seq, voice_minutes, bf16_encoder, joined } = Options::read(args)?;
     // First, so that a missing part of the mode ends the start at once. Nothing falls back to the exact mode.
     let mode = ClipMode::open(bf16_encoder.as_deref().map(std::path::Path::new))?;
     let clip_codes = (!mode.is_exact()).then(|| mode.name());
     let prompt_products = joined.then_some(JoinedPrompts::NAME);
-    let takes = takes.map(|dir| Takes::new(&dir, max_seq, clip_codes, prompt_products)).transpose()?;
     let tokenizer = load_tokenizer(&model_dir)?;
     let cx = Context {
         semantic_begin: Drama3Config::load(&model_dir)?.semantic_begin, max_seq,
@@ -634,7 +599,7 @@ pub fn serve(args: &[String]) -> Result<(), String> {
     runtime.block_on(async {
         // Before the weights are read, so that a taken port fails at once.
         let listener = Connections::bind(&bind, IDLE).await.map_err(|e| format!("--bind {bind}: {e}"))?;
-        run(listener, Setup { slots, beside_streams, queue, keep_voices: Duration::from_secs(voice_minutes as u64 * 60), waits: worker::WAITS, takes }, cx, move |cx| {
+        run(listener, Setup { slots, beside_streams, queue, keep_voices: Duration::from_secs(voice_minutes as u64 * 60), waits: worker::WAITS }, cx, move |cx| {
             let joined = joined.then(JoinedPrompts::prepare).transpose()?;
             let mut runner = Drama3Runner::load(&model_dir, max_seq)?;
             if let Some(joined) = joined { runner.join_prompts(joined) }

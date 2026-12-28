@@ -43,7 +43,7 @@ cargo test --locked -p fuego-drama3 -- --ignored --skip clips_get_the_codes_of_s
 cargo test --locked -p fuego-drama3 server::tests:: -- --ignored --test-threads=1   # tests that watch the clock, on a quiet machine
 ```
 
-Plain `cargo test`, and so CI, leaves out the tests that need the GPU and 13 tests of the server that watch the clock and can fail on a busy machine. A change to the server needs those 13 in its proof too. A change to this crate needs the `--ignored` run in its proof. With another cuBLASLt than 13.1.1 `the_library_rounds_between_at_known_shapes_only` fails and names the version: the engine still rounds once, but prompts may get other bytes. These tests cover the sampler, the rounding of prompt products, kernels for several lines and parts of the codec; no test here checks the calculation of the model, or the codec as a whole. `clips_get_the_codes_of_sglang` needs clips and the codes SGLang-Omni made of them, which are not in this repository, so the command above leaves it out.
+Plain `cargo test`, and so CI, leaves out the tests that need the GPU and 14 tests of the server that watch the clock and can fail on a busy machine. A change to the server needs those 14 in its proof too. A change to this crate needs the `--ignored` run in its proof. With another cuBLASLt than 13.1.1 `the_library_rounds_between_at_known_shapes_only` fails and names the version: the engine still rounds once, but prompts may get other bytes. These tests cover the sampler, the rounding of prompt products, kernels for several lines and parts of the codec; no test here checks the calculation of the model, or the codec as a whole. `clips_get_the_codes_of_sglang` needs clips and the codes SGLang-Omni made of them, which are not in this repository, so the command above leaves it out.
 
 Without CUDA, for Rust types and pure logic only:
 
@@ -182,8 +182,8 @@ With `--prompt-products joined` the server multiplies the prompts of all waiting
 
 If the engine or a thread of the codec breaks, every request that needs it gets an error and `GET /health` answers 503; start the server again. `seconds_in_step` in `/health` says how long the engine is at the same step, or the codec at the same clip or sound if that is longer. It is under a second or two while they work; if it keeps growing, one of them hangs.
 
-`--takes DIR`, for tests and benchmarks, writes every complete line to an empty folder, texts and sound included: `NAME.json` like `drama3`, `NAME.wav`, and `NAME.wav.json` like `drama3-wav`. `NAME.json` comes last, so the take is complete when it is there; a line that was cut leaves no take. After 10,000 takes, or when one does not fit into 8 GiB, the server answers 507 with code `takes_full` until it is started again with an empty folder. The answer names the line in `x-fuego-take`. `previous_take` takes codes beyond their codebook too, and the log line counts them.
+`previous_take` takes codes beyond their codebook too, and the log line counts them.
 
-A change to the server needs `scripts/check_server.py` against the real weights in its proof; the script says how.
+A change to the server needs `scripts/check_server.py` against the real weights in its proof; the script says how. It compares the sound that comes back, and the codes where an answer has them: only a scene with `"return": "lines"` does. For a streamed line it compares only the sound, up to rounding; `drama3-batch-check` compares the codes of lines together with those alone.
 
 `drama3-prompt`, `drama3-parity`, `drama3-bench`, `drama3-codec-check`, `drama3-stream-check` and `drama3-encode-check` are for development; `src/commands.rs` describes their inputs.

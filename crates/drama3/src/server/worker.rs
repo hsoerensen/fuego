@@ -101,15 +101,10 @@ pub enum Reply {
 
 /// How a line was made.
 pub struct Finished {
-    pub prompt: Prompt,
-    /// The codes of the clips.
-    pub references: Arc<Vec<SpokenPart>>,
     pub frames: Vec<Frame>,
     /// The model chose the end; otherwise the limit cut the line.
     pub ended: bool,
     pub largest_batch: usize,
-    /// Its voice was read for it, not saved before.
-    pub new_voice: bool,
     pub times: Times,
 }
 
@@ -230,7 +225,6 @@ struct Speaking<E: Engine> {
     line: u64,
     job: Job,
     to: Arc<Listener>,
-    prompt: Prompt,
     references: Arc<Vec<SpokenPart>>,
     frames: Vec<Frame>,
     codes: Vec<Codes>,
@@ -284,10 +278,10 @@ impl ClipReader<'_> {
 }
 
 impl<E: Engine> Speaking<E> {
-    fn new(id: E::Id, line: u64, job: Job, prompt: Prompt, references: Arc<Vec<SpokenPart>>, times: Times, new_voice: bool) -> Self {
+    fn new(id: E::Id, line: u64, job: Job, references: Arc<Vec<SpokenPart>>, times: Times, new_voice: bool) -> Self {
         let to = Arc::new(Listener { reply: job.reply.clone(), _place: job._place.clone(), failed: false.into() });
         let mut s = Self {
-            id, line, to, prompt, references, frames: Vec::new(), codes: Vec::new(), sounded: 0, played: None,
+            id, line, to, references, frames: Vec::new(), codes: Vec::new(), sounded: 0, played: None,
             largest_batch: 0, new_voice, told: false, started: Instant::now(), times, end: None, job,
         };
         // Up to 21 MB, which nobody needs any more.
@@ -491,7 +485,7 @@ fn start<E: Engine>(
         let (Some(references), Some(state)) = (&w.references, &w.state) else { unreachable!("both were just set") };
         let line = &w.job.line;
         let admitted = build_prompt(&line.text, references, &line.earlier, cx.semantic_begin, &*cx.encode).map_err(BatchError::Caller)
-            .and_then(|prompt| Ok((engine.admit(state, &prompt, line.params, line.limit)?, prompt)));
+            .and_then(|prompt| engine.admit(state, &prompt, line.params, line.limit));
         if matches!(admitted, Err(BatchError::Capacity(_))) && (!speaking.is_empty() || waiting.iter().any(|w| w.reading.is_some())) {
             // It keeps its turn and tries again after the next step; others may still fit.
             at += 1;
@@ -499,7 +493,7 @@ fn start<E: Engine>(
         }
         let Waiting { line, job, references, times, .. } = waiting.remove(at).unwrap();
         match admitted {
-            Ok((id, prompt)) => speaking.push(Speaking::new(id, line, job, prompt, references.unwrap_or_default(), times, false)),
+            Ok(id) => speaking.push(Speaking::new(id, line, job, references.unwrap_or_default(), times, false)),
             Err(e) => refuse(job, e)?,
         }
     }
@@ -608,16 +602,15 @@ fn read_voices<E: Engine>(
         let references = waiting[at].references.as_deref().map_or(&[][..], |r| r);
         let earlier = if with_text { &line.earlier[..] } else { &[] };
         let admitted = build_prompt(&line.text, references, earlier, cx.semantic_begin, &*cx.encode).map_err(BatchError::Caller).and_then(|prompt| {
-            let id = if with_text { engine.admit_new_voice(&prompt, line.params, line.limit)? } else { engine.admit_voice(&prompt)? };
-            Ok((id, prompt))
+            if with_text { engine.admit_new_voice(&prompt, line.params, line.limit) } else { engine.admit_voice(&prompt) }
         });
         match admitted {
-            Ok((id, prompt)) if with_text => {
+            Ok(id) if with_text => {
                 let w = waiting.remove(at).unwrap();
                 gone += 1;
-                speaking.push(Speaking::new(id, w.line, w.job, prompt, w.references.unwrap_or_default(), w.times, true));
+                speaking.push(Speaking::new(id, w.line, w.job, w.references.unwrap_or_default(), w.times, true));
             }
-            Ok((id, _)) => waiting[at].reading = Some((id, Instant::now())),
+            Ok(id) => waiting[at].reading = Some((id, Instant::now())),
             Err(BatchError::Capacity(_)) if !speaking.is_empty() || waiting.iter().any(|w| w.reading.is_some()) => {}
             Err(e) => {
                 refuse(waiting.remove(at).unwrap().job, e)?;
@@ -737,8 +730,7 @@ fn finish<E: Engine>(engine: &mut E, s: Speaking<E>, work: &mpsc::Sender<Work>) 
     let how = match s.end {
         Some(End::Failed(e)) => Ending::Failed(e),
         end => Ending::Done(Box::new(Finished {
-            prompt: s.prompt, references: s.references, frames: s.frames, ended: matches!(end, Some(End::Stop)), largest_batch: s.largest_batch,
-            new_voice: s.new_voice, times: s.times,
+            frames: s.frames, ended: matches!(end, Some(End::Stop)), largest_batch: s.largest_batch, times: s.times,
         }), (!s.job.stream).then_some(s.codes)),
     };
     hand(work, Work::End { line: s.line, to: s.to, how })
