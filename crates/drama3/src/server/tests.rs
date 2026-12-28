@@ -707,7 +707,10 @@ fn takes_are_recorded_with_matching_hashes() {
         assert_eq!(sound["wav_sha256"], json!(sha256(&get(&format!("{name}.wav")))));
         assert_eq!(get(&format!("{name}.wav")), wav.body);
     }
-    assert_eq!(json_of("take000003.json")["finish_reason"], "length");
+    let mut files: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap()).collect();
+    files.sort();
+    let want: Vec<_> = [&wav, &stream].iter().flat_map(|a| ["json", "wav", "wav.json"].map(|e| format!("{}.{e}", a.header("x-fuego-take").unwrap()))).collect();
+    assert_eq!(files, want, "none for the line that was cut");
     assert!(Takes::new(dir.to_str().unwrap(), 1, None, None).err().unwrap().contains("not empty"));
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -1964,4 +1967,40 @@ fn a_voice_that_cannot_be_kept_ahead_waits_for_a_place() {
     assert_eq!(read(waits).spoken(5).0, 77);
     assert_eq!(h.seen.lock().unwrap().voices - before, 2, "once ahead, and once with its text");
     until("the server ended the streams", || h.seen.lock().unwrap().dropped == BESIDE_STREAMS);
+}
+
+#[test]
+fn takes_have_a_limit() {
+    let dir = std::env::temp_dir().join(format!("fuego-drama3-takes-limit-{}", std::process::id()));
+    let files = || std::fs::read_dir(&dir).unwrap().count();
+    // Two takes, then a number of bytes that one take does not fit into.
+    for (most, fit) in [((2, u64::MAX), 2), ((10, 1000), 0)] {
+        std::fs::create_dir_all(&dir).unwrap();
+        let h = host_with(2, 2, Some(Takes::for_test_with(&dir, most)));
+        for _ in 0..fit {
+            assert_eq!(post(&h, line("Hello.", 20)).status, 200);
+        }
+        for _ in 0..2 {
+            let full = post(&h, line("Hello.", 20));
+            assert_eq!((full.status, full.code().as_str()), (507, "takes_full"));
+            assert!(!full.message().contains(dir.to_str().unwrap()), "{}", full.message());
+        }
+        assert_eq!(files(), 3 * fit);
+        // Once it is known that they do not fit, no line is spoken for nothing.
+        assert_eq!(h.seen.lock().unwrap().limits.len(), fit.max(1));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[test]
+fn a_take_that_is_there_is_not_replaced() {
+    let dir = std::env::temp_dir().join(format!("fuego-drama3-takes-there-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("take000001.wav.json"), "earlier").unwrap();
+    let h = host_with(2, 2, Some(Takes::for_test(&dir)));
+    let refused = post(&h, line("Hello.", 20));
+    assert_eq!((refused.status, refused.code().as_str()), (500, "take_not_written"));
+    assert_eq!(std::fs::read(dir.join("take000001.wav.json")).unwrap(), b"earlier");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "and nothing beside it");
+    std::fs::remove_dir_all(&dir).unwrap();
 }

@@ -178,6 +178,10 @@ impl Open {
             ms(made.times.waited), ms(made.times.encoder), ms(made.times.voice), ms(made.times.first_frame), ms(self.first_sound.unwrap_or_default()),
             match limited_codes(&made.frames) { 0 => String::new(), 1 => "; 1 code beyond its codebook".into(), n => format!("; {n} codes beyond their codebook") }
         );
+        // Nobody may take a line without its end for a complete one, so it leaves no take.
+        if !ended {
+            return Err(ApiError::cut(frames));
+        }
         if let Some((takes, name)) = self.take.take() {
             let (sound, streamed) = (std::mem::take(&mut self.sound), self.streamed);
             // The line is needed for the record only.
@@ -187,12 +191,9 @@ impl Open {
                 let _place = place;
                 takes.write(&name, &line, streamed, &made, &sound)
             }).await;
-            written.map_err(|_| "a take could not be written".to_string()).and_then(|r| r).map_err(|e| {
-                eprintln!("serve: {e}");
-                ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "take_not_written", "the take could not be written to the folder of --takes")
-            })?;
+            written.map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "take_not_written", "the take could not be written to the folder of --takes"))??;
         }
-        if ended { Ok(()) } else { Err(ApiError::cut(frames)) }
+        Ok(())
     }
 }
 
@@ -226,6 +227,7 @@ impl Places {
 impl Server {
     /// Gives a line to the engine.
     fn open(&self, line: Line, streamed: bool, place: Arc<OwnedSemaphorePermit>) -> Result<Open, ApiError> {
+        self.takes.as_ref().map_or(Ok(()), |t| t.has_room())?;
         let (reply, from) = channel::unbounded_channel();
         // The engine gets the clips; what stays here is for the record.
         let kept = Line { text: line.text.clone(), clips: Default::default(), earlier: line.earlier.clone(), ..line };

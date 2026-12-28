@@ -180,7 +180,7 @@ With `--prompt-products joined` the server multiplies the prompts of all waiting
 
 If the engine or a thread of the codec breaks, every request that needs it gets an error and `GET /health` answers 503; start the server again. `seconds_in_step` in `/health` says how long the engine is at the same step, or the codec at the same clip or sound if that is longer. It is under a second or two while they work; if it keeps growing, one of them hangs.
 
-`--takes DIR`, for tests and benchmarks, writes every finished line to an empty folder, texts and sound included: `NAME.json` like `drama3`, `NAME.wav`, and `NAME.wav.json` like `drama3-wav`. The answer names the line in `x-fuego-take`. `previous_take` takes codes beyond their codebook too, and the log line counts them.
+`--takes DIR`, for tests and benchmarks, writes every complete line to an empty folder, texts and sound included: `NAME.json` like `drama3`, `NAME.wav`, and `NAME.wav.json` like `drama3-wav`. `NAME.json` comes last, so the take is complete when it is there; a line that was cut leaves no take. After 10,000 takes, or when one does not fit into 8 GiB, the server answers 507 with code `takes_full` until it is started again with an empty folder. The answer names the line in `x-fuego-take`. `previous_take` takes codes beyond their codebook too, and the log line counts them.
 
 A change to the server needs `scripts/check_server.py` against the real weights in its proof; the script says how.
 

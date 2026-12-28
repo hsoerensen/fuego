@@ -116,7 +116,7 @@ pub(crate) fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 /// `write` for files that belong together: none is put in its place before all are written.
-fn write_all(files: &[(&Path, &[u8])]) -> Result<(), String> {
+pub(crate) fn write_all(files: &[(&Path, &[u8])]) -> Result<(), String> {
     let mut staged = Vec::new();
     let written = files.iter().try_for_each(|&(path, bytes)| {
         if path.metadata().is_ok_and(|m| !m.is_file() && !m.is_dir()) {
