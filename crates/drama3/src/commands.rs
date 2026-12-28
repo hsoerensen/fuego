@@ -155,8 +155,9 @@ fn clear_outputs(outs: &[&Path], inputs: &[impl AsRef<Path>]) -> Result<(), Stri
     outs.iter().try_for_each(|out| remove_output(out))
 }
 
-/// Refuses an output that is an input, by whatever name. An input that is a directory stands for every file in
-/// it and, where such a file is a link, for the file behind it: Hugging Face keeps the model files that way.
+/// Refuses an output that is an input, by whatever name. An input that is a directory stands for everything in
+/// it and its subdirectories and, where a file there is a link, for the file behind it: Hugging Face keeps the
+/// model files that way.
 fn check_output(out: &Path, inputs: &[impl AsRef<Path>]) -> Result<(), String> {
     match out.symlink_metadata() {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -165,12 +166,33 @@ fn check_output(out: &Path, inputs: &[impl AsRef<Path>]) -> Result<(), String> {
     }
     let real = out.canonicalize().ok(); // none for a link to nothing
     let folder = out.parent().map(|p| if p.as_os_str().is_empty() { Path::new(".") } else { p }).and_then(|p| p.canonicalize().ok());
-    let holds = |dir: &Path| dir.read_dir().is_ok_and(|mut files| files.any(|f| f.is_ok_and(|f| f.path().canonicalize().ok() == real)));
-    let is_input = |p: PathBuf| Some(&p) == real.as_ref() || p.is_dir() && (Some(&p) == folder.as_ref() || real.is_some() && holds(&p));
+    let is_input = |p: PathBuf| {
+        let inside = folder.as_ref().is_some_and(|folder| folder.starts_with(&p));
+        Some(&p) == real.as_ref() || p.is_dir() && (inside || real.as_ref().is_some_and(|real| holds(p, real)))
+    };
     if inputs.iter().filter_map(|p| p.as_ref().canonicalize().ok()).any(is_input) {
         return Err(format!("{} is an input of this command; choose another --out", out.display()));
     }
     Ok(())
+}
+
+/// Whether `file` is in `dir` or below it, or behind a link there. Both are resolved paths.
+fn holds(dir: PathBuf, file: &Path) -> bool {
+    let (mut seen, mut next) = (vec![dir], 0);
+    while next < seen.len() {
+        for entry in seen[next].read_dir().into_iter().flatten().flatten() {
+            let Ok(path) = entry.path().canonicalize() else { continue };
+            if path == file {
+                return true;
+            }
+            // Links can lead in a circle.
+            if path.is_dir() && !seen.contains(&path) {
+                seen.push(path);
+            }
+        }
+        next += 1;
+    }
+    false
 }
 
 /// Removes a file, or a link to a file or to nothing.
@@ -1164,6 +1186,26 @@ mod tests {
     fn more_frames_than_the_codec_takes_are_refused() {
         assert_eq!(codec_frames(&vec![vec![1; MAX_FRAMES]; 10]).unwrap().len(), MAX_FRAMES);
         assert!(codec_frames(&vec![vec![1; MAX_FRAMES + 1]; 10]).unwrap_err().contains("at most"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_in_a_subdirectory_of_an_input_is_not_deleted() {
+        let dir = Dir::new("deep");
+        let (library, blob) = (dir.0.join("library"), dir.file("blob", "filter"));
+        std::fs::create_dir_all(library.join("filters/more")).unwrap();
+        let (plain, linked, lost) = (library.join("filters/more/a.bin"), library.join("filters/b.bin"), library.join("filters/lost"));
+        std::fs::write(&plain, "filter").unwrap();
+        std::os::unix::fs::symlink(&blob, &linked).unwrap();
+        std::os::unix::fs::symlink("nothing", &lost).unwrap();
+        std::os::unix::fs::symlink("..", library.join("filters/circle")).unwrap();
+        for out in [&plain, &linked, &lost, &PathBuf::from(&blob)] {
+            assert!(clear_output(out, &[&library]).unwrap_err().contains("is an input"), "{}", out.display());
+            assert!(out.symlink_metadata().is_ok(), "{}", out.display());
+        }
+        let other = PathBuf::from(dir.file("other", "an earlier output"));
+        clear_output(&other, &[&library]).unwrap();
+        assert!(!other.exists());
     }
 
     #[test]
