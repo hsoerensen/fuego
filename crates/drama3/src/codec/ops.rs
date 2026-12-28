@@ -788,8 +788,27 @@ pub(super) mod tests {
         assert_eq!(crate::record::sha256(all)[..16], *hash);
     }
 
+    /// Compares row `row` of the attention, all heads, with its definition in float64: every head weighs the values of the last
+    /// `window` rows, itself included, by the softmax of query times key over 8. `qkv` holds the line up to that row or further,
+    /// and row 0 is the first there is. A row that the kernel left as it was (NaN) fails.
+    fn attention_is_right(got: &[f32], qkv: &[f32], row: usize, window: usize, what: &str) {
+        const HEAD_DIM: usize = 64;
+        for h in 0..DIM / HEAD_DIM {
+            // part 0, 1, 2: query, key, value
+            let of = |row: usize, part: usize| &qkv[(row * 3 + part) * DIM + h * HEAD_DIM..][..HEAD_DIM];
+            let keys = (row + 1).saturating_sub(window)..row + 1;
+            let weights: Vec<f64> = keys.clone().map(|k| (of(row, 0).iter().zip(of(k, 1)).map(|(q, k)| *q as f64 * *k as f64).sum::<f64>() / 8.0).exp()).collect();
+            let total: f64 = weights.iter().sum();
+            for d in 0..HEAD_DIM {
+                let want = keys.clone().zip(&weights).map(|(k, w)| w / total * of(k, 2)[d] as f64).sum::<f64>();
+                let got = got[h * HEAD_DIM + d] as f64;
+                assert!((got - want).abs() <= 1e-6, "{what}, row {row}, head {h}, value {d}: {got} {want}");
+            }
+        }
+    }
+
     /// Lines with histories of different length, both windows, more rows than share their keys and values: each
-    /// line has the bytes it has alone.
+    /// line has the bytes it has alone, and they are right.
     #[test]
     #[ignore = "needs a GPU"]
     fn attention_does_not_mix_lines() {
@@ -799,7 +818,7 @@ pub(super) mod tests {
         let qkv = noise(lines * per_line * width, 6);
         for window in [128, 512] {
             let run = |x: &[f32], history: &[i32]| {
-                let (x, out) = (upload(x).unwrap(), DeviceBuf::alloc(history.len() * rows * DIM * 4));
+                let (x, out) = (upload(x).unwrap(), upload(&vec![f32::NAN; history.len() * rows * DIM]).unwrap());
                 let from = unsafe { f32s(&x).add(before * width) };
                 let rc = unsafe { fuego_codec_lines_attention(from, out.ptr as *mut f32, history.len() as i32, rows as i32, per_line as i32, window as i32, history.as_ptr(), gpu.stream) };
                 assert_eq!(rc, 0);
@@ -811,6 +830,11 @@ pub(super) mod tests {
                 let alone = run(&qkv[i * per_line * width..][..per_line * width], &[*h]);
                 let same = alone.iter().zip(&together[i * rows * DIM..]).all(|(a, b)| a.to_bits() == b.to_bits());
                 assert!(same, "window {window}: line {i} has other bytes than alone");
+                // The line from its first row on. With the longest history, the window is full at row 0 and leaves rows behind after it.
+                let line = &qkv[(i * per_line + before - *h as usize) * width..(i + 1) * per_line * width];
+                for r in [0, 1, 2, rows / 2, rows - 1] {
+                    attention_is_right(&alone[r * DIM..][..DIM], line, *h as usize + r, window, &format!("window {window}, line {i}"));
+                }
             }
         }
     }
@@ -966,7 +990,7 @@ pub(super) mod tests {
         }
     }
 
-    /// Pieces give the bytes of the whole, also past the window, and what lies before the history is not read.
+    /// Pieces give the bytes of the whole, which are right, also past the window, and what lies before the history is not read.
     #[test]
     #[ignore = "needs a GPU"]
     fn attention_continues_from_carried_rows() {
@@ -974,12 +998,16 @@ pub(super) mod tests {
         let (rows, window, width) = (300, 128, 3 * DIM);
         let qkv = noise(rows * width, 5);
         let run = |x: &DeviceBuf, first: usize, t: usize, history: usize| {
-            let out = DeviceBuf::alloc(t * DIM * 4);
+            let out = upload(&vec![f32::NAN; t * DIM]).unwrap();
             let from = unsafe { f32s(x).add(first * width) };
             assert_eq!(unsafe { fuego_codec_lines_attention(from, out.ptr as *mut f32, 1, t as i32, t as i32, window as i32, &(history as i32), gpu.stream) }, 0);
             gpu.download(f32s(&out), t * DIM).unwrap()
         };
         let whole = run(&upload(&qkv).unwrap(), 0, rows, 0);
+        // The first rows, those around the end of the first full window, and the last.
+        for r in [0, 1, 2, window - 2, window - 1, window, window + 1, rows - 1] {
+            attention_is_right(&whole[r * DIM..][..DIM], &qkv, r, window, "whole");
+        }
         let memory = DeviceBuf::alloc_zeroed((window - 1) * 2 * DIM * 4);
         let mut start = 0;
         for t in [1, 4, 150, 1, 17, 127] {
@@ -994,6 +1022,12 @@ pub(super) mod tests {
             let got = run(&x, window - 1, t, start.min(window - 1));
             let same = got.iter().zip(&whole[start * DIM..]).all(|(a, b)| a.to_bits() == b.to_bits());
             assert!(same, "{t} rows from row {start} differ from the whole");
+            for r in [0, t - 1] {
+                attention_is_right(&got[r * DIM..][..DIM], &qkv, start + r, window, "piece");
+            }
+            if start > 0 {
+                assert_ne!(run(&x, window - 1, t, 0)[..DIM], got[..DIM], "the rows carried to row {start} change nothing");
+            }
             start += t;
         }
         assert_eq!(start, rows);
