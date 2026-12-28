@@ -334,6 +334,8 @@ fn json<'a, T: Deserialize<'a>>(body: &'a [u8]) -> Result<T, ApiError> {
         }
         (at, last) = ((end + 1).min(body.len()), &body[start..end]);
     }
+    // serde_json still writes its own text before `bad` cuts it: below 4.8 MB for one error, for at most 4 requests at a
+    // time (`PARSERS`).
     serde_json::from_slice(body).map_err(bad)
 }
 
