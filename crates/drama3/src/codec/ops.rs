@@ -143,8 +143,8 @@ impl Gpu {
 
     /// Copies `t` rows of `c` values of each line; `from` and `to` are (first row of the first line, rows
     /// from one line to the next).
-    pub fn move_rows(&self, from: (*const f32, usize), to: (*mut f32, usize), c: usize, lines: usize, t: usize) {
-        unsafe { fuego_codec_move_rows(from.0, from.1 as i32, to.0, to.1 as i32, c as i32, lines as i32, t as i32, self.stream) }
+    pub fn move_rows(&self, from: (*const f32, usize), to: (*mut f32, usize), c: usize, lines: usize, t: usize) -> Result<(), String> {
+        ok("moving rows", unsafe { fuego_codec_move_rows(from.0, from.1 as i32, to.0, to.1 as i32, c as i32, lines as i32, t as i32, self.stream) })
     }
 
     /// y = beta * y + x W^T for `t` rows, W being [m, k].
@@ -329,7 +329,7 @@ fn upload_as(v: &[f32], p: Precision) -> Result<DeviceBuf, String> {
     }
     let half = try_alloc(v.len() * 2)?;
     // At load, on the default stream, and waited for.
-    unsafe { fuego_codec_to_half(f32s(&full), half.ptr, v.len() as i64, std::ptr::null_mut()) };
+    ok("converting to FP16", unsafe { fuego_codec_to_half(f32s(&full), half.ptr, v.len() as i64, std::ptr::null_mut()) })?;
     ok("conversion to FP16", unsafe { spark_cuda_sync() })?;
     Ok(half)
 }
@@ -530,11 +530,11 @@ impl Layer {
         let (x, a, wide, wide2) = (x.rows(0, t, DIM), a.rows(0, t, DIM), wide.rows(0, t, FFN), wide2.rows(0, t, FFN));
         let (n, null) = (t as i32, std::ptr::null());
         unsafe {
-            fuego_codec_norm(x, f32s(&self.attn_norm), null, a, n, 0, RMS_EPS, gpu.stream);
+            ok("the norm", fuego_codec_norm(x, f32s(&self.attn_norm), null, a, n, 0, RMS_EPS, gpu.stream))?;
             gpu.gemm(f32s(&self.qkv), a, joined, 3 * DIM, DIM, t, 0.0)?;
             ok("rotary table", fuego_codec_rope(joined, rope.ptr, start.as_ptr(), lines as i32, each as i32, gpu.stream))?;
             if lines > 1 {
-                gpu.move_rows((joined, each), (qkv, lead + each), 3 * DIM, lines, each);
+                gpu.move_rows((joined, each), (qkv, lead + each), 3 * DIM, lines, each)?;
             }
             if let Some(c) = carry {
                 c.swap_part(gpu, qkv.add(DIM) as *mut c_void, window - 1, each, 2 * DIM * 4, 3 * DIM * 4, lead)?;
@@ -544,14 +544,14 @@ impl Layer {
                 qkv, a, lines as i32, each as i32, (lead + each) as i32, window as i32, history.as_ptr(), gpu.stream,
             ))?;
             gpu.gemm(f32s(&self.o), a, wide, DIM, DIM, t, 0.0)?;
-            fuego_codec_scaled_add(x, wide, null, f32s(&self.attn_scale), DIM as i32, n, gpu.stream);
+            ok("the residual sum", fuego_codec_scaled_add(x, wide, null, f32s(&self.attn_scale), DIM as i32, n, gpu.stream))?;
 
-            fuego_codec_norm(x, f32s(&self.ffn_norm), null, a, n, 0, RMS_EPS, gpu.stream);
+            ok("the norm", fuego_codec_norm(x, f32s(&self.ffn_norm), null, a, n, 0, RMS_EPS, gpu.stream))?;
             gpu.gemm(f32s(&self.gate), a, wide, FFN, DIM, t, 0.0)?;
             gpu.gemm(f32s(&self.up), a, wide2, FFN, DIM, t, 0.0)?;
-            fuego_codec_silu_mul(wide, wide2, FFN as i32, n, gpu.stream);
+            ok("the gate", fuego_codec_silu_mul(wide, wide2, FFN as i32, n, gpu.stream))?;
             gpu.gemm(f32s(&self.down), wide, a, DIM, FFN, t, 0.0)?;
-            fuego_codec_scaled_add(x, a, null, f32s(&self.ffn_scale), DIM as i32, n, gpu.stream);
+            ok("the residual sum", fuego_codec_scaled_add(x, a, null, f32s(&self.ffn_scale), DIM as i32, n, gpu.stream))?;
         }
         Ok(())
     }
@@ -593,12 +593,12 @@ impl ConvNext {
         let (n, d) = (t as i32, DIM as i32);
         let (l, e, pitch) = (lines as i32, each as i32, (lead + each) as i32);
         unsafe {
-            fuego_codec_depthwise(y, f32s(&self.depthwise), f32s(&self.depthwise_bias), x, d, l, e, pitch, gpu.stream);
-            fuego_codec_norm(x, f32s(&self.norm), f32s(&self.norm_bias), x, n, 1, LAYER_NORM_EPS, gpu.stream);
+            ok("the depthwise convolution", fuego_codec_depthwise(y, f32s(&self.depthwise), f32s(&self.depthwise_bias), x, d, l, e, pitch, gpu.stream))?;
+            ok("the norm", fuego_codec_norm(x, f32s(&self.norm), f32s(&self.norm_bias), x, n, 1, LAYER_NORM_EPS, gpu.stream))?;
             gpu.gemm(f32s(&self.wide), x, wide, CONVNEXT, DIM, t, 0.0)?;
-            fuego_codec_gelu(wide, f32s(&self.wide_bias), CONVNEXT as i32, n, gpu.stream);
+            ok("the GELU", fuego_codec_gelu(wide, f32s(&self.wide_bias), CONVNEXT as i32, n, gpu.stream))?;
             gpu.gemm(f32s(&self.narrow), wide, x, DIM, CONVNEXT, t, 0.0)?;
-            fuego_codec_lines_scaled_add(y, x, f32s(&self.narrow_bias), f32s(&self.gamma), d, l, e, pitch, gpu.stream);
+            ok("the residual sum", fuego_codec_lines_scaled_add(y, x, f32s(&self.narrow_bias), f32s(&self.gamma), d, l, e, pitch, gpu.stream))?;
         }
         Ok(())
     }
@@ -684,7 +684,7 @@ pub(super) mod tests {
         let full = DeviceBuf::alloc(n * 4);
         match p {
             Precision::F32 => return gpu.download(f32s(b), n).unwrap(),
-            Precision::F16 => unsafe { fuego_codec_to_float(b.ptr, full.ptr as *mut f32, n as i64, gpu.stream) },
+            Precision::F16 => assert_eq!(unsafe { fuego_codec_to_float(b.ptr, full.ptr as *mut f32, n as i64, gpu.stream) }, 0),
         }
         gpu.download(f32s(&full), n).unwrap()
     }
@@ -862,6 +862,58 @@ pub(super) mod tests {
         fail();
         gpu.forget_error();
         assert_eq!(unsafe { fuego_cuda_last_error() }, 0);
+    }
+
+    /// CUDA keeps the error of a launch until it is read, so an error left there shows which wrappers read it.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn every_kernel_reports_a_failed_launch() {
+        let gpu = Gpu::new().unwrap();
+        // Zeros for all arguments; the kernels start in the middle, so there is room before each.
+        let b = DeviceBuf::alloc_zeroed(64 << 20);
+        let p = unsafe { (b.ptr as *mut u8).add(32 << 20) } as *mut f32;
+        let (v, s, c) = (p as *mut c_void, gpu.stream, DIM as i32);
+        let conv = |half, out| CodecConvArgs {
+            x: v, w: v, alpha: p, bias: p, y: v, lines: 1, t: 1, input: 32, out, taps: TAPS as i32, dilation: 1, x_rows: 1, x_start: 0,
+            history: 0, y_rows: 1, y_start: 0, add: 0, half,
+        };
+        let attention = |window| unsafe { fuego_codec_lines_attention(p, p, 1, 1, 1, window, &0, s) };
+        type Launch<'a> = (&'a str, Box<dyn Fn() -> i32 + 'a>);
+        let launches: Vec<Launch> = unsafe { vec![
+            ("convolution, FP32", Box::new(|| fuego_codec_conv(&conv(0, 64), s))),
+            ("convolution, FP16", Box::new(|| fuego_codec_conv(&conv(1, 64), s))),
+            ("last convolution, FP32", Box::new(|| fuego_codec_tail(&conv(0, 1), s))),
+            ("last convolution, FP16", Box::new(|| fuego_codec_tail(&conv(1, 1), s))),
+            ("to_half", Box::new(|| fuego_codec_to_half(p, v, 8, s))),
+            ("to_float", Box::new(|| fuego_codec_to_float(v, p, 8, s))),
+            ("embed", Box::new(|| fuego_codec_embed(v as *const i32, p, p, 1, s))),
+            ("add_bias", Box::new(|| fuego_codec_add_bias(p, p, c, 1, s))),
+            ("gelu", Box::new(|| fuego_codec_gelu(p, p, c, 1, s))),
+            ("silu_mul", Box::new(|| fuego_codec_silu_mul(p, p, c, 1, s))),
+            ("scaled_add", Box::new(|| fuego_codec_scaled_add(p, p, p, p, c, 1, s))),
+            ("lines_scaled_add", Box::new(|| fuego_codec_lines_scaled_add(p, p, p, p, c, 1, 1, 1, s))),
+            ("depthwise", Box::new(|| fuego_codec_depthwise(p, p, p, p, c, 1, 1, 1, s))),
+            ("rope", Box::new(|| fuego_codec_rope(p, v, &0, 1, 1, s))),
+            ("move_rows", Box::new(|| fuego_codec_move_rows(p, 1, p, 1, c, 1, 1, s))),
+            ("lines_carry", Box::new(|| fuego_codec_lines_carry(v, &v, 1, 64, 1, 1, 8, 8, s))),
+            ("norm", Box::new(|| fuego_codec_norm(p, p, p, p, 1, 0, 1e-5, s))),
+            ("attention, 128 rows", Box::new(|| attention(128))),
+            ("attention, 512 rows", Box::new(|| attention(512))),
+            ("quantize", Box::new(|| fuego_codec_quantize(p, p, p, p, 1, p, p, p, v as *mut i32, 1, s))),
+        ] };
+        let silent: Vec<_> = launches.iter().filter(|(name, launch)| {
+            gpu.forget_error();
+            assert_eq!(launch(), 0, "{name}: the call itself is good");
+            // Rows wider than their distance: an error that nobody reads.
+            assert_ne!(unsafe { fuego_codec_carry(v, v, 1, 1, 8, 4, s) }, 0);
+            launch() == 0
+        }).map(|(name, _)| name).collect();
+        gpu.forget_error();
+        gpu.wait().unwrap();
+        assert!(silent.is_empty(), "no error from {silent:?}");
+        // And an error of the launch itself: more blocks than there can be.
+        assert_ne!(unsafe { fuego_codec_norm(p, p, p, p, -1, 0, 1e-5, s) }, 0);
+        assert_eq!(unsafe { fuego_cuda_last_error() }, 0, "it is read once");
     }
 
     /// A float32 convolution on `c` channels with weights that repeat.

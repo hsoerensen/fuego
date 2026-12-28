@@ -74,7 +74,7 @@ impl Transformer {
             keep(&format!("{layer_name}.{i}"), x, 0, t, DIM)?;
         }
         let p = x.rows(0, t, DIM);
-        unsafe { fuego_codec_norm(p, f32s(&self.norm), std::ptr::null(), p, t as i32, 0, RMS_EPS, gpu.stream) };
+        ok("the norm", unsafe { fuego_codec_norm(p, f32s(&self.norm), std::ptr::null(), p, t as i32, 0, RMS_EPS, gpu.stream) })?;
         keep(name, x, 0, t, DIM)
     }
 }
@@ -105,13 +105,12 @@ impl Quantizer {
     /// `projected` [n, CODE_DIM] is scratch.
     fn run(&self, gpu: &Gpu, x: *mut f32, projected: *mut f32, codes: *mut i32, n: usize) -> Result<(), String> {
         gpu.gemm(f32s(&self.in_w), x, projected, CODE_DIM, DIM, n, 0.0)?;
-        unsafe {
+        ok("choosing the codes", unsafe {
             fuego_codec_quantize(
                 projected, f32s(&self.in_bias), f32s(&self.unit_book), f32s(&self.book), self.entries as i32, f32s(&self.out_w),
                 f32s(&self.out_bias), x, codes, n as i32, gpu.stream,
-            );
-        }
-        Ok(())
+            )
+        })
     }
 }
 

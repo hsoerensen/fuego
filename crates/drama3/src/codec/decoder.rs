@@ -64,13 +64,13 @@ impl Upsample {
         let out = if lines == 1 { to } else { wide.rows(total, lines * rows, DIM) };
         if lines > 1 && from > 0 {
             let joined = wide.rows(0, total, DIM);
-            gpu.move_rows((input, from + t), (joined, t), DIM, lines, t);
+            gpu.move_rows((input, from + t), (joined, t), DIM, lines, t)?;
             input = joined;
         }
         gpu.gemm(f32s(&self.up), input, out, UPSAMPLE * DIM, DIM, total, 0.0)?;
-        unsafe { fuego_codec_add_bias(out, f32s(&self.bias), DIM as i32, (lines * rows) as i32, gpu.stream) };
+        ok("adding the bias", unsafe { fuego_codec_add_bias(out, f32s(&self.bias), DIM as i32, (lines * rows) as i32, gpu.stream) })?;
         if lines > 1 {
-            gpu.move_rows((out, rows), (to, lead + rows), DIM, lines, rows);
+            gpu.move_rows((out, rows), (to, lead + rows), DIM, lines, rows)?;
         }
         self.mix.run(gpu, y, x, wide, t * UPSAMPLE, carry)
     }
@@ -134,7 +134,7 @@ fn record(trace: &mut Trace, gpu: &Gpu, name: &str, p: Precision, b: &Buf, from:
         F16 => {
             let full = gpu.alloc(n * 4)?;
             let _idle = gpu.idle_at_end();
-            unsafe { fuego_codec_to_float(src, full.ptr as *mut f32, n as i64, gpu.stream) };
+            ok("converting to FP32", unsafe { fuego_codec_to_float(src, full.ptr as *mut f32, n as i64, gpu.stream) })?;
             gpu.download(f32s(&full), n)?
         }
     };
@@ -246,7 +246,7 @@ impl Decoder {
         let mut keep = |name: &str, p, b: &Buf, from, rows, c| record(trace, gpu, name, p, b, from, rows, c);
         if part == 0 {
             gpu.fill(ids, &to_bytes(&table_rows(frames), i32::to_ne_bytes))?;
-            unsafe { fuego_codec_embed(ids.ptr as *const i32, f32s(&self.books), x.rows(0, n, DIM), n as i32, gpu.stream) };
+            ok("looking up the codes", unsafe { fuego_codec_embed(ids.ptr as *const i32, f32s(&self.books), x.rows(0, n, DIM), n as i32, gpu.stream) })?;
             keep("latent", F32, x, 0, n, DIM)?;
         }
         if part < LAYERS {
@@ -254,7 +254,7 @@ impl Decoder {
             keep(&format!("layer.{part}"), F32, x, 0, n, DIM)?;
         } else if part == LAYERS {
             let p = x.rows(0, n, DIM);
-            unsafe { fuego_codec_norm(p, f32s(&self.norm), std::ptr::null(), p, n as i32, 0, RMS_EPS, gpu.stream) };
+            ok("the norm", unsafe { fuego_codec_norm(p, f32s(&self.norm), std::ptr::null(), p, n as i32, 0, RMS_EPS, gpu.stream) })?;
             keep("transformer", F32, x, 0, n, DIM)?;
             self.upsample[0].run(gpu, x, 0, y, wide, n, &mut None)?;
             keep("upsample.0", F32, y, 0, n * UPSAMPLE, DIM)?;
@@ -272,7 +272,7 @@ impl Decoder {
             let mut input = x.rows(before, rows, DIM) as *const c_void;
             if p == F16 {
                 let half = b.rows_as(p, 0, rows, DIM);
-                unsafe { fuego_codec_to_half(input as *const f32, half, (rows * DIM) as i64, gpu.stream) };
+                ok("converting to FP16", unsafe { fuego_codec_to_half(input as *const f32, half, (rows * DIM) as i64, gpu.stream) })?;
                 input = half;
             }
             let input = unsafe { (input as *const u8).add(history * DIM * p.bytes()) } as *const c_void;
@@ -311,14 +311,14 @@ impl Decoder {
         let Scratch { ids, x, y, wide, wide2, .. } = &self.scratch;
         let mut keep = |name: &str, p, b: &Buf, from, rows, c| if count == 1 { record(trace, gpu, name, p, b, from, rows, c) } else { Ok(()) };
         gpu.fill(ids, &to_bytes(&table_rows(frames), i32::to_ne_bytes))?;
-        unsafe { fuego_codec_embed(ids.ptr as *const i32, f32s(&self.books), x.rows(0, total, DIM), total as i32, gpu.stream) };
+        ok("looking up the codes", unsafe { fuego_codec_embed(ids.ptr as *const i32, f32s(&self.books), x.rows(0, total, DIM), total as i32, gpu.stream) })?;
         keep("latent", F32, x, 0, n, DIM)?;
         for (i, layer) in self.layers.iter().enumerate() {
             layer.run(gpu, x, y, wide, wide2, &self.rope, WINDOW, n, &mut carry)?;
             keep(&format!("layer.{i}"), F32, x, 0, n, DIM)?;
         }
         let latent = x.rows(0, total, DIM);
-        unsafe { fuego_codec_norm(latent, f32s(&self.norm), std::ptr::null(), latent, total as i32, 0, RMS_EPS, gpu.stream) };
+        ok("the norm", unsafe { fuego_codec_norm(latent, f32s(&self.norm), std::ptr::null(), latent, total as i32, 0, RMS_EPS, gpu.stream) })?;
         keep("transformer", F32, x, 0, n, DIM)?;
         self.upsample[0].run(gpu, x, 0, y, wide, n, &mut carry)?;
         keep("upsample.0", F32, y, LEAD, n * UPSAMPLE, DIM)?;
@@ -333,7 +333,7 @@ impl Decoder {
             let half = b.lines_as(p, LEAD, count, t, DIM);
             // All rows from the first new one on; the gaps are filled below.
             let values = (count * (LEAD + t) - LEAD) * DIM;
-            unsafe { fuego_codec_to_half(input as *const f32, half, values as i64, gpu.stream) };
+            ok("converting to FP16", unsafe { fuego_codec_to_half(input as *const f32, half, values as i64, gpu.stream) })?;
             input = half;
         }
         let history = self.first.history();

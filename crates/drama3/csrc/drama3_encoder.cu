@@ -51,7 +51,8 @@ __global__ void quantize_kernel(const float* projected, const float* in_bias, co
 
 }  // namespace
 
-extern "C" void fuego_codec_quantize(const float* projected, const float* in_bias, const float* unit_book, const float* book, int entries,
-                                     const float* out_w, const float* out_bias, float* x, int* codes, int t, cudaStream_t s) {
+extern "C" int fuego_codec_quantize(const float* projected, const float* in_bias, const float* unit_book, const float* book, int entries,
+                                    const float* out_w, const float* out_bias, float* x, int* codes, int t, cudaStream_t s) {
     quantize_kernel<<<t, THREADS, 0, s>>>(projected, in_bias, unit_book, book, entries, out_w, out_bias, x, codes);
+    return (int)cudaGetLastError();
 }

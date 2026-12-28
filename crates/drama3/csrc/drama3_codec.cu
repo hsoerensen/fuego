@@ -26,6 +26,9 @@ constexpr int DIM = HEADS * HEAD_DIM;
 constexpr int CODEBOOKS = 10;
 constexpr int DW_TAPS = 7;
 
+// The error of the launches before, which CUDA itself reports only when asked.
+int launched() { return (int)cudaGetLastError(); }
+
 // Runs f(i) for every i < n; each thread takes 8 elements.
 template <class F>
 __global__ void each_kernel(int64_t n, F f) {
@@ -36,8 +39,10 @@ __global__ void each_kernel(int64_t n, F f) {
 }
 
 template <class F>
-void each(int64_t n, F f, cudaStream_t s) {
-    if (n > 0) each_kernel<<<(unsigned)((n + 2047) / 2048), 256, 0, s>>>(n, f);
+int each(int64_t n, F f, cudaStream_t s) {
+    if (n <= 0) return 0;
+    each_kernel<<<(unsigned)((n + 2047) / 2048), 256, 0, s>>>(n, f);
+    return launched();
 }
 
 struct Embed {
@@ -597,57 +602,57 @@ int fuego_codec_conv(const ConvArgs* a, cudaStream_t s) {
         // Fewer Large blocks than cores leave the GPU idle.
         if (a->t <= Small::ROWS || blocks_of<Large>(*a) < GPU_CORES) run_f16<Small>(*a, s);
         else run_f16<Large>(*a, s);
-        return 0;
+        return launched();
     }
     conv_f32_kernel<<<blocks, CONV_THREADS, 0, s>>>(*a);
-    return 0;
+    return launched();
 }
 
 int fuego_codec_tail(const ConvArgs* a, cudaStream_t s) {
     if (!rows_fit(*a) || a->taps != CONV_TAPS || a->dilation != 1 || a->out != 1 || !a->alpha || !a->bias) return (int)cudaErrorInvalidValue;
     int blocks = a->lines * ((a->t + CONV_ROWS - 1) / CONV_ROWS);
-    if (blocks > 0 && a->half) tail_kernel<half><<<blocks, CONV_THREADS, 0, s>>>(*a);
-    if (blocks > 0 && !a->half) tail_kernel<float><<<blocks, CONV_THREADS, 0, s>>>(*a);
-    return 0;
+    if (blocks <= 0) return 0;
+    if (a->half) tail_kernel<half><<<blocks, CONV_THREADS, 0, s>>>(*a);
+    else tail_kernel<float><<<blocks, CONV_THREADS, 0, s>>>(*a);
+    return launched();
 }
 
-void fuego_codec_to_half(const float* x, void* y, int64_t n, cudaStream_t s) { each(n, Convert<half, float>{x, (half*)y}, s); }
-void fuego_codec_to_float(const void* x, float* y, int64_t n, cudaStream_t s) { each(n, Convert<float, half>{(const half*)x, y}, s); }
+int fuego_codec_to_half(const float* x, void* y, int64_t n, cudaStream_t s) { return each(n, Convert<half, float>{x, (half*)y}, s); }
+int fuego_codec_to_float(const void* x, float* y, int64_t n, cudaStream_t s) { return each(n, Convert<float, half>{(const half*)x, y}, s); }
 
-void fuego_codec_embed(const int* rows, const float* table, float* out, int t, cudaStream_t s) {
-    each((int64_t)t * DIM, Embed{rows, table, out}, s);
+int fuego_codec_embed(const int* rows, const float* table, float* out, int t, cudaStream_t s) {
+    return each((int64_t)t * DIM, Embed{rows, table, out}, s);
 }
-void fuego_codec_add_bias(float* x, const float* bias, int c, int t, cudaStream_t s) {
-    each((int64_t)t * c, AddBias{x, bias, c}, s);
+int fuego_codec_add_bias(float* x, const float* bias, int c, int t, cudaStream_t s) {
+    return each((int64_t)t * c, AddBias{x, bias, c}, s);
 }
-void fuego_codec_gelu(float* x, const float* bias, int c, int t, cudaStream_t s) {
-    each((int64_t)t * c, Gelu{x, bias, c}, s);
+int fuego_codec_gelu(float* x, const float* bias, int c, int t, cudaStream_t s) {
+    return each((int64_t)t * c, Gelu{x, bias, c}, s);
 }
-void fuego_codec_silu_mul(float* gate, const float* up, int c, int t, cudaStream_t s) {
-    each((int64_t)t * c, SiluMul{gate, up}, s);
+int fuego_codec_silu_mul(float* gate, const float* up, int c, int t, cudaStream_t s) {
+    return each((int64_t)t * c, SiluMul{gate, up}, s);
 }
-void fuego_codec_scaled_add(float* x, const float* y, const float* bias, const float* gamma, int c, int t, cudaStream_t s) {
-    each((int64_t)t * c, ScaledAdd{x, y, bias, gamma, c, t, t}, s);
+int fuego_codec_scaled_add(float* x, const float* y, const float* bias, const float* gamma, int c, int t, cudaStream_t s) {
+    return each((int64_t)t * c, ScaledAdd{x, y, bias, gamma, c, t, t}, s);
 }
-void fuego_codec_lines_scaled_add(
+int fuego_codec_lines_scaled_add(
     float* x, const float* y, const float* bias, const float* gamma, int c, int lines, int t, int pitch, cudaStream_t s
 ) {
-    each((int64_t)lines * t * c, ScaledAdd{x, y, bias, gamma, c, t, pitch}, s);
+    return each((int64_t)lines * t * c, ScaledAdd{x, y, bias, gamma, c, t, pitch}, s);
 }
-void fuego_codec_depthwise(const float* x, const float* w, const float* bias, float* y, int c, int lines, int t, int pitch, cudaStream_t s) {
-    each((int64_t)lines * t * c, Depthwise{x, w, bias, y, c, t, pitch}, s);
+int fuego_codec_depthwise(const float* x, const float* w, const float* bias, float* y, int c, int lines, int t, int pitch, cudaStream_t s) {
+    return each((int64_t)lines * t * c, Depthwise{x, w, bias, y, c, t, pitch}, s);
 }
 // `start`: the table row of each line's first row.
 int fuego_codec_rope(float* qkv, const void* table, const int* start, int lines, int t, cudaStream_t s) {
     if (lines < 1 || lines > MAX_LINES || t < 1) return (int)cudaErrorInvalidValue;
     Rope rope{qkv, (const __nv_bfloat16*)table, t, {}};
     for (int i = 0; i < lines; ++i) rope.start[i] = start[i];
-    each((int64_t)lines * t * DIM, rope, s);
-    return 0;
+    return each((int64_t)lines * t * DIM, rope, s);
 }
 // `from` and `to` are the first row of the first line.
-void fuego_codec_move_rows(const float* from, int from_pitch, float* to, int to_pitch, int c, int lines, int t, cudaStream_t s) {
-    each((int64_t)lines * t * c, MoveRows{from, to, c, t, from_pitch, to_pitch}, s);
+int fuego_codec_move_rows(const float* from, int from_pitch, float* to, int to_pitch, int c, int lines, int t, cudaStream_t s) {
+    return each((int64_t)lines * t * c, MoveRows{from, to, c, t, from_pitch, to_pitch}, s);
 }
 // fuego_codec_carry for several lines, whose first new rows are `line_pitch` bytes apart, each with its
 // own memory. All byte counts are multiples of four.
@@ -659,11 +664,11 @@ int fuego_codec_lines_carry(
     uint32_t* before = (uint32_t*)((char*)x - rows * pitch);
     CarryRows carry{{}, before, line_pitch / 4, pitch / 4, width / 4, rows, 0};
     for (int i = 0; i < lines; ++i) carry.kept[i] = (uint32_t*)kept[i];
-    each(lines * rows * carry.width, carry, s);
+    int rc = each(lines * rows * carry.width, carry, s);
+    if (rc != 0) return rc;
     carry.x = before + t * carry.pitch;
     carry.save = 1;
-    each(lines * rows * carry.width, carry, s);
-    return 0;
+    return each(lines * rows * carry.width, carry, s);
 }
 // Puts the `rows` rows in `kept` before the `t` rows at x, then keeps the last `rows` of them all. Rows
 // at x are `pitch` bytes apart, and `width` bytes of each are carried.
@@ -673,8 +678,9 @@ int fuego_codec_carry(void* x, void* kept, int rows, int t, int64_t width, int64
     if (rc != 0) return rc;
     return cudaMemcpy2DAsync(kept, width, before + t * pitch, pitch, width, rows, cudaMemcpyDeviceToDevice, s);
 }
-void fuego_codec_norm(const float* x, const float* w, const float* bias, float* y, int t, int center, float eps, cudaStream_t s) {
+int fuego_codec_norm(const float* x, const float* w, const float* bias, float* y, int t, int center, float eps, cudaStream_t s) {
     norm_kernel<<<t, 256, 0, s>>>(x, w, bias, y, center, eps);
+    return launched();
 }
 // `window` rows per query, itself included: 128 or 512. qkv is the first
 // new row of the first of the lines, which are `pitch` rows apart; `history` rows before each are read.
@@ -689,7 +695,7 @@ int fuego_codec_lines_attention(const float* qkv, float* out, int lines, int t, 
     const int blocks = lines * ((t + all.group - 1) / all.group) * HEADS;
     if (window == 512) attention_kernel<512><<<blocks, 512, 0, s>>>(qkv, out, all);
     else attention_kernel<128><<<blocks, 128, 0, s>>>(qkv, out, all);
-    return 0;
+    return launched();
 }
 
 }  // extern "C"

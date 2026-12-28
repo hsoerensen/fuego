@@ -101,37 +101,37 @@ extern "C" {
     pub fn fuego_codec_gemm(w: *const f32, x: *const f32, y: *mut f32, m: i32, k: i32, t: i32, beta: f32, blas: *mut c_void) -> i32;
     pub fn fuego_codec_conv(args: *const CodecConvArgs, stream: CudaStream) -> i32;
     pub fn fuego_codec_tail(args: *const CodecConvArgs, stream: CudaStream) -> i32;
-    pub fn fuego_codec_to_half(x: *const f32, y: *mut c_void, n: i64, stream: CudaStream);
-    pub fn fuego_codec_to_float(x: *const c_void, y: *mut f32, n: i64, stream: CudaStream);
-    pub fn fuego_codec_embed(rows: *const i32, table: *const f32, out: *mut f32, t: i32, stream: CudaStream);
-    pub fn fuego_codec_add_bias(x: *mut f32, bias: *const f32, c: i32, t: i32, stream: CudaStream);
-    pub fn fuego_codec_gelu(x: *mut f32, bias: *const f32, c: i32, t: i32, stream: CudaStream);
-    pub fn fuego_codec_silu_mul(gate: *mut f32, up: *const f32, c: i32, t: i32, stream: CudaStream);
-    pub fn fuego_codec_scaled_add(x: *mut f32, y: *const f32, bias: *const f32, gamma: *const f32, c: i32, t: i32, stream: CudaStream);
+    pub fn fuego_codec_to_half(x: *const f32, y: *mut c_void, n: i64, stream: CudaStream) -> i32;
+    pub fn fuego_codec_to_float(x: *const c_void, y: *mut f32, n: i64, stream: CudaStream) -> i32;
+    pub fn fuego_codec_embed(rows: *const i32, table: *const f32, out: *mut f32, t: i32, stream: CudaStream) -> i32;
+    pub fn fuego_codec_add_bias(x: *mut f32, bias: *const f32, c: i32, t: i32, stream: CudaStream) -> i32;
+    pub fn fuego_codec_gelu(x: *mut f32, bias: *const f32, c: i32, t: i32, stream: CudaStream) -> i32;
+    pub fn fuego_codec_silu_mul(gate: *mut f32, up: *const f32, c: i32, t: i32, stream: CudaStream) -> i32;
+    pub fn fuego_codec_scaled_add(x: *mut f32, y: *const f32, bias: *const f32, gamma: *const f32, c: i32, t: i32, stream: CudaStream) -> i32;
     // Several lines: `t` rows of each, `pitch` rows from one line to the next.
     pub fn fuego_codec_lines_scaled_add(
         x: *mut f32, y: *const f32, bias: *const f32, gamma: *const f32, c: i32, lines: i32, t: i32, pitch: i32, stream: CudaStream,
-    );
+    ) -> i32;
     pub fn fuego_codec_depthwise(
         x: *const f32, w: *const f32, bias: *const f32, y: *mut f32, c: i32, lines: i32, t: i32, pitch: i32, stream: CudaStream,
-    );
+    ) -> i32;
     pub fn fuego_codec_rope(qkv: *mut f32, table: *const c_void, start: *const i32, lines: i32, t: i32, stream: CudaStream) -> i32;
     pub fn fuego_codec_move_rows(
         from: *const f32, from_pitch: i32, to: *mut f32, to_pitch: i32, c: i32, lines: i32, t: i32, stream: CudaStream,
-    );
+    ) -> i32;
     pub fn fuego_codec_lines_carry(
         x: *mut c_void, kept: *const *mut c_void, lines: i32, line_pitch: i64, rows: i32, t: i32, width: i64, pitch: i64, stream: CudaStream,
     ) -> i32;
     pub fn fuego_codec_lines_attention(
         qkv: *const f32, out: *mut f32, lines: i32, t: i32, pitch: i32, window: i32, history: *const i32, stream: CudaStream,
     ) -> i32;
-    pub fn fuego_codec_norm(x: *const f32, w: *const f32, bias: *const f32, y: *mut f32, t: i32, center: i32, eps: f32, stream: CudaStream);
+    pub fn fuego_codec_norm(x: *const f32, w: *const f32, bias: *const f32, y: *mut f32, t: i32, center: i32, eps: f32, stream: CudaStream) -> i32;
     pub fn fuego_codec_carry(x: *mut c_void, kept: *mut c_void, rows: i32, t: i32, width: i64, pitch: i64, stream: CudaStream) -> i32;
     // Drama 3 clip encoder (drama3_encoder.cu).
     pub fn fuego_codec_quantize(
         projected: *const f32, in_bias: *const f32, unit_book: *const f32, book: *const f32, entries: i32,
         out_w: *const f32, out_bias: *const f32, x: *mut f32, codes: *mut i32, t: i32, stream: CudaStream,
-    );
+    ) -> i32;
 }
 
 /// Arguments of the codec's convolution kernels (`ConvArgs` in drama3_codec.cu): `t` rows of each
