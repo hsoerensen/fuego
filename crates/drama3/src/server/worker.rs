@@ -403,14 +403,7 @@ fn speak<E: Engine>(
             }
         }
         asks.try_iter().for_each(|ask| take(ask, &mut waiting, &mut speaking, &mut voices, &mut reader, &mut lines));
-        waiting.retain(|w| {
-            let left = w.job.reply.is_closed();
-            if let (true, Some((id, _))) = (left, w.reading) {
-                engine.drop_line(id);
-            }
-            !left
-        });
-        queue.drop_left();
+        drop_left(&mut engine, queue, &mut waiting);
         speaking.retain(|s| {
             let left = s.to.is_over();
             if left {
@@ -455,6 +448,19 @@ fn speak<E: Engine>(
             return Err(e);
         }
     }
+}
+
+/// Drops the lines whose client left before they spoke. The queue looks first and says whose clips it dropped: a line
+/// that stays has all its clips there, whenever its client leaves, and so an answer for each of them.
+fn drop_left<E: Engine>(engine: &mut E, queue: &ClipQueue, waiting: &mut VecDeque<Waiting<E>>) {
+    let without_clips = queue.drop_left();
+    waiting.retain(|w| {
+        let left = without_clips.contains(&w.line) || w.job.reply.is_closed();
+        if let (true, Some((id, _))) = (left, w.reading) {
+            engine.drop_line(id);
+        }
+        !left
+    });
 }
 
 /// Gives free slots to waiting lines, oldest first. A new line starts at the next step rather than waiting for
@@ -750,5 +756,48 @@ mod tests {
         assert!(voices.get(&[2; 32]).is_some());
         voices.expire(Duration::from_secs(60));
         assert!(voices.has(&[2; 32]) && !voices.has(&[1; 32]), "only the one that was used stays");
+    }
+
+    /// Reads voices, and does something when a line is dropped.
+    struct Dropping<F: FnMut()>(F);
+
+    impl<F: FnMut()> Engine for Dropping<F> {
+        type Voice = ();
+        type Id = u64;
+        fn admit_voice(&mut self, _: &Prompt) -> Result<u64, BatchError> { unreachable!() }
+        fn voice(&mut self, _: u64) -> Result<(), BatchError> { unreachable!() }
+        fn admit_new_voice(&mut self, _: &Prompt, _: SamplerParams, _: usize) -> Result<u64, BatchError> { unreachable!() }
+        fn take_voice(&mut self, _: u64) -> Option<()> { unreachable!() }
+        fn free_slots(&self) -> usize { unreachable!() }
+        fn admit(&mut self, _: &(), _: &Prompt, _: SamplerParams, _: usize) -> Result<u64, BatchError> { unreachable!() }
+        fn step(&mut self, _: Duration) -> Result<Vec<(u64, StepOut)>, String> { unreachable!() }
+        fn drop_line(&mut self, _: u64) { (self.0)() }
+    }
+
+    #[test]
+    fn a_client_that_leaves_while_the_lines_are_looked_through_loses_no_clip_silently() {
+        let places = Arc::new(tokio::sync::Semaphore::new(2));
+        let (asks, _engine) = mpsc::channel();
+        let job = || {
+            let (reply, client) = tokio::sync::mpsc::unbounded_channel();
+            let line = Line { text: "Hello.".into(), clips: Default::default(), voice: [0; 32], earlier: Vec::new(), params: SamplerParams::with_seed(0), limit: 1 };
+            let place = Arc::new(places.clone().try_acquire_owned().unwrap());
+            (Job { line, stream: false, sent: Instant::now(), keep_voice: true, _place: place, reply, asks: asks.clone() }, client)
+        };
+        let ((first, first_client), (second, second_client)) = (job(), job());
+        let queue = ClipQueue::default();
+        queue.put(1, &first, 0).unwrap();
+        // The second has left. While it is dropped, after the first was looked at, the client of the first leaves.
+        drop(second_client);
+        let mut first_client = Some(first_client);
+        let mut engine = Dropping(|| drop(first_client.take()));
+        let mut waiting = VecDeque::from([Waiting::new(1, first), Waiting { reading: Some((7, Instant::now())), ..Waiting::new(2, second) }]);
+        drop_left(&mut engine, &queue, &mut waiting);
+        assert_eq!(waiting.iter().map(|w| w.line).collect::<Vec<_>>(), [1]);
+        assert_eq!(queue.lines(), [1], "an answer for its clip still comes");
+        // The next look finds that it has left, and no place stays held.
+        drop_left(&mut engine, &queue, &mut waiting);
+        assert!(waiting.is_empty() && queue.lines().is_empty());
+        assert_eq!(places.available_permits(), 2);
     }
 }

@@ -64,14 +64,28 @@ impl ClipQueue {
         Ok(())
     }
 
-    /// Drops the clips of clients that left.
-    pub fn drop_left(&self) {
-        self.lock().waits.retain(|w| !w.reply.is_closed());
+    /// Drops the clips of clients that left, and says whose they were. No answer comes for them.
+    pub fn drop_left(&self) -> Vec<u64> {
+        let mut left = Vec::new();
+        self.lock().waits.retain(|w| {
+            let stays = !w.reply.is_closed();
+            if !stays {
+                left.push(w.line);
+            }
+            stays
+        });
+        left
     }
 
     /// Takes back all clips that are not being read yet, and says whose they were.
     pub fn take_back(&self) -> Vec<u64> {
         self.lock().waits.drain(..).map(|w| w.line).collect()
+    }
+
+    /// Whose clips wait.
+    #[cfg(test)]
+    pub fn lines(&self) -> Vec<u64> {
+        self.lock().waits.iter().map(|w| w.line).collect()
     }
 
     /// The next clip of a client that is still there; None when the queue is closed.
