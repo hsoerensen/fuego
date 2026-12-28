@@ -72,6 +72,14 @@ fn read_format(b: &[u8]) -> Result<Format, String> {
     Ok(Format { encoding, channels, rate })
 }
 
+/// The first chunk of `rest`: its id, and what follows the id and the size.
+fn next_chunk<'a>(rest: &'a [u8], hint: &str) -> Result<(&'a [u8], usize, &'a [u8]), String> {
+    if rest.len() < 8 {
+        return Err(format!("truncated WAV: it ends inside a chunk header{hint}"));
+    }
+    Ok((&rest[..4], u32_at(rest, 4) as usize, &rest[8..]))
+}
+
 /// Reads a PCM16, PCM24 or float32 WAV file, mono or stereo, of at most `MAX_CLIP_SECONDS` and
 /// `MAX_CLIP_BYTES`.
 /// The sizes in the file are checked against the bytes that are there before anything is copied.
@@ -93,11 +101,7 @@ pub fn read_wav(bytes: &[u8]) -> Result<Clip, String> {
         if rest.is_empty() {
             return Err(format!("invalid WAV: no data chunk{hint}"));
         }
-        if rest.len() < 8 {
-            return Err(format!("truncated WAV: it ends inside a chunk header{hint}"));
-        }
-        let (id, size) = (&rest[..4], u32_at(rest, 4) as usize);
-        let body = &rest[8..];
+        let (id, size, body) = next_chunk(rest, hint)?;
         if id == b"data" && size == u32::MAX as usize {
             return Err("unsupported WAV: its length was left open (0xFFFFFFFF), as when a program writes it to a pipe; save it as a finished file".into());
         }
@@ -122,6 +126,19 @@ pub fn read_wav(bytes: &[u8]) -> Result<Clip, String> {
             0 => "the clip is empty: no samples".into(),
             n => format!("the clip is empty: its data chunk states 0 bytes, though {n} more follow; the program that wrote it may not have finished"),
         });
+    }
+    // The header counts all that follows it. Some programs do not count or do not write the last padding byte.
+    let stated = u32_at(bytes, 4) as usize + 8;
+    if stated.abs_diff(bytes.len()) > 1 {
+        return Err(format!("invalid WAV: its header states {stated} bytes, and the file has {}", bytes.len()));
+    }
+    let mut rest = &after[(data.len() % 2).min(after.len())..];
+    while !rest.is_empty() {
+        let (_, size, body) = next_chunk(rest, " after the data")?;
+        if size > body.len() {
+            return Err(format!("truncated WAV: a chunk of {size} bytes after the data has only {}", body.len()));
+        }
+        rest = &body[(size + size % 2).min(body.len())..];
     }
     if data.len() % (width * channels) != 0 {
         return Err("truncated WAV: the data ends inside a frame".into());
@@ -214,8 +231,8 @@ mod tests {
     }
 
     fn file(chunks: &[Vec<u8>]) -> Vec<u8> {
-        // A wrong total size, which must not matter.
-        [&b"RIFF\x01\x00\x00\x00WAVE"[..], &chunks.concat()].concat()
+        let body = chunks.concat();
+        [&b"RIFF"[..], &(body.len() as u32 + 4).to_le_bytes(), b"WAVE", &body].concat()
     }
 
     fn wav(tag: u16, channels: u16, rate: u32, bits: u16, data: &[u8]) -> Vec<u8> {
@@ -244,9 +261,8 @@ mod tests {
         let mut f = fmt(0xFFFE, 1, 24_000, 24);
         f.extend([22, 0, 24, 0, 4, 0, 0, 0, 1, 0]);
         f.extend(SUBFORMAT_TAIL);
-        // An odd chunk before the data and a cut one after it.
-        let mut w = file(&[chunk(b"LIST", b"odd"), chunk(b"fmt ", &f), chunk(b"data", &[0, 0, 0x40])]);
-        w.extend(b"LIST\xFF\xFF\xFF\xFF");
+        // An odd chunk before the data and another after it.
+        let w = file(&[chunk(b"LIST", b"odd"), chunk(b"fmt ", &f), chunk(b"data", &[0, 0, 0x40]), chunk(b"LIST", b"odd")]);
         assert_eq!(read_wav(&w).unwrap().samples, [0.5]);
         *f.last_mut().unwrap() = 0;
         assert!(error(&file(&[chunk(b"fmt ", &f), chunk(b"data", &[0, 0, 0])])).contains("unsupported"));
@@ -304,6 +320,26 @@ mod tests {
         }
         assert!(error(&vec![0; MAX_CLIP_BYTES + 1]).contains("at most 67108864 are accepted"));
         assert!(error(&vec![0; MAX_CLIP_BYTES]).contains("not a WAV"));
+    }
+
+    #[test]
+    fn the_sizes_in_the_file_agree_with_it() {
+        let chunks = |last: &[u8]| file(&[chunk(b"fmt ", &fmt(1, 1, 24_000, 16)), chunk(b"data", &[0; 4]), last.to_vec()]);
+        let whole = chunks(&[]);
+        let stated = |by: i64| [&b"RIFF"[..], &((whole.len() as i64 - 8 + by) as u32).to_le_bytes(), &whole[8..]].concat();
+        for by in [-1, 0, 1] {
+            assert!(read_wav(&stated(by)).is_ok(), "{by}");
+        }
+        for by in [-2, 2, 1000, 8 - whole.len() as i64] {
+            assert!(error(&stated(by)).contains("its header states"), "{by}");
+        }
+        assert!(error(&[&whole[..], b"more"].concat()).contains("its header states"));
+        // An odd data chunk whose padding byte is neither there nor counted.
+        let mut odd = file(&[chunk(b"fmt ", &fmt(1, 1, 24_000, 24)), chunk(b"data", &[0; 3])]);
+        odd.pop();
+        assert!(read_wav(&odd).is_ok());
+        assert!(error(&chunks(b"LIST")).contains("chunk header after the data"));
+        assert!(error(&chunks(b"LIST\xFF\xFF\xFF\xFF")).contains("a chunk of 4294967295 bytes after the data has only 0"));
     }
 
     #[test]
