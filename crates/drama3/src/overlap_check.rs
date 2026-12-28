@@ -142,7 +142,7 @@ fn check_drop(codec_dir: &str, codec: &mut Codec, sound: &[f32]) -> Result<(), S
 /// loads the encoder. Clips of the request need at least 17 frames. That kernels of both really ran at the same time
 /// is for a trace to show. With `--bf16-encoder DIR` the `ClipEncoder` is the one that rounds as SGLang-Omni does.
 pub fn run(model_dir: &str, request: &str, out: &str, max_seq: usize, codec_dir: Option<&str>, bf16_encoder: Option<&str>) -> Result<(), String> {
-    clear_output(Path::new(out), &[inputs_of(model_dir, request, &read_json::<Vec<Request>>(Path::new(request))?), codec_dir.iter().map(PathBuf::from).collect()].concat())?;
+    clear_output(Path::new(out), &[inputs_of(model_dir, request, &read_json::<Vec<Request>>(Path::new(request))?), codec_dir.iter().chain(&bf16_encoder).map(PathBuf::from).collect()].concat())?;
     let seconds = std::env::var("OVERLAP_SECONDS").map_or(Ok(60), |s| s.parse()).map_err(|e| format!("OVERLAP_SECONDS: {e}"))?;
     let codec_dir = codec_dir.ok_or("needs --codec-dir")?;
     let program = sha256_file(&std::env::current_exe().map_err(|e| e.to_string())?)?;

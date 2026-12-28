@@ -1015,7 +1015,8 @@ mod tests {
         let (plain, misspelled) = (dir.file("plain.json", r#"{"text":"Hi."}"#), dir.file("misspelled.json", &format!(r#"{part},"sed":1}}"#)));
         let cases = dir.file("cases.json", &format!("[{part}}}]"));
         std::fs::create_dir(dir.0.join("model")).unwrap();
-        let (here, model) = (dir.0.to_str().unwrap(), dir.0.join("model"));
+        std::fs::create_dir_all(dir.0.join("library/filters")).unwrap();
+        let (here, model, library) = (dir.0.to_str().unwrap(), dir.0.join("model"), dir.0.join("library"));
         type Command<'a> = Box<dyn Fn(&str) -> Result<(), String> + 'a>;
         let commands: Vec<(&str, &str, Command)> = vec![
             ("drama3, a misspelled field", "take.json", Box::new(|out| run("none", &misspelled, out, 16384))),
@@ -1025,6 +1026,8 @@ mod tests {
             ("drama3-batch-check", "take.json", Box::new(|out| crate::batch_check::run_check("none", &cases, out, 4096, false))),
             ("drama3-batch-bench", "take.json", Box::new(|out| crate::batch_check::run_bench("none", &cases, out, 4096, None, false))),
             ("drama3-overlap-check", "take.json", Box::new(|out| crate::overlap_check::run("none", &cases, out, 4096, Some("none"), None))),
+            ("drama3-overlap-check, a file of --bf16-encoder", "library/library.so", Box::new(|out| crate::overlap_check::run("none", &cases, out, 4096, Some("none"), library.to_str()))),
+            ("drama3-overlap-check, a file below --bf16-encoder", "library/filters/1.bin", Box::new(|out| crate::overlap_check::run("none", &cases, out, 4096, Some("none"), library.to_str()))),
         ];
         let mut deleted = Vec::new();
         for (name, input, command) in &commands {
