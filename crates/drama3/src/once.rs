@@ -136,6 +136,8 @@ mod tests {
             let library = output(t * m * 2, |y| unsafe { fuego_launch_ds_bf16_linear(dw.ptr, dx.ptr, std::ptr::null_mut(), y, m as i32, k as i32, t as i32, 1.0, std::ptr::null_mut()) });
             let [a, b] = [&ours, &library].map(|y| worst_row(y, &sums, m));
             println!("{m} x {k}, {t} rows: rounded once {a:.4} of the worst row, by the library alone {b:.4}");
+            // `max` below passes over NaN.
+            assert!(numbers(&ours).into_iter().all(|y| value(y).is_finite()), "{m} x {k}, {t} rows: a number was not written");
             // The rest are sums that FP32 brings over the middle between two numbers. No number is further off than that.
             let far = numbers(&ours).iter().zip(&sums).map(|(&y, &sum)| (value(y) - sum).abs() - (value(nearest(sum)) - sum).abs()).fold(0.0, f64::max);
             assert!(far <= 1e-6, "{m} x {k}, {t} rows: a number is {far:e} further from the sum than the nearest");

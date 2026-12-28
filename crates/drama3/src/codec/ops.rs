@@ -822,7 +822,9 @@ pub(super) mod tests {
                 let from = unsafe { f32s(&x).add(before * width) };
                 let rc = unsafe { fuego_codec_lines_attention(from, out.ptr as *mut f32, history.len() as i32, rows as i32, per_line as i32, window as i32, history.as_ptr(), gpu.stream) };
                 assert_eq!(rc, 0);
-                gpu.download(f32s(&out), history.len() * rows * DIM).unwrap()
+                let got = gpu.download(f32s(&out), history.len() * rows * DIM).unwrap();
+                assert!(got.iter().all(|v| v.is_finite()), "window {window}: a value was not written");
+                got
             };
             let history = [0, 5, window as i32 - 1];
             let together = run(&qkv, &history);
@@ -1001,7 +1003,9 @@ pub(super) mod tests {
             let out = upload(&vec![f32::NAN; t * DIM]).unwrap();
             let from = unsafe { f32s(x).add(first * width) };
             assert_eq!(unsafe { fuego_codec_lines_attention(from, out.ptr as *mut f32, 1, t as i32, t as i32, window as i32, &(history as i32), gpu.stream) }, 0);
-            gpu.download(f32s(&out), t * DIM).unwrap()
+            let got = gpu.download(f32s(&out), t * DIM).unwrap();
+            assert!(got.iter().all(|v| v.is_finite()), "{t} rows from row {first}: a value was not written");
+            got
         };
         let whole = run(&upload(&qkv).unwrap(), 0, rows, 0);
         // The first rows, those around the end of the first full window, and the last.
