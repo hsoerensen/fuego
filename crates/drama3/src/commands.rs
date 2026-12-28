@@ -96,15 +96,34 @@ pub(crate) fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     std::fs::write(path, bytes).map_err(|e| format!("write {}: {e}", path.display()))
 }
 
-/// Removes an earlier output before the work begins, so that nobody takes it for the new one. An input
-/// that is a directory stands for every file in it.
+/// Removes an earlier output before the work begins, so that nobody takes it for the new one.
 pub(crate) fn clear_output(out: &Path, inputs: &[impl AsRef<Path>]) -> Result<(), String> {
-    let Ok(real) = out.canonicalize() else { return Ok(()) };
+    check_output(out, inputs)?;
+    remove_output(out)
+}
+
+/// Refuses an output that is an input, by whatever name. An input that is a directory stands for every file in
+/// it and, where such a file is a link, for the file behind it: Hugging Face keeps the model files that way.
+fn check_output(out: &Path, inputs: &[impl AsRef<Path>]) -> Result<(), String> {
+    match out.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("{}: {e}", out.display())),
+        Ok(_) => {}
+    }
+    let real = out.canonicalize().ok(); // none for a link to nothing
     let folder = out.parent().map(|p| if p.as_os_str().is_empty() { Path::new(".") } else { p }).and_then(|p| p.canonicalize().ok());
-    if inputs.iter().filter_map(|p| p.as_ref().canonicalize().ok()).any(|p| p == real || p.is_dir() && Some(&p) == folder.as_ref()) {
+    let holds = |dir: &Path| dir.read_dir().is_ok_and(|mut files| files.any(|f| f.is_ok_and(|f| f.path().canonicalize().ok() == real)));
+    let is_input = |p: PathBuf| Some(&p) == real.as_ref() || p.is_dir() && (Some(&p) == folder.as_ref() || real.is_some() && holds(&p));
+    if inputs.iter().filter_map(|p| p.as_ref().canonicalize().ok()).any(is_input) {
         return Err(format!("{} is an input of this command; choose another --out", out.display()));
     }
-    if real.is_file() {
+    Ok(())
+}
+
+/// Removes a file, or a link to a file or to nothing.
+fn remove_output(out: &Path) -> Result<(), String> {
+    let Ok(there) = out.symlink_metadata() else { return Ok(()) };
+    if there.is_file() || there.is_symlink() && out.metadata().map_or(true, |m| m.is_file()) {
         std::fs::remove_file(out).map_err(|e| format!("remove {}: {e}", out.display()))?;
     }
     Ok(())
@@ -974,6 +993,44 @@ mod tests {
         for (rows, frames, max_seq) in [(128, 0, 128), (128, 1, 128), (100, 29, 128)] {
             assert!(parity_room(rows, frames, max_seq).unwrap_err().contains("--max-seq"), "{rows} {frames}");
         }
+    }
+
+    /// A model directory as Hugging Face keeps it: links to files elsewhere.
+    #[cfg(unix)]
+    #[test]
+    fn a_model_file_behind_a_link_is_not_deleted() {
+        let dir = Dir::new("blobs");
+        let (blob, request) = (dir.file("blob", "weights"), dir.file("request.json", r#"{"text":"Hi."}"#));
+        let cases = dir.file("cases.json", r#"[{"text":"Hi."}]"#);
+        let model = dir.0.join("model");
+        std::fs::create_dir(&model).unwrap();
+        let (linked, lost) = (model.join("model-00001-of-00015.safetensors"), model.join("config.json"));
+        std::os::unix::fs::symlink("../blob", &linked).unwrap();
+        std::os::unix::fs::symlink("../lost", &lost).unwrap();
+        let other = dir.0.join("other");
+        std::os::unix::fs::symlink("blob", &other).unwrap();
+        let model = model.to_str().unwrap();
+        for out in [Path::new(&blob), &linked, &lost, &other] {
+            let name = out.to_str().unwrap();
+            for result in [run(model, &request, name, 16384), run_prompt(model, &cases, name), run_bench(model, dir.0.to_str().unwrap(), name, 16384)] {
+                assert!(result.unwrap_err().contains("is an input"), "{name}");
+            }
+            assert!(out.symlink_metadata().is_ok(), "{name}");
+        }
+        assert_eq!(std::fs::read(&blob).unwrap(), b"weights");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_nothing_is_an_earlier_output_too() {
+        let dir = Dir::new("lost");
+        let (kept, out) = (dir.file("kept", "kept"), dir.0.join("out"));
+        for target in [kept.as_str(), "nothing"] {
+            std::os::unix::fs::symlink(target, &out).unwrap();
+            clear_output(&out, &[] as &[&str]).unwrap();
+            assert!(out.symlink_metadata().is_err(), "{target}");
+        }
+        assert_eq!(std::fs::read(&kept).unwrap(), b"kept");
     }
 
     #[test]
