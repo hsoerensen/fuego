@@ -35,7 +35,7 @@ With the Linux prerequisites above, the public CI commands check workspace types
 ```bash
 FUEGO_SKIP_CUDA=1 cargo check --locked --workspace
 FUEGO_SKIP_CUDA=1 RUSTFLAGS="-C link-arg=-Wl,--unresolved-symbols=ignore-all" \
-  cargo test --locked -p fuego -p fuego-model
+  cargo test --locked -p fuego -p fuego-model -p fuego-drama3
 ```
 
 The test linker flag allows unresolved CUDA symbols. These commands do not build or run GPU code, and do not replace Spark proof. Do not use the flag for an engine build or call CUDA from these tests.
@@ -43,7 +43,7 @@ The test linker flag allows unresolved CUDA symbols. These commands do not build
 On a DGX Spark, leave `FUEGO_SKIP_CUDA` and the test linker flag unset for the CUDA build and tests:
 
 ```bash
-cargo test -p fuego -p fuego-model
+cargo test -p fuego -p fuego-model -p fuego-drama3
 cargo build --release -p fuego
 ```
 
@@ -116,6 +116,19 @@ record and swap in a different FP32 file. Require exit 2 for both, with a
 missing fixture tensor and a SHA-256 mismatch respectively. Record the revision,
 hardware, CUDA version, commands, results and refusal reasons in the PR without
 private captures or measurements. See [PR #40](https://github.com/swenor-consulting/fuego/pull/40) for the reference run.
+
+### Drama 3 isolated-crate proof
+
+On an exclusive DGX Spark with CUDA enabled and at the exact, clean PR head:
+
+```bash
+cargo build --locked --release -p fuego-drama3
+cargo test --locked --release -p fuego-drama3
+cargo test --locked --release -p fuego-drama3 -- --ignored --skip clips_get_the_codes_of_sglang --skip server:: --test-threads=1
+cargo test --locked --release -p fuego-drama3 server::tests:: -- --ignored --test-threads=1
+```
+
+With the published weights, `fuego-drama3 drama3-batch-check` must give every line its own bytes alone and together with others, and `crates/drama3/scripts/check_server.py` must pass against the running server. Follow the [Drama 3 README](crates/drama3/README.md) for both. A change that is meant to alter codes or sound says so and shows a comparison with SGLang-Omni. The test skipped by name needs codes made by SGLang-Omni; run it when they are at hand and say so if not. Record the revision, hardware, CUDA version, commands and results in the PR, without voice clips, spoken texts or recordings.
 
 ## Repo Rules & Standards
 

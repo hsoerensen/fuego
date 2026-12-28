@@ -340,6 +340,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "fuego-build-commit"
+version = "0.2.0"
+
+[[package]]
 name = "fuego-bundle"
 version = "0.2.0"
 dependencies = [
@@ -352,6 +356,24 @@ dependencies = [
 [[package]]
 name = "fuego-cuda-build"
 version = "0.2.0"
+
+[[package]]
+name = "fuego-drama3"
+version = "0.2.0"
+dependencies = [
+ "axum",
+ "base64",
+ "fuego-build-commit",
+ "fuego-cuda-build",
+ "fuego-kernels",
+ "fuego-model",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokenizers",
+ "tokio",
+ "tokio-stream",
+]
 
 [[package]]
 name = "fuego-h3"

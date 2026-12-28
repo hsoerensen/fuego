@@ -1,0 +1,1044 @@
+//! Checks and times of several lines at once, on the real weights.
+
+use crate::commands::{base_of, clear_output, generate, inputs_of, load_tokenizer, read_json, write, Request};
+use fuego_drama3::{BatchError, Drama3Batch, Drama3Config, Drama3Runner, Frame, JoinedPrompts, LineId, Prompt, SamplerParams, Snapshot, StepOut, MAX_LINES, PROMPT_TIME};
+use fuego_drama3::codec::{wav_pcm16, ClipEncoder, ClipMode, ClipSamples, Codec, FRAME_SAMPLES, SAMPLE_RATE};
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Frame at which the state of a line in a batch is compared with the line alone.
+const STATE_AT: usize = 24;
+/// Longest line of the checks, so that a run stays short.
+const LIMIT: usize = 200;
+
+/// A line as the runner makes it alone; what every batch has to repeat.
+struct Alone {
+    voice: usize,
+    prompt: Prompt,
+    params: SamplerParams,
+    limit: usize,
+    frames: Vec<Frame>,
+    last: StepOut,
+    /// Frames made and the state then: after `STATE_AT` frames, and before the last one.
+    states: Vec<(usize, Snapshot)>,
+    /// Frames for which the repeat rule drew again.
+    redraws: usize,
+}
+
+/// What a batch made of a line.
+#[derive(Default)]
+struct Made { frames: Vec<Frame>, last: Option<StepOut> }
+
+struct Lines { voices: Vec<Snapshot>, lines: Vec<Alone> }
+
+impl Lines {
+    fn admit(&self, batch: &mut Drama3Batch, i: usize) -> Result<LineId, BatchError> {
+        let l = &self.lines[i];
+        batch.admit(&self.voices[l.voice], &l.prompt, l.params, l.limit)
+    }
+
+    /// Makes a line alone and keeps what a batch is compared with. Returns its number.
+    fn add(&mut self, runner: &mut Drama3Runner, voice: usize, prompt: Prompt, params: SamplerParams, limit: usize) -> Result<usize, String> {
+        runner.resume(&self.voices[voice], &prompt)?;
+        let (mut frames, mut states, mut redraws, mut ended) = (Vec::new(), Vec::new(), 0, false);
+        while !ended && frames.len() < limit {
+            let step = frames.len() as u32;
+            let first = runner.sample_with(&params, step, None, 0)?.frame[0];
+            let f = runner.sample(&params, step, None)?.frame;
+            redraws += usize::from(first != f[0]);
+            ended = f[0] == runner.cfg().eos;
+            if !ended {
+                frames.push(f);
+                runner.advance(&[f])?;
+                if frames.len() == STATE_AT {
+                    states.push((STATE_AT, runner.snapshot()?));
+                }
+            }
+        }
+        if frames.len() > STATE_AT + 1 {
+            runner.restore(&states[0].1)?;
+            for f in &frames[STATE_AT..frames.len() - 1] { runner.advance(&[*f])? }
+            states.push((frames.len() - 1, runner.snapshot()?));
+        }
+        let last = if ended { StepOut::End } else { StepOut::Cut };
+        println!("line {}: voice {voice}, prompt of {} rows, {} frames alone, {redraws} drawn again, {last:?}", self.lines.len(), prompt.rows.len(), frames.len());
+        self.lines.push(Alone { voice, prompt, params, limit, frames, last, states, redraws });
+        Ok(self.lines.len() - 1)
+    }
+
+    fn agrees(&self, i: usize, made: &Made) -> bool {
+        made.frames == self.lines[i].frames && made.last == Some(self.lines[i].last)
+    }
+}
+
+/// Prompts of a list of requests, and the state after each distinct reference turn.
+pub(crate) fn read_lines(runner: &mut Drama3Runner, model_dir: &str, request: &str) -> Result<(Vec<Snapshot>, Vec<(usize, Prompt, SamplerParams)>), String> {
+    let (cfg, tokenizer) = (Drama3Config::load(model_dir)?, load_tokenizer(model_dir)?);
+    let (mut voices, mut lines) = (Vec::<Snapshot>::new(), Vec::new());
+    for r in read_json::<Vec<Request>>(Path::new(request))? {
+        let (prompt, _, _) = r.prompt(base_of(request), &cfg, &tokenizer)?;
+        let voice = match voices.iter().position(|v| prompt.check_voice(v.rows()).is_ok()) {
+            Some(v) => v,
+            None => {
+                voices.push(runner.voice(&prompt)?);
+                voices.len() - 1
+            }
+        };
+        lines.push((voice, prompt, r.sampler()));
+    }
+    Ok((voices, lines))
+}
+
+/// A prompt that goes on with `rows` where a saved state ends.
+fn after(state: &Snapshot, rows: &[Frame]) -> Prompt {
+    Prompt { rows: [state.rows(), rows].concat(), reference_rows: state.rows().len() }
+}
+
+/// The prompt with a longer or other clip: `change` gets the speech rows of its reference turn.
+fn with_clip(prompt: &Prompt, first_code: i32, change: impl FnOnce(&[Frame]) -> Vec<Frame>) -> Prompt {
+    let voice = &prompt.rows[..prompt.reference_rows];
+    let speech = |f: &Frame| (first_code..first_code + 4096).contains(&f[0]);
+    let first = voice.iter().position(speech).unwrap_or(0);
+    let n = voice[first..].iter().take_while(|f| speech(f)).count();
+    let clip = change(&voice[first..first + n]);
+    let reference_rows = prompt.reference_rows - n + clip.len();
+    Prompt { rows: [&prompt.rows[..first], &clip, &prompt.rows[first + n..]].concat(), reference_rows }
+}
+
+/// One step, sorted by line.
+fn step(batch: &mut Drama3Batch, made: &mut BTreeMap<usize, Made>, ids: &mut Vec<(LineId, usize)>) -> Result<(), String> {
+    step_for(batch, made, ids, PROMPT_TIME)
+}
+
+fn step_for(batch: &mut Drama3Batch, made: &mut BTreeMap<usize, Made>, ids: &mut Vec<(LineId, usize)>, prompts: Duration) -> Result<(), String> {
+    for (id, out) in batch.step(prompts)? {
+        let i = ids.iter().find(|x| x.0 == id).ok_or("a step returned a line that had left")?.1;
+        let m = made.entry(i).or_default();
+        match out {
+            StepOut::Frame(f) => m.frames.push(f),
+            end => {
+                m.last = Some(end);
+                ids.retain(|x| x.0 != id);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `step_for` that also takes the voices which lines keep.
+fn step_keeping(
+    batch: &mut Drama3Batch, made: &mut BTreeMap<usize, Made>, ids: &mut Vec<(LineId, usize)>, prompts: Duration, kept: &mut Vec<(usize, Arc<Snapshot>)>,
+) -> Result<(), String> {
+    for (id, out) in batch.step(prompts)? {
+        let i = ids.iter().find(|x| x.0 == id).ok_or("a step returned a line that had left")?.1;
+        match out {
+            StepOut::VoiceRead => kept.push((i, batch.take_voice(id).ok_or("a voice that was read is not there")?)),
+            StepOut::Frame(f) => made.entry(i).or_default().frames.push(f),
+            end => {
+                made.entry(i).or_default().last = Some(end);
+                ids.retain(|x| x.0 != id);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The runner, with joined prompt products if asked for: then every check and every time is one of them.
+fn load(model_dir: &str, max_seq: usize, joined: bool) -> Result<Drama3Runner, String> {
+    let joined = joined.then(JoinedPrompts::prepare).transpose()?;
+    let mut runner = Drama3Runner::load(model_dir, max_seq)?;
+    if let Some(joined) = joined {
+        runner.join_prompts(joined);
+        println!("prompt products: {}", JoinedPrompts::NAME);
+    }
+    Ok(runner)
+}
+
+/// `drama3-batch-check --model-dir DIR --request LINES.json --out REPORT.json`: LINES.json is a list of at
+/// least 12 `drama3` requests with two or more voices. Every line is made alone by the one-line engine, then in
+/// batches; frames, ends and states have to be the same bytes.
+pub fn run_check(model_dir: &str, request: &str, out: &str, max_seq: usize, joined: bool) -> Result<(), String> {
+    clear_output(Path::new(out), &inputs_of(model_dir, request, &read_json::<Vec<Request>>(Path::new(request))?))?;
+    let mut runner = load(model_dir, max_seq, joined)?;
+    let (voices, requests) = read_lines(&mut runner, model_dir, request)?;
+    if requests.len() < MAX_LINES || voices.len() < 2 {
+        return Err(format!("needs {MAX_LINES} lines and two voices; got {} and {}", requests.len(), voices.len()));
+    }
+    let (first_code, eos) = (runner.cfg().semantic_begin, runner.cfg().eos);
+    let mut all = Lines { voices, lines: Vec::new() };
+    for (i, (voice, prompt, base)) in requests.into_iter().enumerate() {
+        // Own settings and, for two of them, a limit that cuts the line.
+        let params = SamplerParams {
+            seed: base.seed + 1000 + i as u64, temperature: [1.0, 0.8, 1.2][i % 3], top_p: [0.9, 0.95, 0.8, 1.0][i % 4],
+            top_k: [i32::MAX, 50][i % 2], greedy: (i == 7) as i32,
+        };
+        all.add(&mut runner, voice, prompt, params, match i { 3 => 1, 5 => 33, _ => LIMIT })?;
+    }
+    // Twelve voices: each line's own clip, begun at another place.
+    let mut twelve = Vec::new();
+    for i in 0..MAX_LINES {
+        let prompt = with_clip(&all.lines[i].prompt, first_code, |clip| { let mut c = clip.to_vec(); c.rotate_left((5 * i + 3) % clip.len()); c });
+        all.voices.push(runner.voice(&prompt)?);
+        twelve.push(all.add(&mut runner, all.voices.len() - 1, prompt, SamplerParams::with_seed(50 + i as u64), 30)?);
+    }
+    // A voice of more rows than one pass takes, and one that leaves room for exactly ten frames.
+    let mut long = Vec::new();
+    for (i, rows, limit) in [(0, 1200, 30), (1, max_seq - 10, 10)] {
+        let own = &all.lines[i].prompt;
+        let more = rows - own.rows.len();
+        let prompt = with_clip(own, first_code, |clip| clip.iter().chain(clip.iter().cycle().take(more)).copied().collect());
+        all.voices.push(runner.voice(&prompt)?);
+        long.push(all.add(&mut runner, all.voices.len() - 1, prompt, SamplerParams::with_seed(70 + i as u64), limit)?);
+    }
+    // A greedy line right after its last frame: its next draw is the end, whatever the step number.
+    let at_end = {
+        let l = &all.lines[7];
+        runner.resume(&all.voices[l.voice], &l.prompt)?;
+        runner.advance(&l.frames[..l.frames.len() - 1])?;
+        // One row by itself, as it was made.
+        runner.advance(&l.frames[l.frames.len() - 1..])?;
+        (l.last == StepOut::End && runner.sample(&l.params, 0, None)?.frame[0] == eos).then(|| runner.snapshot()).transpose()?
+    };
+
+    // One row after a saved state: it runs with the one-row products, also beside longer prompts.
+    let one_row = {
+        let l = all.lines.iter().find(|l| l.frames.len() > STATE_AT).ok_or("every line is too short for the checks")?;
+        let (state, row) = (&l.states[0].1, [l.frames[STATE_AT]]);
+        runner.restore(state)?;
+        runner.advance(&row)?;
+        (state, row, l.params, generate(&mut runner, &l.params, 8)?.0)
+    };
+
+    let mut failed = Vec::new();
+    let mut verdict = |what: &str, good: bool| {
+        println!("{what}: {}", if good { "PASS" } else { "FAIL" });
+        if !good { failed.push(what.to_string()) }
+    };
+    let redraws: Vec<usize> = all.lines.iter().map(|l| l.redraws).collect();
+    verdict(&format!("1. the repeat rule draws again in the lines alone, times per line: {redraws:?}"), redraws[..MAX_LINES].iter().filter(|&&n| n > 0).count() >= 2);
+    // Two states of a line in mid-speech and of a voice that are not finite.
+    let spoiled = |runner: &mut Drama3Runner, from: &Snapshot| -> Result<Snapshot, String> {
+        runner.restore(from)?;
+        let state = runner.snapshot()?;
+        state.spoil();
+        Ok(state)
+    };
+    let (bad_speech, bad_voice) = (spoiled(&mut runner, one_row.0)?, spoiled(&mut runner, &all.voices[all.lines[0].voice])?);
+    // A state right after a draw, which is kept with its mark, and the state one frame later.
+    let marked = {
+        runner.restore(one_row.0)?;
+        runner.sample(&one_row.2, 0, None)?;
+        let state = runner.snapshot()?;
+        let f = runner.sample(&one_row.2, 0, None)?.frame;
+        runner.advance(&[f])?;
+        (state, f, runner.snapshot()?)
+    };
+    let mut batch = Drama3Batch::new(runner, MAX_LINES)?;
+
+    // 1. All together: frames of the whole line, and the state in the middle.
+    let mut table = Vec::new();
+    let mut run = |batch: &mut Drama3Batch, order: &[usize], report: bool| -> Result<Vec<usize>, String> {
+        let (mut ids, mut made) = (Vec::new(), BTreeMap::new());
+        for &i in order { ids.push((all.admit(batch, i)?, i)) }
+        let mut states: BTreeMap<usize, Vec<bool>> = BTreeMap::new();
+        while !ids.is_empty() {
+            step(batch, &mut made, &mut ids)?;
+            for &(id, i) in &ids {
+                let made = made.get(&i).map_or(0, |m| m.frames.len());
+                if let Some((_, alone)) = all.lines[i].states.iter().find(|s| s.0 == made) {
+                    states.entry(i).or_default().push(alone.same_state(&batch.snapshot(id)?));
+                }
+            }
+        }
+        let mut wrong = Vec::new();
+        for &i in order {
+            let (l, m) = (&all.lines[i], &made[&i]);
+            let same: usize = l.frames.iter().zip(&m.frames).map(|(a, b)| a[1..].iter().zip(&b[1..]).filter(|(a, b)| a == b).count()).sum();
+            if report {
+                println!("  line {i}: {same} of {} choices equal, {:?}, states equal: {:?}", l.frames.len() * 10, m.last, states.get(&i));
+                table.push(json!({"line": i, "choices": l.frames.len() * 10, "equal": same, "end": format!("{:?}", m.last), "states_equal": states.get(&i)}));
+            }
+            // A line that is cut leaves with its last frame, so a state then is not seen.
+            let seen = l.states.iter().filter(|s| s.0 < l.frames.len() || l.last == StepOut::End).count();
+            if !all.agrees(i, m) || states.get(&i).map_or(0, |s| s.iter().filter(|&&same| same).count()) != seen {
+                wrong.push(i);
+            }
+        }
+        Ok(wrong)
+    };
+    let first: Vec<usize> = (0..MAX_LINES).collect();
+    let wrong = run(&mut batch, &first, true)?;
+    verdict(&format!("1. twelve lines together give the bytes of each alone; wrong: {wrong:?}"), wrong.is_empty());
+
+    // 2. The same number of lines, other neighbours in other slots.
+    for order in [[11, 0, 9, 2, 7, 4, 5, 6, 3, 8, 1, 10], [6, 6, 6, 6, 6, 6, 0, 6, 6, 6, 6, 6]] {
+        // The second order puts one line among eleven copies of another.
+        let wrong = if order[0] == 11 { run(&mut batch, &order, false)? } else {
+            let mut ids = Vec::new();
+            let mut made = BTreeMap::new();
+            for (k, &i) in order.iter().enumerate() { ids.push((all.admit(&mut batch, i)?, k)) }
+            while !ids.is_empty() { step(&mut batch, &mut made, &mut ids)? }
+            order.iter().enumerate().filter(|(k, &i)| !all.agrees(i, &made[k])).map(|(k, _)| k).collect()
+        };
+        verdict(&format!("2. other neighbours {order:?} change no byte; wrong: {wrong:?}"), wrong.is_empty());
+    }
+
+    let wrong = run(&mut batch, &twelve, false)?;
+    verdict(&format!("1. twelve lines with twelve voices give the bytes of each alone; wrong: {wrong:?}"), wrong.is_empty());
+
+    // Whole prompts of more than 1024 rows in all, so that lines wait for a second pass.
+    let whole = |batch: &mut Drama3Batch, i: usize| { let l = &all.lines[i]; batch.admit_prompt(&l.prompt, l.params, l.limit) };
+    let (mut ids, mut made) = (Vec::new(), BTreeMap::new());
+    for i in 0..MAX_LINES { ids.push((whole(&mut batch, i)?, i)) }
+    let rows: usize = all.lines[..MAX_LINES].iter().map(|l| l.prompt.rows.len()).sum();
+    step(&mut batch, &mut made, &mut ids)?;
+    // One pass for all, as nobody speaks yet.
+    let at_once = made.len();
+    while !ids.is_empty() { step(&mut batch, &mut made, &mut ids)? }
+    let wrong: Vec<_> = (0..MAX_LINES).filter(|i| !all.agrees(*i, &made[i])).collect();
+    verdict(&format!("1. twelve whole prompts of {rows} rows in all give the bytes of each alone, {at_once} of them after one step; wrong: {wrong:?}"), rows > 2048 && at_once == MAX_LINES && wrong.is_empty());
+
+    // One prompt longer than a pass and one that ends the context, beside short ones.
+    let (mut ids, mut made) = (Vec::new(), BTreeMap::new());
+    for i in [0, long[0], 1, long[1], 2] { ids.push((whole(&mut batch, i)?, i)) }
+    ids.push((all.admit(&mut batch, long[1])?, 200));
+    while !ids.is_empty() { step(&mut batch, &mut made, &mut ids)? }
+    let wrong: Vec<_> = [0, 1, 2, long[0], long[1]].into_iter().filter(|i| !all.agrees(*i, &made[i])).collect();
+    let end = &all.lines[long[1]];
+    verdict(
+        &format!("1. a prompt of {} rows and one that speaks to the last row of the context give their bytes beside short ones; wrong: {wrong:?}", all.lines[long[0]].prompt.rows.len()),
+        wrong.is_empty() && all.agrees(long[1], &made[&200]) && end.last == StepOut::Cut && end.prompt.rows.len() + end.frames.len() == max_seq,
+    );
+
+    // Lines that enter while others speak: those get a frame in every step.
+    let (mut ids, mut made) = (vec![(all.admit(&mut batch, 0)?, 0), (all.admit(&mut batch, 1)?, 1)], BTreeMap::new());
+    step(&mut batch, &mut made, &mut ids)?;
+    ids.push((whole(&mut batch, 2)?, 2));
+    let gone = whole(&mut batch, 5)?;
+    let (mut waited, mut every) = (0, true);
+    while !made.contains_key(&2) {
+        if waited == 1 {
+            // Its prompt is half read. The next line takes the slot at once.
+            let unread = matches!(batch.snapshot(gone), Err(BatchError::Caller(_)));
+            every &= batch.drop_line(gone) && unread;
+            ids.push((all.admit(&mut batch, 4)?, 4));
+        }
+        let before = made[&0].frames.len() + made[&1].frames.len();
+        step(&mut batch, &mut made, &mut ids)?;
+        every &= made[&0].frames.len() + made[&1].frames.len() == before + 2;
+        waited += 1;
+    }
+    while !ids.is_empty() { step(&mut batch, &mut made, &mut ids)? }
+    let wrong: Vec<_> = [0, 1, 2, 4].into_iter().filter(|i| !all.agrees(*i, &made[i])).collect();
+    verdict(
+        &format!("4. two lines get a frame in each of the {waited} steps in which a whole prompt is read, also when another is dropped half read; wrong: {wrong:?}"),
+        every && waited > 2 && wrong.is_empty(),
+    );
+
+    // While two lines speak: one line reads a voice in many steps. Then a spoiled line and a healthy one read
+    // their text together; the fault shows at the first pause, and another line takes the slot at once. The runner
+    // reads a voice of its own between two parts.
+    let (mut ids, mut made) = (vec![(all.admit(&mut batch, 0)?, 0), (all.admit(&mut batch, 1)?, 1)], BTreeMap::new());
+    step(&mut batch, &mut made, &mut ids)?;
+    ids.push((whole(&mut batch, long[0])?, long[0]));
+    step(&mut batch, &mut made, &mut ids)?;
+    ids.push((batch.admit(&bad_voice, &all.lines[0].prompt, SamplerParams::with_seed(1), 9)?, 1000));
+    ids.push((all.admit(&mut batch, 2)?, 2));
+    step(&mut batch, &mut made, &mut ids)?;
+    let at_pause = made[&1000].last == Some(StepOut::Fault) && made[&1000].frames.is_empty() && !made.contains_key(&2);
+    ids.push((all.admit(&mut batch, 4)?, 4));
+    let l = &all.lines[1];
+    let voice_same = batch.voice_alone(&l.prompt)?.same_state(&all.voices[l.voice]);
+    let mut before_voice = [false; 2];
+    while !ids.is_empty() {
+        step(&mut batch, &mut made, &mut ids)?;
+        if !made.contains_key(&long[0]) { before_voice = [made.contains_key(&2), made.contains_key(&4)] }
+    }
+    let wrong: Vec<_> = [0, 1, 2, 4, long[0]].into_iter().filter(|i| !all.agrees(*i, &made[i])).collect();
+    verdict(&format!("4. a fault at a pause leaves the healthy prompt beside it and the next line in its slot alone; wrong: {wrong:?}"), at_pause && wrong.is_empty());
+    verdict("1. a voice the runner reads during a pause is the same as before, and changes no line", voice_same && wrong.is_empty());
+    verdict("4. lines with a saved voice speak while another line's voice is still being read", before_voice == [true; 2]);
+
+    // The time for prompts changes when a line speaks, not what.
+    let mut waits = Vec::new();
+    for time in [Duration::ZERO, PROMPT_TIME, Duration::MAX] {
+        let (mut ids, mut made) = (vec![(all.admit(&mut batch, 0)?, 0)], BTreeMap::new());
+        step(&mut batch, &mut made, &mut ids)?;
+        ids.push((whole(&mut batch, 2)?, 2));
+        let mut steps = 0;
+        while !ids.is_empty() {
+            step_for(&mut batch, &mut made, &mut ids, time)?;
+            steps += usize::from(!made.contains_key(&2));
+        }
+        waits.push((steps, all.agrees(0, &made[&0]) && all.agrees(2, &made[&2])));
+    }
+    verdict(&format!("4. no time, the usual and all the time for prompts give the same bytes; steps a line waits: {waits:?}"),
+        waits.iter().all(|w| w.1) && waits[0].0 > waits[1].0 && waits[1].0 > waits[2].0 && waits[2].0 <= 1);
+
+    // The mark of a drawn frame must not stay when the line goes on.
+    let id = batch.admit(&marked.0, &after(&marked.0, &[]), one_row.2, 5)?;
+    let first = batch.step(PROMPT_TIME)?;
+    let state = batch.snapshot(id)?;
+    batch.drop_line(id);
+    verdict("1. a state kept right after a draw goes on as alone, frame and state", first == [(id, StepOut::Frame(marked.1))] && state.same_state(&marked.2));
+
+    // Lines whose numbers stop being finite, one or two in every step, in the middle of a pass.
+    for (healthy, bad) in [(11, 1), (10, 2)] {
+        for (what, state, prompt) in [("a frame", &bad_speech, after(&bad_speech, &[])), ("a prompt", &bad_voice, all.lines[0].prompt.clone())] {
+            let lines = &twelve[..healthy];
+            let (mut ids, mut made) = (Vec::new(), BTreeMap::new());
+            for &i in lines { ids.push((all.admit(&mut batch, i)?, i)) }
+            let (mut ended, mut entered) = (0, 0);
+            while !ids.is_empty() {
+                while batch.free_slots() > 0 && entered - ended < bad {
+                    ids.push((batch.admit(state, &prompt, SamplerParams::with_seed(entered as u64), 9)?, 1000 + entered));
+                    entered += 1;
+                }
+                step(&mut batch, &mut made, &mut ids)?;
+                ended = made.range(1000..).filter(|m| m.1.last == Some(StepOut::Fault)).count();
+                if !ids.iter().any(|x| x.1 < 1000) { break }
+            }
+            batch.speaking().into_iter().for_each(|id| { batch.drop_line(id); });
+            let wrong: Vec<_> = lines.iter().filter(|&&i| !all.agrees(i, &made[&i])).collect();
+            let frames = if what == "a frame" { 1 } else { 0 };
+            let as_told = made.range(1000..).all(|(_, m)| m.last.is_none() || (m.last == Some(StepOut::Fault) && m.frames.len() == frames));
+            verdict(&format!("4. {ended} lines that are not finite within {what}, {bad} at a time, end with a fault and change no byte of {healthy} others; wrong: {wrong:?}"), ended >= 10 && as_told && wrong.is_empty());
+        }
+    }
+
+    // 4a. More lines than slots, a drop in the middle, an old name.
+    let mut ids: Vec<(LineId, usize)> = Vec::new();
+    for i in 0..MAX_LINES { ids.push((all.admit(&mut batch, i)?, i)) }
+    let refused = all.admit(&mut batch, 0);
+    verdict(&format!("4. a line more than slots is refused: {refused:?}"), matches!(refused, Err(BatchError::Capacity(_))) && batch.free_slots() == 0);
+    let mut made = BTreeMap::new();
+    for _ in 0..10 { step(&mut batch, &mut made, &mut ids)? }
+    let dropped = ids.iter().find(|x| x.1 == 4).ok_or("line 4 is too short for this check")?.0;
+    let gone = batch.drop_line(dropped) && !batch.drop_line(dropped) && matches!(batch.snapshot(dropped), Err(BatchError::Caller(_)));
+    ids.retain(|x| x.0 != dropped);
+    // Its slot goes to another line, which joins in the middle.
+    ids.push((all.admit(&mut batch, 0)?, 100));
+    while !ids.is_empty() { step(&mut batch, &mut made, &mut ids)? }
+    let rest = (0..MAX_LINES).filter(|&i| i != 4).all(|i| all.agrees(i, &made[&i]));
+    verdict("4. a line dropped in the middle leaves, its name is dead and the others go on unchanged", gone && rest && made[&4].last.is_none());
+    verdict("3. a line that joins in the middle, in a used slot, gives its bytes", all.agrees(0, &made[&100]));
+
+    // 4b. Limits.
+    let cut = |i: usize| made[&i].frames.len() == all.lines[i].limit && made[&i].last == Some(StepOut::Cut);
+    verdict("4. lines stop at their limits of 1 and 33 frames", cut(3) && (cut(5) || all.lines[5].last == StepOut::End));
+    let l = &all.lines[0];
+    let voice = &all.voices[l.voice];
+    let other = &all.voices[(l.voice + 1) % 2];
+    let token = after(voice, &[[-1; 11]]);
+    let refused = [
+        batch.admit(voice, &l.prompt, l.params, 0), batch.admit(voice, &l.prompt, l.params, max_seq),
+        batch.admit(voice, &l.prompt, SamplerParams { temperature: f64::NAN, ..l.params }, 10), batch.admit(voice, &token, l.params, 10),
+        batch.admit(other, &l.prompt, l.params, 10), batch.admit(voice, &Prompt { rows: l.prompt.rows.clone(), reference_rows: max_seq }, l.params, 10),
+    ].map(|x| matches!(x, Err(BatchError::Caller(_))));
+    verdict(&format!("4. no frames, too many frames, bad settings, a bad token, another line's voice and a bad prompt are refused and take no slot: {refused:?}"), refused == [true; 6] && batch.free_slots() == MAX_LINES);
+    match &at_end {
+        Some(state) => {
+            let other = all.admit(&mut batch, 1)?;
+            let id = batch.admit(state, &after(state, &[]), all.lines[7].params, 10)?;
+            let step = batch.step(PROMPT_TIME)?;
+            let good = step.iter().filter(|s| s.0 == id).map(|s| s.1).collect::<Vec<_>>() == [StepOut::End];
+            // The other one's prompt may take more steps, because this line was ready to speak.
+            let mut next = step;
+            while next.iter().all(|s| s.0 != other) { next = batch.step(PROMPT_TIME)? }
+            let went_on = next.contains(&(other, StepOut::Frame(all.lines[1].frames[0])));
+            batch.drop_line(other);
+            verdict("4. a line whose first draw is the end makes no frame", good && went_on && batch.free_slots() == MAX_LINES);
+        }
+        None => verdict("4. a line whose first draw is the end: line 7 did not end by itself, so there is no such line", false),
+    }
+
+    // A prompt of one row between two long ones, all in one pass.
+    let (mut ids, mut made) = (vec![(all.admit(&mut batch, 0)?, 0)], BTreeMap::new());
+    ids.push((batch.admit(one_row.0, &after(one_row.0, &one_row.1), one_row.2, 8)?, 100));
+    ids.push((all.admit(&mut batch, 1)?, 1));
+    while !ids.is_empty() { step(&mut batch, &mut made, &mut ids)? }
+    verdict(
+        "1. a prompt of one row gives its bytes beside two long prompts, and they give theirs",
+        !one_row.3.is_empty() && made[&100].frames == one_row.3 && all.agrees(0, &made[&0]) && all.agrees(1, &made[&1]),
+    );
+
+    // Lines that read their whole prompt, voice and all, together with lines of a saved voice.
+    let (mut ids, mut made) = (Vec::new(), BTreeMap::new());
+    for i in [0, 1, 2, 4, 6, 11] {
+        let l = &all.lines[i];
+        ids.push((if i % 3 == 1 { all.admit(&mut batch, i)? } else { batch.admit_prompt(&l.prompt, l.params, l.limit)? }, i));
+    }
+    let order: Vec<_> = ids.iter().map(|x| x.1).collect();
+    while !ids.is_empty() { step(&mut batch, &mut made, &mut ids)? }
+    let wrong: Vec<_> = order.into_iter().filter(|i| !all.agrees(*i, &made[i])).collect();
+    verdict(&format!("1. lines that read their whole prompt give the bytes of those with a saved voice; wrong: {wrong:?}"), wrong.is_empty());
+
+    // Voices read together, more of them than free slots, beside two lines that speak.
+    let (mut ids, mut made) = (vec![(all.admit(&mut batch, 0)?, 0), (all.admit(&mut batch, 1)?, 1)], BTreeMap::new());
+    for _ in 0..3 { step(&mut batch, &mut made, &mut ids)? }
+    let prompts: Vec<&Prompt> = all.lines.iter().map(|l| &l.prompt).collect();
+    let voices = batch.read_voices(&prompts)?;
+    let none = batch.read_voices(&[&after(&bad_voice, &[]), &Prompt { rows: vec![], reference_rows: 0 }]);
+    let free = batch.free_slots();
+    while !ids.is_empty() { step(&mut batch, &mut made, &mut ids)? }
+    let same = all.lines.iter().zip(&voices).all(|(l, v)| all.voices[l.voice].same_state(v));
+    let distinct = voices.iter().map(Arc::as_ptr).collect::<BTreeSet<_>>().len();
+    verdict(
+        &format!("1. {distinct} voices read together for {} prompts are those of the one-line engine, and two lines that speak go on unchanged", prompts.len()),
+        same && distinct == all.voices.len() && matches!(none, Err(BatchError::Caller(_))) && free == MAX_LINES - 2 && all.agrees(0, &made[&0]) && all.agrees(1, &made[&1]),
+    );
+
+    // Voices read over many steps beside two lines that speak; one is given up half read, and a line takes its slot.
+    let (mut ids, mut made) = (vec![(all.admit(&mut batch, 0)?, 0), (all.admit(&mut batch, 1)?, 1)], BTreeMap::new());
+    step(&mut batch, &mut made, &mut ids)?;
+    // The oldest is in the first pass.
+    let given_up = batch.admit_voice(&all.lines[twelve[4]].prompt)?;
+    let mut reading: Vec<(LineId, usize)> = Vec::new();
+    for i in [2, twelve[0], twelve[1], twelve[2], long[0], twelve[3]] { reading.push((batch.admit_voice(&all.lines[i].prompt)?, i)) }
+    // Not begun, and half read below: neither has a state to give.
+    let last = reading.last().unwrap().0;
+    let refused = |batch: &mut Drama3Batch, id| matches!(batch.snapshot(id), Err(BatchError::Caller(_)));
+    let (mut steps, mut every, mut wrong, mut done) = (0, true, Vec::new(), 0);
+    while !reading.is_empty() {
+        if steps == 2 {
+            every &= refused(&mut batch, given_up) && refused(&mut batch, last) && batch.drop_line(given_up);
+            ids.push((all.admit(&mut batch, 4)?, 4));
+        }
+        let mut frames = 0;
+        for (id, out) in batch.step(PROMPT_TIME)? {
+            if let Some(at) = reading.iter().position(|x| x.0 == id) {
+                let i = reading.remove(at).1;
+                done += 1;
+                if out != StepOut::VoiceRead || !batch.snapshot(id)?.same_state(&all.voices[all.lines[i].voice]) { wrong.push(i) }
+                every &= batch.drop_line(id);
+                continue;
+            }
+            let i = ids.iter().find(|x| x.0 == id).ok_or("a step returned a line that had left")?.1;
+            match out {
+                StepOut::Frame(f) => { frames += usize::from(i < 2); made.entry(i).or_insert_with(Made::default).frames.push(f) }
+                end => { made.entry(i).or_default().last = Some(end); ids.retain(|x| x.0 != id) }
+            }
+        }
+        // As long as both speak.
+        every &= frames == 2 || made[&0].last.is_some() || made[&1].last.is_some();
+        steps += 1;
+    }
+    while !ids.is_empty() { step(&mut batch, &mut made, &mut ids)? }
+    wrong.extend([0, 1, 4].into_iter().filter(|i| !all.agrees(*i, &made[i])));
+    verdict(&format!("1. {done} voices read over {steps} steps are those of the one-line engine, and the lines beside them go on; wrong: {wrong:?}"),
+        every && done == 6 && steps > 6 && wrong.is_empty() && batch.free_slots() == MAX_LINES);
+
+    // A voice is read in a bounded number of steps beside a steady flow of texts, also with no time for prompts, and
+    // the line that speaks is not to wait longer than a frame lasts, by the estimate.
+    let layers = batch.cfg().linear_layers.len();
+    // One line speaks all the time, so that there is never a step for prompts alone.
+    let long_line = (0..all.lines.len()).max_by_key(|&i| all.lines[i].frames.len()).unwrap();
+    for (i, time) in [(2, Duration::ZERO), (2, PROMPT_TIME), (long[0], PROMPT_TIME)] {
+        let voice = batch.admit_voice(&all.lines[i].prompt)?;
+        let passes = all.lines[i].prompt.reference_rows.div_ceil(1024);
+        let (mut flow, mut next, mut steps, mut read, mut wrong, mut longest) = (HashMap::new(), 0, 0, false, BTreeSet::new(), 0);
+        while !read && steps < 4 * layers * passes {
+            while batch.free_slots() > 0 {
+                let i = if next == 0 { long_line } else { next % all.lines.len() };
+                let l = &all.lines[i];
+                flow.insert(batch.admit(&all.voices[l.voice], &l.prompt, l.params, if next == 0 { l.limit } else { l.limit.min(3) })?, (i, 0));
+                next += 1;
+            }
+            for (id, out) in batch.step(time)? {
+                match out {
+                    StepOut::VoiceRead => read = id == voice,
+                    StepOut::Frame(f) => {
+                        let (i, n) = flow.get_mut(&id).ok_or("a step returned a line that had left")?;
+                        if all.lines[*i].frames.get(*n) != Some(&f) { wrong.insert(*i); }
+                        *n += 1;
+                    }
+                    _ => {}
+                }
+            }
+            longest = longest.max(batch.planned());
+            steps += 1;
+        }
+        let same = read && batch.snapshot(voice)?.same_state(&all.voices[all.lines[i].voice]);
+        batch.speaking().into_iter().for_each(|id| { batch.drop_line(id); });
+        verdict(
+            &format!("4. a voice of {} rows is read in {steps} steps beside {next} texts that keep coming, with {time:?} for prompts, planned at most {longest} us in a step; the same voice: {same}; wrong lines: {wrong:?}", all.lines[i].prompt.reference_rows),
+            same && wrong.is_empty() && steps <= 2 * (layers + 2) * passes && longest > 0 && longest < 46_000,
+        );
+    }
+
+    // New lines that keep their voice, read together with their text beside two lines that speak.
+    let (mut ids, mut made) = (vec![(all.admit(&mut batch, 0)?, 0), (all.admit(&mut batch, 1)?, 1)], BTreeMap::new());
+    step(&mut batch, &mut made, &mut ids)?;
+    let new = [2, twelve[0], twelve[1], 4, long[0], long[1]];
+    for i in new { let l = &all.lines[i]; ids.push((batch.admit_new_voice(&l.prompt, l.params, l.limit)?, i)) }
+    let (mut kept, mut wrong) = (Vec::new(), Vec::new());
+    while !ids.is_empty() {
+        for (id, out) in batch.step(PROMPT_TIME)? {
+            let i = ids.iter().find(|x| x.0 == id).ok_or("a step returned a line that had left")?.1;
+            match out {
+                StepOut::VoiceRead => {
+                    kept.push(i);
+                    let voice = batch.take_voice(id).ok_or("no voice")?;
+                    // `voices` were read alone in their slots.
+                    if !voice.same_state(&all.voices[all.lines[i].voice]) || !voice.same_bytes(&voices[i]) || batch.take_voice(id).is_some() { wrong.push(i) }
+                }
+                StepOut::Frame(f) => made.entry(i).or_insert_with(Made::default).frames.push(f),
+                end => { made.entry(i).or_default().last = Some(end); ids.retain(|x| x.0 != id) }
+            }
+        }
+    }
+    wrong.extend([0, 1].iter().chain(&new).copied().filter(|i| !all.agrees(*i, &made[i])));
+    kept.sort_unstable();
+    let mut expected = new.to_vec();
+    expected.sort_unstable();
+    verdict(&format!("1. {} new lines keep the voices of the one-line engine and give their own bytes, beside two others; wrong: {wrong:?}", kept.len()), kept == expected && wrong.is_empty());
+
+    // A new line dropped while its voice is half read, and one whose voice is read and whose text is not; another line
+    // takes the slot at once, while the pass goes on for a second new line.
+    let (mut good, mut wrong) = (true, Vec::new());
+    for parts in [3, layers + 1] {
+        let (mut ids, mut made) = (vec![(all.admit(&mut batch, 0)?, 0)], BTreeMap::new());
+        while !made.contains_key(&0) { step(&mut batch, &mut made, &mut ids)? }
+        let given_up = { let l = &all.lines[2]; batch.admit_new_voice(&l.prompt, l.params, l.limit)? };
+        let stays = { let l = &all.lines[twelve[1]]; batch.admit_new_voice(&l.prompt, l.params, l.limit)? };
+        for _ in 0..parts { step_for(&mut batch, &mut made, &mut ids, Duration::ZERO)? }
+        good &= matches!(batch.snapshot(given_up), Err(BatchError::Caller(_))) && batch.drop_line(given_up);
+        ids.push((stays, twelve[1]));
+        ids.push((all.admit(&mut batch, 4)?, 4));
+        let mut kept = Vec::new();
+        while !ids.is_empty() { step_keeping(&mut batch, &mut made, &mut ids, PROMPT_TIME, &mut kept)? }
+        good &= kept.len() == 1 && kept[0].0 == twelve[1] && kept[0].1.same_bytes(&voices[twelve[1]]) && batch.free_slots() == MAX_LINES;
+        wrong.extend([0, 4, twelve[1]].into_iter().filter(|i| !all.agrees(*i, &made[i])));
+    }
+    verdict(&format!("3. a new line dropped half read leaves nothing to the line that takes its slot, nor to the one read with it; wrong: {wrong:?}"), good && wrong.is_empty());
+
+    // New lines of one voice read it once in their pass, beside lines with other voices. The first of them, which
+    // the voice is read for, or a later one is dropped in the middle, and another line takes the slot at once.
+    let common = all.lines[2].voice;
+    let family: Vec<usize> = (0..MAX_LINES).filter(|&i| all.lines[i].voice == common && all.lines[i].limit > 1).take(4).collect();
+    // It speaks until the last part, so that there is one part in a step.
+    let speaker = (0..MAX_LINES).filter(|i| !family.contains(i)).max_by_key(|&i| all.lines[i].frames.len()).unwrap();
+    let (mut good, mut wrong) = (family.len() == 4 && all.lines[speaker].frames.len() > layers + 10, BTreeSet::new());
+    for parts in [3, layers - 1, layers + 1, layers + 4] {
+        for gone in [0, 1] {
+            let (mut ids, mut made) = (vec![(all.admit(&mut batch, speaker)?, speaker)], BTreeMap::new());
+            while !made.contains_key(&speaker) { step(&mut batch, &mut made, &mut ids)? }
+            for i in [family[0], twelve[0], family[1], family[2], twelve[1], family[3]] {
+                let l = &all.lines[i];
+                ids.push((batch.admit_new_voice(&l.prompt, l.params, l.limit)?, i));
+            }
+            let mut kept = Vec::new();
+            for _ in 0..parts { step_keeping(&mut batch, &mut made, &mut ids, Duration::ZERO, &mut kept)? }
+            let dropped = ids.iter().find(|x| x.1 == family[gone]).ok_or("the line has left")?.0;
+            good &= kept.is_empty() && matches!(batch.snapshot(dropped), Err(BatchError::Caller(_))) && batch.drop_line(dropped);
+            ids.retain(|x| x.0 != dropped);
+            ids.push((all.admit(&mut batch, twelve[3])?, twelve[3]));
+            while !ids.is_empty() { step_keeping(&mut batch, &mut made, &mut ids, PROMPT_TIME, &mut kept)? }
+            good &= kept.len() == 5 && kept.iter().all(|(i, v)| v.same_bytes(&voices[*i])) && batch.free_slots() == MAX_LINES;
+            let shared: Vec<_> = kept.iter().filter(|(i, _)| family.contains(i)).map(|(_, v)| v).collect();
+            good &= shared.len() == 3 && shared.windows(2).all(|v| Arc::ptr_eq(v[0], v[1]));
+            let stay = family.iter().copied().filter(|&i| i != family[gone]).chain([twelve[0], twelve[1], twelve[3], speaker]);
+            wrong.extend(stay.filter(|i| !all.agrees(*i, &made[i])));
+        }
+    }
+    verdict(&format!("1. lines {family:?} read their common voice once and give their own bytes, also when one of them is dropped in the middle; wrong: {wrong:?}"), good && wrong.is_empty());
+
+    // The text of one of them is not finite, and the pass ends in the step that finds it: that line ends without the
+    // voice, also if it is the one that the voice is read for, and the others have the voice and their own bytes.
+    let (mut good, mut wrong) = (true, BTreeSet::new());
+    for parts in [3, layers + 1] {
+        for bad in [0, 1] {
+            let (mut ids, mut made) = (vec![(all.admit(&mut batch, speaker)?, speaker)], BTreeMap::new());
+            while !made.contains_key(&speaker) { step(&mut batch, &mut made, &mut ids)? }
+            for i in [family[0], twelve[0], family[1], family[2]] {
+                let l = &all.lines[i];
+                ids.push((batch.admit_new_voice(&l.prompt, l.params, l.limit)?, i));
+            }
+            let mut kept = Vec::new();
+            for _ in 0..parts { step_keeping(&mut batch, &mut made, &mut ids, Duration::ZERO, &mut kept)? }
+            let spoiled = ids.iter().find(|x| x.1 == family[bad]).ok_or("the line has left")?.0;
+            good &= kept.is_empty() && batch.spoil_text(spoiled);
+            step_keeping(&mut batch, &mut made, &mut ids, Duration::from_secs(60), &mut kept)?;
+            good &= made[&family[bad]].last == Some(StepOut::Fault) && made[&family[bad]].frames.is_empty();
+            let stay: Vec<usize> = [family[0], twelve[0], family[1], family[2]].into_iter().filter(|&i| i != family[bad]).collect();
+            good &= kept.iter().map(|k| k.0).collect::<BTreeSet<_>>() == stay.iter().copied().collect();
+            good &= kept.len() == 3 && kept.iter().all(|(i, v)| v.same_bytes(&voices[*i]));
+            while !ids.is_empty() { step_keeping(&mut batch, &mut made, &mut ids, PROMPT_TIME, &mut kept)? }
+            good &= kept.len() == 3 && batch.free_slots() == MAX_LINES;
+            wrong.extend(stay.into_iter().chain([speaker]).filter(|i| !all.agrees(*i, &made[i])));
+        }
+    }
+    verdict(&format!("4. a new line whose text is not finite ends without the voice, and the lines that share it have it; wrong: {wrong:?}"), good && wrong.is_empty());
+
+    // Twelve new lines with two voices, and nobody speaks: one step reads everything.
+    let (mut ids, mut made, mut kept) = (Vec::new(), BTreeMap::new(), Vec::new());
+    for i in 0..MAX_LINES { let l = &all.lines[i]; ids.push((batch.admit_new_voice(&l.prompt, l.params, l.limit)?, i)) }
+    step_keeping(&mut batch, &mut made, &mut ids, PROMPT_TIME, &mut kept)?;
+    let at_once = made.len();
+    while !ids.is_empty() { step_keeping(&mut batch, &mut made, &mut ids, PROMPT_TIME, &mut kept)? }
+    let wrong: Vec<_> = (0..MAX_LINES).filter(|i| !all.agrees(*i, &made[i])).collect();
+    let copies = kept.iter().map(|(_, v)| Arc::as_ptr(v)).collect::<BTreeSet<_>>().len();
+    verdict(&format!("1. twelve new lines with {copies} voices speak after one step, {at_once} of them, with their own bytes; wrong: {wrong:?}"),
+        at_once == MAX_LINES && kept.len() == MAX_LINES && copies == 2 && kept.iter().all(|(i, v)| v.same_bytes(&voices[*i])) && wrong.is_empty());
+
+    // A text of one row after its voice: the state after the first frame is that of the one-line engine.
+    let l = &all.lines[0];
+    let short = Prompt { rows: l.prompt.rows[..l.prompt.reference_rows + 1].to_vec(), reference_rows: l.prompt.reference_rows };
+    let (f, alone) = batch.first_frame_alone(&short, &l.params)?;
+    let id = batch.admit_new_voice(&short, l.params, 5)?;
+    let first = batch.step(PROMPT_TIME)?;
+    let voice = batch.take_voice(id).ok_or("no voice")?;
+    let state = batch.snapshot(id)?;
+    batch.drop_line(id);
+    verdict("1. a text of one row in the pass of its voice gives the state of the one-line engine",
+        first == [(id, StepOut::VoiceRead), (id, StepOut::Frame(f))] && voice.same_state(&all.voices[l.voice]) && state.same_state(&alone));
+
+    // A line that stops being finite while its voice and text are read ends once, and gives no voice.
+    let (mut ids, mut made) = (vec![(all.admit(&mut batch, 0)?, 0)], BTreeMap::new());
+    step(&mut batch, &mut made, &mut ids)?;
+    let bad = { let l = &all.lines[4]; batch.admit_new_voice(&l.prompt, l.params, l.limit)? };
+    ids.push((whole(&mut batch, 2)?, 2));
+    ids.push((bad, 1000));
+    step_for(&mut batch, &mut made, &mut ids, Duration::ZERO)?;
+    batch.spoil(bad);
+    while !ids.is_empty() { step(&mut batch, &mut made, &mut ids)? }
+    verdict("4. a new line that is not finite in its voice and text ends once and changes no other",
+        made[&1000].last == Some(StepOut::Fault) && made[&1000].frames.is_empty() && all.agrees(0, &made[&0]) && all.agrees(2, &made[&2]) && batch.free_slots() == MAX_LINES);
+
+    // 3. Few slots, many lines: every slot is used again and again, by lines of every length.
+    let old = all.admit(&mut batch, 0)?;
+    let mut small = Drama3Batch::new(batch.into_runner(), 3)?;
+    let mut names = BTreeSet::from([format!("{old:?}")]);
+    let queue: Vec<usize> = (0..2 * MAX_LINES).map(|k| k * 7 % MAX_LINES).collect();
+    let (mut ids, mut made, mut next, mut steps) = (Vec::new(), BTreeMap::new(), 0, 0);
+    while next < queue.len() || !ids.is_empty() {
+        // One line a step at most, so that they also start apart.
+        if next < queue.len() && small.free_slots() > 0 {
+            ids.push((all.admit(&mut small, queue[next])?, next));
+            names.insert(format!("{:?}", ids.last().unwrap().0));
+            next += 1;
+        }
+        step(&mut small, &mut made, &mut ids)?;
+        steps += 1;
+    }
+    let wrong: Vec<_> = queue.iter().enumerate().filter(|(k, &i)| !all.agrees(i, &made[k])).collect();
+    verdict(&format!("3. {} lines through 3 slots in {steps} steps give the bytes of each alone; wrong (turn, line): {wrong:?}", queue.len()), wrong.is_empty());
+
+    verdict("4. a new batch gives no name of the old one again, and does not know it", names.len() == queue.len() + 1 && !small.drop_line(old));
+
+    write(Path::new(out), json!({"lines": table, "failed": failed}).to_string().as_bytes())?;
+    if failed.is_empty() { Ok(()) } else { Err(failed.join("; ")) }
+}
+
+/// `drama3-batch-bench --model-dir DIR --request LINES.json --out FILE [--codec-dir DIR]`: time of a step with
+/// 1, 2, 4, 8 and 12 lines, 64 steps each, and of a frame of the one-line engine beside them. With a codec
+/// also the whole list of lines, from text to WAV bytes. Hold the GPU alone.
+pub fn run_bench(model_dir: &str, request: &str, out: &str, max_seq: usize, codec_dir: Option<&str>, joined: bool) -> Result<(), String> {
+    clear_output(Path::new(out), &[inputs_of(model_dir, request, &read_json::<Vec<Request>>(Path::new(request))?), codec_dir.iter().map(PathBuf::from).collect()].concat())?;
+    const STEPS: usize = 64;
+    let mut runner = load(model_dir, max_seq, joined)?;
+    let mut codec = codec_dir.map(Codec::load).transpose()?;
+    let t = Instant::now();
+    let (voices, lines) = read_lines(&mut runner, model_dir, request)?;
+    let ms = |t: Instant| t.elapsed().as_secs_f64() * 1e3;
+    let median = |mut v: Vec<f64>| { v.sort_by(f64::total_cmp); v[v.len() / 2] };
+    let voices_ms = ms(t);
+    let t = Instant::now();
+    load_tokenizer(model_dir)?;
+    let tokenizer_ms = ms(t);
+    runner.resume(&voices[lines[0].0], &lines[0].1)?;
+    let mut alone = Vec::new();
+    for i in 0..STEPS {
+        let t = Instant::now();
+        let f = runner.sample(&SamplerParams::with_seed(1), i as u32, None)?.frame;
+        runner.advance(&[f])?;
+        alone.push(ms(t));
+    }
+    let alone = median(alone);
+    let t = Instant::now();
+    let mut batch = Drama3Batch::new(runner, MAX_LINES)?;
+    let open_ms = ms(t);
+    println!("one-line engine: {alone:.2} ms per frame; {} voices read in {voices_ms:.0} ms, about {tokenizer_ms:.0} of it for the tokenizer; batch opened in {open_ms:.0} ms", voices.len());
+    for together in [false, true] {
+        let distinct: Vec<&Prompt> = (0..voices.len()).map(|v| &lines.iter().find(|l| l.0 == v).unwrap().1).collect();
+        let t = Instant::now();
+        if together { batch.read_voices(&distinct)?; } else { for p in &distinct { batch.voice_alone(p)?; } }
+        println!("voices of {:?} rows, {}: {:.0} ms", distinct.iter().map(|p| p.reference_rows).collect::<Vec<_>>(), if together { "together" } else { "one after another" }, ms(t));
+    }
+    let mut by_lines = serde_json::Map::new();
+    for n in [1, 2, 4, 8, 12] {
+        let (mut seed, mut admits, mut steps) = (0, Vec::new(), Vec::new());
+        while steps.len() < STEPS {
+            // A line that ends is replaced, so that every timed step has n lines.
+            while batch.speaking().len() < n {
+                let t = Instant::now();
+                let (voice, prompt, _) = &lines[seed % lines.len()];
+                batch.admit(&voices[*voice], prompt, SamplerParams::with_seed(seed as u64), 400)?;
+                admits.push(ms(t));
+                seed += 1;
+            }
+            let t = Instant::now();
+            let made = batch.step(PROMPT_TIME)?;
+            // A step in which a line left did less work.
+            if made.len() == n && made.iter().all(|m| matches!(m.1, StepOut::Frame(_))) {
+                steps.push(ms(t));
+            }
+        }
+        batch.speaking().into_iter().for_each(|id| { batch.drop_line(id); });
+        let (step, admit) = (median(steps), median(admits));
+        println!("{n:2} lines: {step:.2} ms per step, {:.2} ms per line and frame; admit {admit:.1} ms", step / n as f64);
+        by_lines.insert(n.to_string(), json!({"step_ms": step, "admit_ms": admit}));
+    }
+    // What the lines that speak wait for while another one enters.
+    let mut pauses = Vec::new();
+    for (what, saved) in [("a saved voice", true), ("a whole prompt", false)] {
+        for (i, (voice, prompt, _)) in lines.iter().take(4).enumerate() { batch.admit(&voices[*voice], prompt, SamplerParams::with_seed(i as u64), 400)?; }
+        for _ in 0..4 { batch.step(PROMPT_TIME)?; }
+        let (voice, prompt, _) = &lines[4 % lines.len()];
+        let params = SamplerParams::with_seed(9);
+        let new = if saved { batch.admit(&voices[*voice], prompt, params, 400)? } else { batch.admit_prompt(prompt, params, 400)? };
+        let mut steps = Vec::new();
+        loop {
+            let t = Instant::now();
+            let made = batch.step(PROMPT_TIME)?;
+            steps.push((ms(t) * 10.0).round() / 10.0);
+            if made.iter().any(|m| m.0 == new) { break }
+        }
+        batch.speaking().into_iter().for_each(|id| { batch.drop_line(id); });
+        println!("a fifth line with {what} enters: {} steps to its first frame, ms: {steps:?}", steps.len());
+        pauses.push(json!({"with": what, "steps_ms": steps}));
+    }
+    // How long lines with new voices wait for their first frame, each with a clip of its own.
+    let first_code = batch.cfg().semantic_begin;
+    for speaking in [0, 4] {
+        for new in [1, 4, 6] {
+            for (i, (voice, prompt, _)) in lines.iter().take(speaking).enumerate() { batch.admit(&voices[*voice], prompt, SamplerParams::with_seed(i as u64), 400)?; }
+            if speaking > 0 { for _ in 0..4 { batch.step(PROMPT_TIME)?; } }
+            let start = Instant::now();
+            let mut waiting = Vec::new();
+            for i in 0..new {
+                let prompt = with_clip(&lines[i % lines.len()].1, first_code, |clip| { let mut c = clip.to_vec(); c.rotate_left((5 * i + 3) % clip.len()); c });
+                waiting.push(batch.admit_prompt(&prompt, SamplerParams::with_seed(i as u64), 400)?);
+            }
+            let (mut first, mut longest) = (vec![0.0; new], 0.0f64);
+            while first.contains(&0.0) {
+                let t = Instant::now();
+                for (id, _) in batch.step(PROMPT_TIME)? {
+                    if let Some(i) = waiting.iter().position(|w| *w == id).filter(|&i| first[i] == 0.0) { first[i] = ms(start).round() }
+                }
+                longest = longest.max(ms(t));
+            }
+            batch.speaking().into_iter().for_each(|id| { batch.drop_line(id); });
+            println!("{new} new voices beside {speaking} speaking lines: first frame after {first:?} ms; longest step {longest:.0} ms");
+            pauses.push(json!({"new_voices": new, "speaking": speaking, "first_frame_ms": first, "longest_step_ms": longest}));
+        }
+    }
+    let mut scenes = Vec::new();
+    if let Some(codec) = codec.as_mut() {
+        // Each prompt's own voice as sound. Its codes are known, so only the length of the clip matters here.
+        let (first, last) = (batch.cfg().semantic_begin, batch.cfg().semantic_begin + 4096);
+        let clips = lines.iter().map(|(_, p, _)| {
+            let codes: Vec<_> = p.rows[..p.reference_rows].iter().filter(|r| (first..last).contains(&r[0])).map(codes_of).collect();
+            codec.decode(&codes)
+        }).collect::<Result<Vec<_>, _>>()?;
+        codec.encode(&clips[0])?;
+        let mut made = Vec::new();
+        for way in [Way::Saved, Way::NewVoices, Way::ReadAgain, Way::Streamed, Way::Pieces] {
+            let (report, sounds) = run_scene(&mut batch, codec, &voices, &lines, &clips, way, max_seq)?;
+            scenes.push(report);
+            if way == Way::ReadAgain { made = sounds }
+        }
+        let encoder = ClipEncoder::start(codec_dir.unwrap(), &ClipMode::Exact)?;
+        for group in [1, 3, 6, 12] {
+            let (report, sounds) = run_beside(&mut batch, codec, &encoder, &lines, &clips, group, max_seq)?;
+            scenes.push(report);
+            if sounds != made {
+                return Err("with clips and sound beside the steps a line sounds different".into());
+            }
+        }
+    }
+    write(Path::new(out), json!({"one_line_engine_ms": alone, "voices_ms": voices_ms, "open_batch_ms": open_ms, "lines": by_lines, "entering": pauses, "scenes": scenes}).to_string().as_bytes())
+}
+
+/// How `run_scene` works through the lines.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Way {
+    /// Voices are read before the clock starts; a line's sound is made when it has ended.
+    Saved,
+    /// No voice is known: each distinct clip is encoded once and each distinct voice read once, in the pass of its lines.
+    NewVoices,
+    /// Every line encodes its clip and reads its whole prompt.
+    ReadAgain,
+    /// Saved voices; every step's frames become sound at once, all lines in one codec call.
+    Streamed,
+    /// Saved voices; a line's first frame becomes sound at once, later ones in every fourth step.
+    Pieces,
+}
+
+pub(crate) fn codes_of(f: &Frame) -> [u16; 10] {
+    std::array::from_fn(|c| f[c + 1] as u16)
+}
+
+/// All lines from text to WAV bytes, as many at once as there are slots.
+fn run_scene(
+    batch: &mut Drama3Batch, codec: &mut Codec, voices: &[Snapshot], lines: &[(usize, Prompt, SamplerParams)], clips: &[Vec<f32>], way: Way, max_seq: usize,
+) -> Result<(serde_json::Value, Vec<Vec<f32>>), String> {
+    let ms = |t: Instant| t.elapsed().as_secs_f64() * 1e3;
+    let mut waiting: VecDeque<_> = (0..lines.len()).collect();
+    let (mut frames, mut sounds) = (vec![Vec::new(); lines.len()], vec![Vec::<f32>::new(); lines.len()]);
+    let mut streams: Vec<_> = lines.iter().map(|_| codec.stream()).collect();
+    let (mut ids, mut bytes, mut steps, mut parts) = (Vec::new(), 0, 0, [0.0; 3]);
+    let start = Instant::now();
+    let mut read: Vec<Option<Arc<Snapshot>>> = voices.iter().map(|_| None).collect();
+    if way == Way::NewVoices {
+        let mut known: Vec<&Vec<f32>> = Vec::new();
+        for clip in clips {
+            if !known.contains(&clip) {
+                codec.encode(clip)?;
+                known.push(clip);
+            }
+        }
+        println!("  {} clips encoded in {:.0} ms", known.len(), ms(start));
+    }
+    // Frames of each line that are sound already.
+    let mut sent = vec![0; lines.len()];
+    while !waiting.is_empty() || !ids.is_empty() {
+        let t = Instant::now();
+        while batch.free_slots() > 0 {
+            let Some(i) = waiting.pop_front() else { break };
+            let (voice, prompt, params) = &lines[i];
+            let (params, limit) = (SamplerParams { seed: i as u64, ..*params }, 2048.min(max_seq - prompt.rows.len()));
+            ids.push((if way == Way::ReadAgain {
+                codec.encode(&clips[i])?;
+                batch.admit_prompt(prompt, params, limit)?
+            } else if way != Way::NewVoices {
+                batch.admit(&voices[*voice], prompt, params, limit)?
+            } else if let Some(read) = &read[*voice] {
+                batch.admit(read, prompt, params, limit)?
+            } else {
+                batch.admit_new_voice(prompt, params, limit)?
+            }, i));
+        }
+        parts[0] += ms(t);
+        let t = Instant::now();
+        let made = batch.step(PROMPT_TIME)?;
+        steps += 1;
+        parts[1] += ms(t);
+        let t = Instant::now();
+        let mut ended = Vec::new();
+        for (id, out) in made {
+            let at = ids.iter().position(|x| x.0 == id).ok_or("a step returned a line that had left")?;
+            let i = ids[at].1;
+            match out {
+                StepOut::Frame(f) => {
+                    frames[i].push(codes_of(&f));
+                }
+                StepOut::VoiceRead => read[lines[i].0] = batch.take_voice(id),
+                StepOut::End => {
+                    ids.remove(at);
+                    ended.push(i);
+                }
+                other => return Err(format!("line {i} did not end by itself: {other:?}")),
+            }
+        }
+        if matches!(way, Way::Streamed | Way::Pieces) {
+            let due = |i: usize| way == Way::Streamed || sent[i] == 0 || steps % 4 == 0 || ended.contains(&i);
+            // A call takes the same number of frames from every line.
+            let new: Vec<usize> = (0..lines.len()).map(|i| if due(i) { frames[i].len() - sent[i] } else { 0 }).collect();
+            for n in new.iter().copied().filter(|&n| n > 0).collect::<BTreeSet<_>>() {
+                let mut call: Vec<_> = streams.iter_mut().enumerate().filter(|(i, _)| new[*i] == n).map(|(i, st)| (st, &frames[i][sent[i]..])).collect();
+                let made = codec.decode_together(&mut call)?;
+                for (i, sound) in (0..lines.len()).filter(|&i| new[i] == n).zip(made) {
+                    sounds[i].extend(sound);
+                }
+            }
+            for (sent, n) in sent.iter_mut().zip(new) { *sent += n }
+        }
+        for i in ended {
+            if !matches!(way, Way::Streamed | Way::Pieces) && !frames[i].is_empty() {
+                sounds[i] = codec.decode(&frames[i])?;
+            }
+            bytes += wav_pcm16(&sounds[i], SAMPLE_RATE).len();
+        }
+        parts[2] += ms(t);
+    }
+    let (wall, made) = (ms(start) / 1e3, frames.iter().map(Vec::len).sum::<usize>());
+    let sound = (made * FRAME_SAMPLES) as f64 / SAMPLE_RATE as f64;
+    println!(
+        "scene {way:?}: {:.4} s per second of speech; {wall:.2} s for {sound:.2} s, {made} frames in {steps} steps, {:.1} lines a step, {bytes} bytes; entering {:.0} ms, steps with prompts {:.0} ms, codec {:.0} ms",
+        wall / sound, made as f64 / steps as f64, parts[0], parts[1], parts[2]
+    );
+    Ok((json!({"way": format!("{way:?}"), "wall_s": wall, "sound_s": sound, "steps": steps, "enter_ms": parts[0], "step_ms": parts[1], "codec_ms": parts[2],
+        "frames": frames.iter().map(Vec::len).collect::<Vec<_>>()}), sounds))
+}
+
+/// The work of `Way::ReadAgain` with the codec beside the steps: clips are encoded on the thread of a `ClipEncoder`,
+/// and the sound of a line that has ended is made on another. `group` lines or more enter at a time, as soon as
+/// their clips are read.
+fn run_beside(
+    batch: &mut Drama3Batch, codec: &mut Codec, encoder: &ClipEncoder, lines: &[(usize, Prompt, SamplerParams)], clips: &[Vec<f32>], group: usize, max_seq: usize,
+) -> Result<(serde_json::Value, Vec<Vec<f32>>), String> {
+    let mut frames = vec![Vec::new(); lines.len()];
+    let start = Instant::now();
+    let (sent, encoded) = std::sync::mpsc::channel();
+    for (i, clip) in clips.iter().enumerate() {
+        let sent = sent.clone();
+        encoder.encode(ClipSamples::exact(clip.clone()), move |codes| { let _ = sent.send(codes.map(|_| i)); })?;
+    }
+    drop(sent);
+    let (ended, to_decode) = std::sync::mpsc::channel::<(usize, Vec<[u16; 10]>)>();
+    let (steps, sounds, bytes) = std::thread::scope(|s| {
+        let decoder = s.spawn(move || -> Result<_, String> {
+            let (mut sounds, mut bytes) = (vec![Vec::new(); lines.len()], 0);
+            for (i, frames) in to_decode {
+                sounds[i] = codec.decode(&frames)?;
+                bytes += wav_pcm16(&sounds[i], SAMPLE_RATE).len();
+            }
+            Ok((sounds, bytes))
+        });
+        let frames = &mut frames;
+        let mut speak = move || -> Result<usize, String> {
+            let (mut ready, mut ids, mut left, mut steps) = (VecDeque::new(), Vec::new(), lines.len(), 0);
+            while left > 0 || !ids.is_empty() {
+                for i in encoded.try_iter() { ready.push_back(i?) }
+                while ids.is_empty() && ready.len() < group.min(left) {
+                    ready.push_back(encoded.recv().map_err(|_| "a clip was not encoded")??);
+                }
+                if ready.len() >= group.min(left) {
+                    while batch.free_slots() > 0 {
+                        let Some(i) = ready.pop_front() else { break };
+                        let (_, prompt, params) = &lines[i];
+                        let (params, limit) = (SamplerParams { seed: i as u64, ..*params }, 2048.min(max_seq - prompt.rows.len()));
+                        ids.push((batch.admit_prompt(prompt, params, limit)?, i));
+                        left -= 1;
+                    }
+                }
+                steps += 1;
+                for (id, out) in batch.step(PROMPT_TIME)? {
+                    let at = ids.iter().position(|x| x.0 == id).ok_or("a step returned a line that had left")?;
+                    let i = ids[at].1;
+                    match out {
+                        StepOut::Frame(f) => frames[i].push(codes_of(&f)),
+                        StepOut::End => {
+                            ids.remove(at);
+                            ended.send((i, frames[i].clone())).map_err(|_| "the decoder has ended")?;
+                        }
+                        other => return Err(format!("line {i} did not end by itself: {other:?}")),
+                    }
+                }
+            }
+            Ok(steps)
+        };
+        let steps = speak();
+        drop(speak); // and `ended` with it, so that the decoder ends
+        let (sounds, bytes) = decoder.join().map_err(|_| "the decoder panicked")??;
+        Ok::<_, String>((steps?, sounds, bytes))
+    })?;
+    let (wall, made) = (start.elapsed().as_secs_f64(), frames.iter().map(Vec::len).sum::<usize>());
+    let sound = (made * FRAME_SAMPLES) as f64 / SAMPLE_RATE as f64;
+    println!("scene ReadAgain, codec beside the steps, from {group} lines on: {:.4} s per second of speech; {wall:.2} s for {sound:.2} s, {made} frames in {steps} steps, {bytes} bytes", wall / sound);
+    Ok((json!({"way": format!("Beside({group})"), "wall_s": wall, "sound_s": sound, "steps": steps}), sounds))
+}

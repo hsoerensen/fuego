@@ -1,0 +1,189 @@
+# Drama 3 (`fuego-drama3`)
+
+An experimental native engine for the Fish Audio Drama 3 speech model: text and voice clips in, audio codes and sound out. We use it for testing and evaluation. Where comments say "the reference", they mean the implementation we compare it with: SGLang-Omni with the published weights.
+
+**Known and open:** the last frames of some takes differ from SGLang-Omni's, and the cause is not known yet; see [the last frame of a take](#the-last-frame-of-a-take). One known difference is the order of norm and rounding. A fault is repaired: for some weights cuBLASLt 13.1.1 rounds several times within one product when it writes BF16 and a part of the prompt has 16 to 96 rows. Such products are now rounded once (`src/once.rs`). Earlier takes and measurements can have this fault, if a part of their prompt had such a length. It is not shown that it causes the difference. No quality score has passed, and any statement about speed is provisional.
+
+It is opt-in. A plain `cargo build` of Fuego compiles nothing of it, and no other crate depends on it.
+
+Run it with nothing else on the GPU, no Fuego server either: separate programs cannot agree on the shared memory of a Spark. The weights alone take about 40 GB of it.
+
+`SOURCES.md` lists what the code was made from and the licenses.
+
+Maintainer: GitHub user [hsoerensen](https://github.com/hsoerensen).
+
+## Weights
+
+Weights are not included. They have their own license, the Fish Audio Community License; read it before you download or use them. The license of this repository applies to the code only. The converted codec file below stays under the Fish Audio license: whoever passes it on must include the license text and its notice.
+
+- Model directory: `config.json`, `tokenizer.json`, `model.safetensors.index.json` and the 15 safetensors files of [`fishaudio/drama-3`](https://huggingface.co/fishaudio/drama-3) at revision `9718202c34c295af2c12a665b715f2669797a2c3`.
+- Codec directory: written once from `codec.pth` of the same revision. The converter needs `torch` and `safetensors`, and gives the same bytes each time:
+
+```bash
+python3 crates/drama3/scripts/drama3_codec_to_safetensors.py codec.pth CODEC_DIR
+```
+
+The program uses local files only and never downloads any. `src/files.rs` lists name, size and SHA-256 of each. Before it loads any weights, it reads the files once and refuses a missing, cut short or changed one, and any weights file that is not in the list, with the file name, what was expected and the revision. The codec file is checked the same way. Do not change these directories while a program starts: the weights are opened again after the check. Another revision of the model needs a new list and a new comparison with the reference.
+
+`fuego-bundle`, the loader for several models, could replace this check later. For this model it would have to take:
+
+- many weight files, and tensors that are changed in memory before they go to the GPU;
+- a `tokenizer.json` of 21 MB, handed to the program as checked: a bundle holds at most 1 MiB of configuration;
+- links to the files, as the Hugging Face cache makes them: a bundle refuses links, this check follows them and hashes the content;
+- a second set of weights that is not published in this form: `codec.pth` is converted first, so its list names the hash of the result and of the source.
+
+## Build and test
+
+On a DGX Spark with CUDA, from the repository root:
+
+```bash
+cargo build --release --locked -p fuego-drama3
+cargo test --locked -p fuego-drama3
+cargo test --locked -p fuego-drama3 -- --ignored --skip clips_get_the_codes_of_sglang --skip server::   # tests that need the GPU
+cargo test --locked -p fuego-drama3 server::tests:: -- --ignored --test-threads=1   # tests that watch the clock, on a quiet machine
+```
+
+Plain `cargo test`, and so CI, leaves out the tests that need the GPU and 14 tests of the server that watch the clock and can fail on a busy machine. A change to the server needs those 14 in its proof too. A change to this crate needs the `--ignored` run in its proof. With another cuBLASLt than 13.1.1 `the_library_rounds_between_at_known_shapes_only` fails and names the version: the engine still rounds once, but prompts may get other bytes. These tests cover the sampler, the rounding of prompt products, kernels for several lines and parts of the codec; no test here checks the calculation of the model, or the codec as a whole. `clips_get_the_codes_of_sglang` needs clips and the codes SGLang-Omni made of them, which are not in this repository, so the command above leaves it out.
+
+Without CUDA, for Rust types and pure logic only:
+
+```bash
+FUEGO_SKIP_CUDA=1 RUSTFLAGS="-C link-arg=-Wl,--unresolved-symbols=ignore-all" cargo test --locked -p fuego-drama3
+```
+
+## Commands
+
+Every command takes `--model-dir DIR --request INPUT --out OUTPUT`.
+
+| Command | From | To |
+|---|---|---|
+| `drama3-encode` | voice clip (WAV), codec directory | codes for a reference |
+| `drama3` | request (JSON), model directory | codes |
+| `drama3-wav` | codes, codec directory | WAV, and `OUTPUT.json` beside it |
+
+```bash
+target/release/fuego-drama3 drama3-encode --model-dir CODEC_DIR --request voice.wav --out voice.json
+target/release/fuego-drama3 drama3 --model-dir MODEL_DIR --request request.json --out line.json
+target/release/fuego-drama3 drama3-wav --model-dir CODEC_DIR --request line.json --out line.wav
+```
+
+A request, with paths relative to its own file:
+
+```json
+{
+  "text": "<|speaker:0|> Good evening.",
+  "references": [{"text": "<|speaker:0|> The words of the clip.", "codes": "voice.json"}],
+  "seed": 7
+}
+```
+
+`codes` names a file from `drama3-encode` or `drama3`. `drama3-encode` computes in float32. SGLang-Omni computes in BF16 when it serves, so most rows of its codes for the same clip differ. Optional fields: `temperature`, `top_p`, `top_k`, `greedy`, `max_new_frames`. `earlier_takes`, written like `references`, holds lines spoken before this one, oldest first: the model hears the text and the codes of each as earlier turns of the conversation, then speaks `text`. `--max-seq` sets the context of `drama3` (default 16384).
+
+The file `drama3` writes records the request, the prompt rows the engine used, the settings and the result: frames, codes, and `finish_reason`, which is `stop` when the model chose the end token and `length` at the frame limit. It also names the version and commit of the program, the model revision its files were checked against, and the hash of every codes file it read. `made` is `redone` when `earlier_takes` holds one of exactly the same text, otherwise `alone`; the server also writes `together` and `streamed`. The model may draw a code from 1024 to 4095 for the nine codebooks that have 1024 entries. As in the reference, the model hears that code and the codec takes the last entry; the record keeps the code as it was drawn, and `limited_codes` counts such codes if there are any. The record does not identify the program file or the clips; hash those yourself to compare takes. `drama3-wav` reads such a file, or any with the ten lists under `codes`; put the plain lists of `drama3-encode` under that name to hear them. It records the hashes of the codes, the codec and the WAV. A frame limit above 2048, or one that does not fit the context, is refused. Commands that write one output remove an earlier one at that path before they load anything, so a run that fails later leaves none behind. Commands that take requests read them first, because they name other inputs, and leave everything as it is if they cannot. An output path that is also an input, a file of the model or the codec included, is refused.
+
+## The last frame of a take
+
+In the last frame of a line, this engine and SGLang-Omni can give clearly different chances for a code. We looked at lines whose last frame has main code 0, the first of its ten codes; other frames were not tested this way. In such a frame the model may draw a code above 1023 for a codebook that has 1024 entries, and the codec takes it as 1023. We compared the chance of such a code in codebook 6 (counted from 0) with an exact calculation in FP64, with the same earlier frames for both engines. These are the model's chances before temperature, top-p and top-k, not the chances after them, from which a code is drawn.
+
+**Example:** one line of 91 frames from our tests, picked because our server had refused the code drawn there. For its last frame the chance was 0.209 in FP64, 0.208 in SGLang-Omni and 0.339 in this engine.
+
+- **How often:** in 47 other last frames of this kind, this engine was more than 0.05 from FP64 in 5 and SGLang-Omni in 1. All of these are among the 22 that were chosen because the chance in SGLang-Omni lay between 0.3% and 99.7%; in the other 25 it is practically zero. So this is no rate for speech in general.
+- **With noise:** we repeated those 22 frames 16 times each, with small random changes of 0.3% inside the model. On average 3.5 of the 22 were off in this engine and 2.5 in SGLang-Omni. By the rules we had fixed before, that is undecided: it is neither shown nor ruled out that this engine is off more often. An earlier test of seven lines, three of them picked because this engine was off there, did find it off more often. Six of those seven lines are among the 22.
+- **Version:** all of this was measured with `e3a1755`, an earlier, unpublished commit. The published version was not measured. `f5e7cc4`, a later unpublished version without the repeated rounding, ran five of these lines once each: the example came out at 0.189 (exact 0.209), within our limit of 0.05, and another line was still off (0.433, exact 0.594). One run each does not show how often it happens. The cause is not known.
+- **Sound:** a frame lasts 46 ms. We know of nobody who has listened to the difference, and we have not measured the sound of these last frames separately, so it is not known whether one can hear it.
+- **Exact recalculation:** `f5e7cc4` did not pass our direct test against FP64. It differs by more than the limit set before in 166 of about 298,000 places (one row in one block of the model, over five lines). By our rules none of them is explained. The test does not show whether any of this can be heard, or whether SGLang-Omni does better.
+
+## Several lines at once
+
+The library speaks up to 12 lines at once (`Drama3Batch`); one line at a time stays the default. A step makes one frame of every line and reads the weights once for all of them. Lines may start and leave at any step, each with its own voice, settings, seed and frame limit.
+
+```rust
+let voice = runner.voice(&prompt)?;                       // read once, shared by every line of this voice
+let mut batch = Drama3Batch::new(runner, 12)?;            // 12 slots
+let id = batch.admit(&voice, &prompt, params, max_frames)?;  // refuses another prompt's voice
+for (id, out) in batch.step(PROMPT_TIME)? { /* StepOut::Frame, End, Cut, Fault or VoiceRead */ }
+```
+
+`admit_new_voice` speaks a prompt and keeps its voice for other lines; `take_voice` gives it after `StepOut::VoiceRead`. `admit_voice` reads only a voice over the next steps while others speak; `StepOut::VoiceRead` says that `snapshot` can give it. `read_voices` reads several at once, equal ones once, and all lines wait for it. `admit_prompt` starts a line whose voice is not saved; it reads the whole prompt. While other lines speak, a step reads only a part of the waiting prompts, so a new line has its first frame some steps after it entered. The argument of `step` is the time for that; a caller whose streams have enough sound in advance can give more. Lines with a saved voice do not wait for voices that are being read. `BatchError` says whether the caller, a lack of room or the engine is the reason; numbers that are not finite end only their own line, with `StepOut::Fault`. A line is meant to get the same frames as alone, byte for byte, whoever speaks beside it. `drama3-batch-check` tests that with the real weights; a change to this crate names its result in the pull request. `Codec::decode_together` turns the next frames of up to 12 lines into sound in one call. There a line's bytes are not meant to depend on its neighbors either, but they are not those of the line alone: the matrix products round by the number of rows. A change to the batch or to the one-row passes needs `drama3-batch-check` in its proof:
+
+```bash
+target/release/fuego-drama3 drama3-batch-check --model-dir MODEL_DIR --request lines.json --out report.json --max-seq 4096
+target/release/fuego-drama3 drama3-batch-bench --model-dir MODEL_DIR --codec-dir CODEC_DIR --request lines.json --out times.json --max-seq 4096
+target/release/fuego-drama3 drama3-overlap-check --model-dir MODEL_DIR --codec-dir CODEC_DIR --request lines.json --out overlap.json --max-seq 4096
+```
+
+`lines.json` is a list of `drama3` requests; the check needs at least 12, exactly two voices among them, and 2,049 to 2,560 prompt rows in the first 12 lines. With other numbers some checks fail although nothing is wrong.
+
+### Clip codes as SGLang-Omni gives them
+
+The encoder's attention over 512 rows uses 76,800 bytes of static shared memory, more than the documented 48 KB. We checked that it runs with driver 580.196.07; with a driver that refuses it, reading a clip ends with an error.
+
+The clip encoder computes in float32. A second mode rounds to BF16 as SGLang-Omni 4370faa does when it serves. It gave the same codes for 96 of 96 clips we compared, on an earlier, unpublished commit, `e3a1755`. It is off by default, and the normal build and the exact encoder need none of its parts. Its directory holds:
+
+- `libfuego_drama3_bf16.so`, from `scripts/build_bf16_encoder.sh` of the same version of this repository; the program refuses any other,
+- `cudnn/`, the libraries of cuDNN 9.24.0. They are NVIDIA's and under its license, and not part of Fuego: `pip install nvidia-cudnn-cu13==9.24.0.43` brings them in `nvidia/cudnn/lib`,
+- `folded/model.safetensors`, from `scripts/drama3_fold_bf16.py` and `codec.pth`,
+- `filters/model.safetensors`, from `scripts/drama3_bf16_filters.py`: the resampling of the usual sample rates.
+
+It needs cuBLAS 13.1.1. If a part is missing or of another version, the start fails and names it; it never takes the exact encoder instead. Clips of 8, 11.025, 12, 16, 22.05, 24, 32, 44.1, 48 and 96 kHz are accepted, others refused. `drama3-encode-as-sglang --bf16-encoder DIR` encodes a directory of clips, `drama3-encode-cost --bf16-encoder DIR` measures both encoders in turns and needs the GPU alone.
+
+## Server
+
+```bash
+target/release/fuego-drama3 serve --model-dir MODEL_DIR --codec-dir CODEC_DIR
+curl -s http://127.0.0.1:8080/v1/audio/speech -H 'Content-Type: application/json' -o line.wav \
+  -d "{\"input\": \"[calm] Good evening.\", \"references\": [{\"data\": \"$(base64 < voice.wav | tr -d '\n')\", \"text\": \"The words of the clip.\"}]}"
+```
+
+Options: `--bind` (default `127.0.0.1:8080`), `--slots` (lines that speak at once, 1 to 12, default 12), `--slots-while-streaming` (the same while one of them is a stream, default 4), `--queue` (requests that may wait, default 24), `--max-seq` (rows of one line, prompt and speech, default 4096), `--voice-minutes` (default 15, see below), `--bf16-encoder DIR` (clip codes as SGLang-Omni gives them, see above; default: the exact ones), `--prompt-products` (`per-piece`, the default, or `joined`, see below). The server has no login and no TLS; keep it on a trusted network. Bound to this machine, it answers only requests for `localhost` or a loopback address, so that no web page can reach it under a name of its own; a proxy in front must send such a `Host`.
+
+`POST /v1/audio/speech` speaks one text in one voice. The field names are those of SGLang-Omni.
+
+| Field | |
+|---|---|
+| `input` | the text. The only speaker tag is `<|speaker:0|>` |
+| `references` | up to 4 clips of the voice: `data` (WAV in base64: PCM16, PCM24 or float32, mono or stereo, at most 30 s and 12 MiB) and `text` (its words, required). Without it the model picks a voice |
+| `response_format` | `wav` (default) or `pcm`: 16 bit, little endian, mono, 44.1 kHz |
+| `stream` | with `pcm`: the sound as it is made. Needs HTTP/1.1. A player should start as long after the first sound as `x-fuego-play-after-ms` says, 250 ms |
+| `seed`, `temperature`, `top_p`, `top_k` | as in a `drama3` request. The answer names the seed in `x-fuego-seed`. Seeds go up to 2^64 - 1, so read them as integers |
+| `max_new_tokens` | the most frames, 46.4 ms each; up to 2048, the default |
+
+Any other field is refused, and so are paths and URLs. `model`, `voice`, `speed`, `repetition_penalty` and `stream_format` are accepted only with the value that changes nothing. A request may have 32 MiB, a text 64 KiB.
+
+**Experimental:** `POST /v1/experimental/drama3/scenes` speaks a scene, or one of its lines again. It may change without notice.
+
+```json
+{
+  "characters": [{"name": "Brann", "references": [{"data": "...", "text": "The words of the clip."}]}],
+  "lines": [{"character": "Brann", "input": "[whispering] Hold the gate.", "seed": 7}],
+  "return": "lines"
+}
+```
+
+- Up to 16 characters and 32 lines, and no more lines than the server has places (`--slots` and `--queue` together). Each line is made by itself with its character's clips, and lines are made together. `temperature`, `top_p`, `top_k` and `max_new_tokens` apply to all lines.
+- `return`: `file` (default) is one WAV with `pause_ms` of silence between lines (default 300, at most 10000); a line that is cut or fails fails the scene, and the message names it. `lines` is JSON, one entry per line in order: `audio` (WAV in base64), `seed` and `take`, or `error`.
+- **Redo:** send the character and the one line, with the `take` of the earlier answer as `previous_take`. The new take hears the earlier one, which keeps it close; `"fresh": true` leaves it out, for a different performance. The server keeps no takes.
+
+Errors are JSON, `{"error": {"code", "message"}}`: 400 for a bad request, 413 for one that is too large, 422 with code `cut` for a line that reached its limit before the speech ended, 503 with `Retry-After` when all places are taken, 500 for the engine. A stream that is cut or fails breaks off without the end of its body, so clients must treat an incomplete body as an error. A connection ends when its client sends nothing of a request, or takes nothing of an answer, for 30 s; a slow client that goes on is not cut off.
+
+The server keeps the 16 voices used last, found only by their exact clips and transcripts, and lists them nowhere. A saved voice starts to speak sooner, so whoever has the same clip and transcript can tell from the time that it was used lately. A voice leaves after `--voice-minutes` without use. **Experimental:** `POST /v1/experimental/drama3/voices/delete` with the same `references` removes it at once. Lines that were accepted before still speak, but do not save it again. The answer is the same whether the voice was there or not.
+
+**Streams and playback:** a player should start 0.25 s after the first sound. While a stream speaks or waits, no more than `--slots-while-streaming` lines speak, and the others wait in the queue, because more do not keep up with playback. Without streams all slots are used.
+
+New lines are made ready only in the time that every stream has in advance beyond these 0.25 s: a later start is better than a gap in a line that is playing. So a new voice may wait long beside streams, a saved one less; after 3 s no line with a saved voice overtakes it any more. `x-fuego-waited-ms` in the answer to a line says how long after the request it began, the reading of a new voice included. Clips are encoded and sound is made on threads of their own, beside the steps; clips one at a time, and beside streams only when each of them has the time to spare. A whole line that is very long lets the sound of streams go first between its parts. Beside streams, up to 4 new voices are read together, a part in each step; a line that has a place reads its text in the same pass.
+
+What clients can make the server hold beside the engine is bounded: 512 connections, 512 MiB of bodies on their way, 4 requests read at a time, and 32 MiB for each place; about 2.3 GB with the default 36 places. A place is free again when the answer is sent and the work for it has ended.
+
+With `--bf16-encoder` the server does not start if a part of that mode is missing, and a clip with a sample rate the mode does not have gets a 400. A server has one mode for as long as it runs, and saved voices are kept under the mode that made them. `clip_codes` in `/health` names it: `exact` or `sglang-omni-4370faa-bf16`.
+
+If nobody speaks and nothing is streamed, new voices whose clips are ready wait for the clips of the other requests that are already there, so that one pass reads all of them. The wait ends 0.6 s after the first of these clips at the latest, and at once when a stream comes. It makes a group of lines end sooner, but **a line that is sent together with others gets its first sound later**. One new voice alone does not wait.
+
+With `--prompt-products joined` the server multiplies the prompts of all waiting lines by a weight at once, so that new voices are read sooner. **It gives other bytes** than the default, but a line is still meant to have the same ones alone and in any company. That held for 15 of 15 prompts we tested, on an earlier, unpublished commit, `036a7e3`. It needs the algorithms that cuBLASLt 13.1.1 chooses; with any other the start fails and says which weight is affected. `prompt_products` in `engine`, in `/health` then says `joined-512`; for the default the field is missing. `drama3-batch-check` and `drama3-batch-bench` have the same option.
+
+If the engine or a thread of the codec breaks, every request that needs it gets an error and `GET /health` answers 503; start the server again. `seconds_in_step` in `/health` says how long the engine is at the same step, or the codec at the same clip or sound if that is longer. It is under a second or two while they work; if it keeps growing, one of them hangs.
+
+`previous_take` takes codes beyond their codebook too, and the log line counts them.
+
+A change to the server needs `scripts/check_server.py` against the real weights in its proof; the script says how. It compares the sound that comes back, and the codes where an answer has them: only a scene with `"return": "lines"` does. For a streamed line it compares only the sound, up to rounding; `drama3-batch-check` compares the codes of lines together with those alone.
+
+`drama3-prompt`, `drama3-parity`, `drama3-bench`, `drama3-codec-check`, `drama3-stream-check` and `drama3-encode-check` are for development; `src/commands.rs` describes their inputs.

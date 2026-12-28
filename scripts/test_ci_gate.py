@@ -385,7 +385,7 @@ class TestScript(unittest.TestCase):
         self.write("bench/test_engine_contract.py", "print('CONTRACT CHECKS: 15/15 passed')\n")
         self.write("crates/kernels/old.cu", "one\ntwo\nthree\n")
         self.write("Cargo.toml", '[workspace]\nmembers = ["crates/engine", "crates/model", "crates/h3",'
-                   ' "crates/kernels", "crates/cuda-build"]\n')
+                   ' "crates/drama3", "crates/kernels", "crates/cuda-build"]\n')
         self.write("crates/engine/Cargo.toml", '[package]\nname = "fuego"\n[dependencies]\n'
                    'model = { path = "../model" }\nkernels = { path = "../kernels" }\n')
         self.write("crates/model/Cargo.toml", '[package]\nname = "model"\n')
@@ -394,6 +394,7 @@ class TestScript(unittest.TestCase):
         self.write("crates/cuda-build/Cargo.toml", '[package]\nname = "cuda-build"\n')
         self.write("crates/h3/Cargo.toml", '[package]\nname = "fuego-h3"\n')
         self.write("crates/h3/block.cu", "block\n")
+        self.write("crates/drama3/Cargo.toml", '[package]\nname = "fuego-drama3"\n')
         self.write(".gitignore", "__pycache__/\n")
         self.git("init", "-q", "-b", "main")
         self.commit()
@@ -549,6 +550,14 @@ class TestScript(unittest.TestCase):
         result = self.scope(gate)
         self.assertEqual((result["scope"], result["required_models"], result.get("required_crate_proof")),
                          (name, models, proof))
+
+    def test_drama3_only_and_markdown(self):
+        self.change("crates/drama3/src/engine.rs")
+        self.change("docs/speech.md")
+        proof = "CONTRIBUTING.md#drama-3-isolated-crate-proof"
+        self.assert_scope("drama3-only", [], proof)
+        self.change("crates/h3/block.cu")
+        self.assert_scope("shared", BOTH)
 
     def test_h3_only_and_markdown_with_unrelated_server_build_dep(self):
         self.change("crates/h3/build.rs")
