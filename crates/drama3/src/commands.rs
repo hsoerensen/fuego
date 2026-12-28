@@ -64,24 +64,29 @@ impl Request {
 
     /// The prompt, and what its references and its earlier takes were read from.
     pub(crate) fn prompt(&self, base: &Path, cfg: &Drama3Config, tokenizer: &Tokenizer) -> Result<(Prompt, Vec<Heard>, Vec<Heard>), String> {
-        let (references, clips) = read_spoken(base, &self.references)?;
-        let (earlier_takes, takes) = read_spoken(base, &self.earlier_takes)?;
+        let [(references, clips), (earlier_takes, takes)] = self.spoken(base)?;
         let prompt = build_prompt(&self.text, &references, &earlier_takes, cfg.semantic_begin, &|s| {
             Ok(tokenizer.encode(s, true).map_err(|e| format!("tokenize: {e}"))?.get_ids().to_vec())
         })?;
         Ok((prompt, clips, takes))
     }
+
+    /// The references and the earlier takes. All their files together may have `MAX_JSON_BYTES`.
+    fn spoken(&self, base: &Path) -> Result<[(Vec<SpokenPart>, Vec<Heard>); 2], String> {
+        let mut left = MAX_JSON_BYTES;
+        Ok([read_spoken(base, &self.references, &mut left)?, read_spoken(base, &self.earlier_takes, &mut left)?])
+    }
 }
 
-fn read_spoken(base: &Path, parts: &[SpokenFile]) -> Result<(Vec<SpokenPart>, Vec<Heard>), String> {
+/// Takes the bytes it reads off `left`.
+fn read_spoken(base: &Path, parts: &[SpokenFile], left: &mut usize) -> Result<(Vec<SpokenPart>, Vec<Heard>), String> {
     let mut spoken = Vec::new();
     let mut heard = Vec::new();
-    let mut left = MAX_JSON_BYTES;
     for p in parts {
         let path = base.join(&p.codes);
         let fail = |e: String| format!("{}: {e}", path.display());
-        let bytes = read_at_most(&path, left)?;
-        left -= bytes.len();
+        let bytes = read_at_most(&path, *left)?;
+        *left -= bytes.len();
         let mut value: Value = serde_json::from_slice(&bytes).map_err(|e| fail(e.to_string()))?;
         if value.is_object() {
             value = value["codes"].take();
@@ -1195,12 +1200,18 @@ mod tests {
         assert!(read_json::<Value>(&huge).unwrap_err().contains("more than"));
         assert!(read_clip(&huge).unwrap_err().contains("more than"));
         assert!(run_wav("none", huge.to_str().unwrap(), dir.0.join("x.wav").to_str().unwrap()).unwrap_err().contains("more than"));
-        // The codes files of a request count together.
+        // The codes files of a request count together, those of its earlier takes too.
         let lists = format!("{}{}", json!(vec![vec![1]; 10]), " ".repeat(MAX_JSON_BYTES / 2));
         dir.file("half.json", &lists);
-        let half = || SpokenFile { text: "Hi.".into(), codes: "half.json".into() };
-        assert!(read_spoken(&dir.0, &[half()]).is_ok());
-        assert!(read_spoken(&dir.0, &[half(), half()]).err().unwrap().contains("more than"));
+        let spoken = |references: usize, takes: usize| {
+            let files = |n| vec![json!({"text": "Hi.", "codes": "half.json"}); n];
+            let r: Request = serde_json::from_value(json!({"text": "Hi.", "references": files(references), "earlier_takes": files(takes)})).unwrap();
+            r.spoken(&dir.0).err()
+        };
+        assert!(spoken(1, 0).is_none() && spoken(0, 1).is_none());
+        for (references, takes) in [(2, 0), (0, 2), (1, 1)] {
+            assert!(spoken(references, takes).unwrap().contains("more than"), "{references} {takes}");
+        }
         #[cfg(unix)] // has no size and no end
         assert!(read_at_most(Path::new("/dev/zero"), 100).is_err());
     }
@@ -1250,11 +1261,11 @@ mod tests {
         dir.file("line01.json", &take);
         dir.file("other.json", r#"{"frames":[]}"#);
         let part = |codes: &str| SpokenFile { text: "Hi.".into(), codes: codes.into() };
-        let (spoken, heard) = read_spoken(&dir.0, &[part("clip.json"), part("line01.json")]).unwrap();
+        let (spoken, heard) = read_spoken(&dir.0, &[part("clip.json"), part("line01.json")], &mut MAX_JSON_BYTES.clone()).unwrap();
         assert_eq!(spoken[0], spoken[1]);
         assert_eq!(spoken[1].codes, vec![vec![1, 2]; 10]);
         assert_eq!((heard[1].codes.as_deref(), &heard[1].sha256), (Some("line01.json"), &sha256(take.as_bytes())));
-        assert!(read_spoken(&dir.0, &[part("other.json")]).is_err());
+        assert!(read_spoken(&dir.0, &[part("other.json")], &mut MAX_JSON_BYTES.clone()).is_err());
     }
 
     #[test]
