@@ -140,7 +140,7 @@ Options: `--bind` (default `127.0.0.1:8080`), `--slots` (lines that speak at onc
 | Field | |
 |---|---|
 | `input` | the text. The only speaker tag is `<|speaker:0|>` |
-| `references` | up to 4 clips of the voice: `data` (WAV in base64: PCM16, PCM24 or float32, mono or stereo, at most 30 s and 12 MiB; the size in its header has to be that of the file) and `text` (its words, required). Without it the model picks a voice |
+| `references` | up to 4 clips of the voice: `data` (WAV in base64: PCM16, PCM24 or float32, mono or stereo, at most 30 s and 12 MiB) and `text` (its words, required). Without it the model picks a voice |
 | `response_format` | `wav` (default) or `pcm`: 16 bit, little endian, mono, 44.1 kHz |
 | `stream` | with `pcm`: the sound as it is made. Needs HTTP/1.1. A player should start as long after the first sound as `x-fuego-play-after-ms` says, 250 ms |
 | `seed`, `temperature`, `top_p`, `top_k` | as in a `drama3` request. The answer names the seed in `x-fuego-seed`. Seeds go up to 2^64 - 1, so read them as integers |
