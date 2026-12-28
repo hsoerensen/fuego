@@ -117,6 +117,19 @@ missing fixture tensor and a SHA-256 mismatch respectively. Record the revision,
 hardware, CUDA version, commands, results and refusal reasons in the PR without
 private captures or measurements. See [PR #40](https://github.com/swenor-consulting/fuego/pull/40) for the reference run.
 
+### Drama 3 isolated-crate proof
+
+On an exclusive DGX Spark with CUDA enabled and at the exact, clean PR head:
+
+```bash
+cargo build --locked --release -p fuego-drama3
+cargo test --locked --release -p fuego-drama3
+cargo test --locked --release -p fuego-drama3 -- --ignored --skip clips_get_the_codes_of_sglang --skip server:: --test-threads=1
+cargo test --locked --release -p fuego-drama3 server::tests:: -- --ignored --test-threads=1
+```
+
+With the published weights, `fuego-drama3 drama3-batch-check` must give every line its own bytes alone and together with others, and `crates/drama3/scripts/check_server.py` must pass against the running server. Follow the [Drama 3 README](crates/drama3/README.md) for both. Against SGLang-Omni, compare the codes that both make from the same voice clips, with `clips_get_the_codes_of_sglang` and clips of your own. A change that is meant to alter the speech codes or the sound says so, and compares both for the same lines. Name the version of SGLang-Omni and every difference. Record the revision, hardware, CUDA version, commands and results in the PR, without voice clips, spoken texts or recordings.
+
 ## Repo Rules & Standards
 
 - **Never commit secrets, credentials, personal hostnames, or private LAN/tailnet IPs.** Keep all configs and examples generic (`10.0.0.11`, `/path/to/model`, `http://127.0.0.1:18080`).
