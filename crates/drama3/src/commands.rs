@@ -8,6 +8,7 @@ use fuego_drama3::files::read_model_file;
 use fuego_drama3::record::{sha256, sound_record, Heard, Made, Take, VoiceState};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use tokenizers::Tokenizer;
@@ -92,14 +93,50 @@ pub(crate) fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T
     serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// Writes `path` whole or not at all: a new file beside it first, then renamed over it. So a link there is
+/// replaced and never followed. A device or a pipe is written directly.
 pub(crate) fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    std::fs::write(path, bytes).map_err(|e| format!("write {}: {e}", path.display()))
+    write_all(&[(path, bytes)])
+}
+
+/// `write` for files that belong together: none is put in its place before all are written.
+fn write_all(files: &[(&Path, &[u8])]) -> Result<(), String> {
+    let mut staged = Vec::new();
+    let written = files.iter().try_for_each(|&(path, bytes)| {
+        if path.metadata().is_ok_and(|m| !m.is_file() && !m.is_dir()) {
+            return std::fs::write(path, bytes).map_err(|e| format!("write {}: {e}", path.display()));
+        }
+        staged.push((stage(path, bytes)?, path));
+        Ok(())
+    });
+    let placed = written.and_then(|_| staged.iter().try_for_each(|(new, path)| std::fs::rename(new, path).map_err(|e| format!("write {}: {e}", path.display()))));
+    if placed.is_err() {
+        for (new, _) in &staged {
+            let _ = std::fs::remove_file(new); // those in their place have no such name any more
+        }
+    }
+    placed
+}
+
+/// The bytes in a new file beside `path`, for renaming.
+fn stage(path: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
+    let name = path.file_name().ok_or_else(|| format!("write {}: not a file name", path.display()))?;
+    let staged = path.with_file_name(format!(".{}.{}.part", name.to_string_lossy(), std::process::id()));
+    let _ = std::fs::remove_file(&staged);
+    let written = std::fs::File::create_new(&staged).and_then(|mut f| f.write_all(bytes));
+    written.map_err(|e| { let _ = std::fs::remove_file(&staged); format!("write {}: {e}", staged.display()) })?;
+    Ok(staged)
 }
 
 /// Removes an earlier output before the work begins, so that nobody takes it for the new one.
 pub(crate) fn clear_output(out: &Path, inputs: &[impl AsRef<Path>]) -> Result<(), String> {
-    check_output(out, inputs)?;
-    remove_output(out)
+    clear_outputs(&[out], inputs)
+}
+
+/// `clear_output` for several outputs: none is removed before all are checked.
+fn clear_outputs(outs: &[&Path], inputs: &[impl AsRef<Path>]) -> Result<(), String> {
+    outs.iter().try_for_each(|out| check_output(out, inputs))?;
+    outs.iter().try_for_each(|out| remove_output(out))
 }
 
 /// Refuses an output that is an input, by whatever name. An input that is a directory stands for every file in
@@ -402,9 +439,7 @@ fn codec_frames(books: &[Vec<u16>]) -> Result<Vec<[u16; NUM_CODEBOOKS]>, String>
 /// crates/drama3/scripts/drama3_codec_to_safetensors.py.
 pub fn run_wav(codec_dir: &str, request: &str, out: &str) -> Result<(), String> {
     let record = format!("{out}.json");
-    for path in [out, &record] {
-        clear_output(Path::new(path), &[request, codec_dir])?;
-    }
+    clear_outputs(&[Path::new(out), Path::new(&record)], &[request, codec_dir])?;
     let bytes = std::fs::read(request).map_err(|e| format!("read {request}: {e}"))?;
     let codes: CodesFile = serde_json::from_slice(&bytes).map_err(|e| format!("{request}: {e}"))?;
     let frames = codec_frames(&codes.codes).map_err(|e| format!("{request}: {e}"))?;
@@ -417,8 +452,7 @@ pub fn run_wav(codec_dir: &str, request: &str, out: &str) -> Result<(), String> 
     let wav = wav_pcm16(&samples, SAMPLE_RATE);
     let name = Path::new(request).file_name().unwrap_or_default().to_string_lossy();
     let sound = sound_record(&name, &sha256(&bytes), samples.len(), &wav);
-    write(Path::new(out), &wav)?;
-    write(Path::new(&record), sound.to_string().as_bytes())?;
+    write_all(&[(Path::new(out), &wav), (Path::new(&record), sound.to_string().as_bytes())])?;
     println!(
         "drama3-wav: load {load_s:.1} s, {} frames, {:.2} s of sound decoded in {decode_ms:.1} ms",
         frames.len(), samples.len() as f64 / SAMPLE_RATE as f64
@@ -1031,6 +1065,65 @@ mod tests {
             assert!(out.symlink_metadata().is_err(), "{target}");
         }
         assert_eq!(std::fs::read(&kept).unwrap(), b"kept");
+    }
+
+    /// The sound and its record are two files, also when one was a link to the other.
+    #[cfg(unix)]
+    #[test]
+    fn a_sound_is_not_replaced_by_its_record() {
+        let dir = Dir::new("sound");
+        let codes = dir.file("codes.json", &json!({"codes": vec![vec![1]; 10]}).to_string());
+        let (out, record) = (dir.0.join("x.wav"), dir.0.join("x.wav.json"));
+        for (link, target) in [(&record, "x.wav"), (&out, "x.wav.json")] {
+            let linked = || {
+                dir.file(target, "an earlier output");
+                std::os::unix::fs::symlink(target, link).unwrap();
+            };
+            linked();
+            assert!(run_wav("none", &codes, out.to_str().unwrap()).is_err());
+            assert!(out.symlink_metadata().is_err() && record.symlink_metadata().is_err(), "a link to {target} was left");
+            linked(); // as if it came while the sound was made
+            let wav = wav_pcm16(&[0.5; 100], SAMPLE_RATE);
+            let sound = sound_record("codes.json", "", 100, &wav);
+            write_all(&[(&out, &wav), (&record, sound.to_string().as_bytes())]).unwrap();
+            assert_eq!(std::fs::read(&out).unwrap(), wav);
+            let read: Value = read_json(&record).unwrap();
+            assert!(read == sound && read.to_string().contains(&sha256(&std::fs::read(&out).unwrap())));
+            assert!(!out.is_symlink() && !record.is_symlink());
+            for path in [&out, &record] {
+                std::fs::remove_file(path).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn an_output_is_not_removed_when_another_is_refused() {
+        let dir = Dir::new("both");
+        let take = dir.file("take.json", &json!({"codes": vec![vec![1]; 10]}).to_string());
+        let out = dir.file("take", "an earlier sound"); // its record would be take.json
+        assert!(run_wav("none", &take, &out).unwrap_err().contains("is an input"));
+        assert_eq!(std::fs::read(&out).unwrap(), b"an earlier sound");
+        // Nothing is put in its place unless both can be written.
+        assert!(write_all(&[(Path::new(&out), b"new"), (&dir.0.join("none/x"), b"new")]).is_err());
+        assert_eq!(std::fs::read(&out).unwrap(), b"an earlier sound");
+        assert_eq!(dir.0.read_dir().unwrap().count(), 2, "a staged file was left behind");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_is_replaced_and_not_followed() {
+        let dir = Dir::new("links");
+        let (kept, out) = (dir.file("kept", "kept"), dir.0.join("out"));
+        for target in [kept.as_str(), "nothing"] {
+            std::os::unix::fs::symlink(target, &out).unwrap();
+            write(&out, b"new").unwrap();
+            assert!(!out.is_symlink() && std::fs::read(&out).unwrap() == b"new", "{target}");
+            std::fs::remove_file(&out).unwrap();
+        }
+        assert_eq!(std::fs::read(&kept).unwrap(), b"kept");
+        assert!(write(&dir.0, b"new").is_err() && dir.0.is_dir());
+        write(Path::new("/dev/null"), b"new").unwrap();
+        assert_eq!(dir.0.read_dir().unwrap().count(), 1, "a staged file was left behind");
     }
 
     #[test]
