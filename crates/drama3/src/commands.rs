@@ -202,6 +202,15 @@ pub fn run_prompt(model_dir: &str, request: &str, out: &str) -> Result<(), Strin
     write(Path::new(out), json!(rows).to_string().as_bytes())
 }
 
+/// `drama3-parity` appends every reference frame to the prompt, and at least one row for the check of the row products.
+fn parity_room(prompt_rows: usize, frames: usize, max_seq: usize) -> Result<(), String> {
+    let rows = prompt_rows + frames.max(1);
+    if rows > max_seq {
+        return Err(format!("{prompt_rows} prompt rows and {frames} reference frames need a context of {rows}; --max-seq is {max_seq}"));
+    }
+    Ok(())
+}
+
 /// `drama3-parity --request DIR --out DIR`: reads prompt.json (rows) and frames.json (the
 /// reference's greedy frames), writes every intermediate result of the prefill and all
 /// teacher-forced logits, then checks snapshots and measures the frame time.
@@ -209,10 +218,11 @@ pub fn run_parity(model_dir: &str, input: &str, out: &str, max_seq: usize) -> Re
     let (input, out) = (Path::new(input), Path::new(out));
     let frames: Vec<Frame> = read_json(&input.join("frames.json"))?;
     let greedy = SamplerParams::greedy();
+    let prompt = dumped_prompt(input, Drama3Config::load(model_dir)?.eos)?;
+    parity_room(prompt.rows.len(), frames.len(), max_seq)?;
     let t = Instant::now();
     let mut runner = Drama3Runner::load(model_dir, max_seq)?;
     println!("load {:.1} s", t.elapsed().as_secs_f64());
-    let prompt = dumped_prompt(input, runner.cfg().eos)?;
 
     // The packed one-row products against the plain ones, on the real weights and state.
     runner.prefill(&prompt)?;
@@ -955,6 +965,15 @@ mod tests {
             assert!(result.unwrap_err().contains("is an input"));
         }
         assert!(Path::new(&take).exists() && Path::new(&request).exists());
+    }
+
+    #[test]
+    fn parity_needs_a_row_after_the_prompt() {
+        assert_eq!(parity_room(100, 28, 128), Ok(()));
+        assert_eq!(parity_room(100, 0, 101), Ok(()));
+        for (rows, frames, max_seq) in [(128, 0, 128), (128, 1, 128), (100, 29, 128)] {
+            assert!(parity_room(rows, frames, max_seq).unwrap_err().contains("--max-seq"), "{rows} {frames}");
+        }
     }
 
     #[test]

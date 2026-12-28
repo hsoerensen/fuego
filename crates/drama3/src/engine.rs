@@ -847,8 +847,11 @@ impl Drama3Runner {
     /// Runs every block of every layer, and every head, on the same row with the packed one-row products
     /// and with the plain ones that longer passes use. A block's own output is compared, because a few
     /// large channels of the stream would hide an error in it. Also compares every packed matrix with its
-    /// plain copy before any rounding to BF16. Leaves the current state unusable.
+    /// plain copy before any rounding to BF16. Needs room for one more row. Leaves the current state unusable.
     pub fn check_row_products(&mut self, model_dir: &str) -> Result<RowCheck, String> {
+        if self.rows.len() >= self.max_seq {
+            return Err(format!("the check needs one more row after {}; the context is {}", self.rows.len(), self.max_seq));
+        }
         let store = SafetensorsStore::open(model_dir)?;
         let last = *self.rows.last().ok_or("there is no row to continue from")?;
         upload(at(&self.d_frames, COLS * 4), &bytes_of(&last));
