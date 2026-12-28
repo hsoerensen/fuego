@@ -125,10 +125,15 @@ pub(crate) fn write_all(files: &[(&Path, &[u8])]) -> Result<(), String> {
         staged.push((stage(path, bytes)?, path));
         Ok(())
     });
-    let placed = written.and_then(|_| staged.iter().try_for_each(|(new, path)| std::fs::rename(new, path).map_err(|e| format!("write {}: {e}", path.display()))));
+    let mut in_place = 0;
+    let placed = written.and_then(|_| staged.iter().try_for_each(|(new, path)| {
+        std::fs::rename(new, path).map_err(|e| format!("write {}: {e}", path.display()))?;
+        in_place += 1;
+        Ok(())
+    }));
     if placed.is_err() {
-        for (new, _) in &staged {
-            let _ = std::fs::remove_file(new); // those in their place have no such name any more
+        for (i, (new, path)) in staged.iter().enumerate() {
+            let _ = std::fs::remove_file(if i < in_place { path } else { new.as_path() });
         }
     }
     placed
@@ -1149,6 +1154,18 @@ mod tests {
         assert!(write_all(&[(Path::new(&out), b"new"), (&dir.0.join("none/x"), b"new")]).is_err());
         assert_eq!(std::fs::read(&out).unwrap(), b"an earlier sound");
         assert_eq!(dir.0.read_dir().unwrap().count(), 2, "a staged file was left behind");
+    }
+
+    #[test]
+    fn no_sound_stays_without_its_record() {
+        let dir = Dir::new("pair");
+        let (out, record) = (dir.0.join("x.wav"), dir.0.join("x.wav.json"));
+        std::fs::create_dir(&record).unwrap(); // as if it came while the sound was made
+        assert!(write_all(&[(&out, b"sound"), (&record, b"record")]).unwrap_err().contains("x.wav.json"));
+        assert_eq!(dir.0.read_dir().unwrap().count(), 1, "a file was left behind");
+        std::fs::remove_dir(&record).unwrap();
+        write_all(&[(&out, b"sound"), (&record, b"record")]).unwrap();
+        assert!(std::fs::read(&out).unwrap() == b"sound" && std::fs::read(&record).unwrap() == b"record");
     }
 
     #[cfg(unix)]
