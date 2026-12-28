@@ -15,7 +15,7 @@ const FRAME: usize = 8;
 const EOS: i32 = 7;
 
 #[derive(Default)]
-struct Seen { encoded: usize, voices: usize, dropped: usize, most: usize, admitted: Vec<usize>, heard: Vec<usize>, refused: usize, params: Vec<SamplerParams>, earlier: Vec<Vec<i32>>, reading: usize, most_reading: usize, prompts: Vec<Duration>, most_voices: usize, clips: Vec<(Instant, Instant)>, transcripts: Vec<String>, limits: Vec<usize>, first_sounds: Vec<usize>, sounded: Vec<Codes>, hold: bool }
+struct Seen { encoded: usize, voices: usize, dropped: usize, most: usize, admitted: Vec<usize>, heard: Vec<usize>, refused: usize, params: Vec<SamplerParams>, earlier: Vec<Vec<i32>>, reading: usize, most_reading: usize, prompts: Vec<Duration>, most_voices: usize, clips: Vec<(Instant, Instant)>, transcripts: Vec<String>, limits: Vec<usize>, first_sounds: Vec<usize>, sounded: Vec<Codes>, hold: Option<usize> }
 
 struct Talker { id: u64, voice: i32, text: i32, kind: i32, limit: usize, made: usize, long: bool, odd: Option<&'static str>, reading: usize, new_voice: Option<Duration>, since: usize }
 
@@ -197,7 +197,7 @@ impl Engine for Fake {
 }
 
 /// Reads clips on a thread of its own, as the real one does, and gives an error for a clip of level 0.55. No clip is
-/// ready while `hold` is set.
+/// ready beyond the number in `hold`.
 struct FakeClips(mpsc::Sender<(ClipSamples, Box<dyn FnOnce(Result<Vec<Codes>, String>) + Send>)>);
 
 impl FakeClips {
@@ -206,7 +206,7 @@ impl FakeClips {
         std::thread::spawn(move || for (samples, done) in clips {
             let began = Instant::now();
             std::thread::sleep(time);
-            while seen.lock().unwrap().hold {
+            while { let seen = seen.lock().unwrap(); seen.hold.is_some_and(|n| seen.encoded >= n) } {
                 std::thread::sleep(Duration::from_millis(1));
             }
             {
@@ -284,7 +284,19 @@ struct Host { at: SocketAddr, seen: Arc<Mutex<Seen>>, _runtime: tokio::runtime::
 impl Host {
     /// Keeps the clips from getting ready until a test has seen what comes before, however long that takes.
     fn hold_clips(&self, hold: bool) {
-        self.seen.lock().unwrap().hold = hold;
+        let mut seen = self.seen.lock().unwrap();
+        seen.hold = hold.then_some(seen.encoded);
+    }
+
+    /// Lets one more of the clips that are held get ready, and waits for it.
+    fn let_one_clip_through(&self) {
+        let one = {
+            let mut seen = self.seen.lock().unwrap();
+            let one = seen.hold.expect("clips are held") + 1;
+            seen.hold = Some(one);
+            one
+        };
+        until("the clip is ready", || self.seen.lock().unwrap().encoded == one);
     }
 }
 
@@ -307,9 +319,9 @@ fn context(seen: &Arc<Mutex<Seen>>) -> Context {
 }
 
 /// Times that a test may change.
-struct Times { idle: Duration, keep_voices: Duration, voice: Duration, clip: Duration, sound: Duration, step: Duration }
+struct Times { idle: Duration, keep_voices: Duration, gather: Duration, voice: Duration, clip: Duration, sound: Duration, step: Duration }
 
-const USUAL: Times = Times { idle: IDLE, keep_voices: Duration::from_secs(900), voice: Duration::ZERO, clip: Duration::ZERO, sound: Duration::ZERO, step: Duration::from_millis(2) };
+const USUAL: Times = Times { idle: IDLE, keep_voices: Duration::from_secs(900), gather: gather::LONGEST, voice: Duration::ZERO, clip: Duration::ZERO, sound: Duration::ZERO, step: Duration::from_millis(2) };
 
 fn host_timed(slots: usize, queue: usize, takes: Option<Takes>, times: Times) -> Host {
     host_of(slots, queue, takes, times, |_| ())
@@ -323,7 +335,7 @@ fn host_of(slots: usize, queue: usize, takes: Option<Takes>, times: Times, chang
     let (clips, decoder) = (FakeClips::new(times.clip, seen.clone()), FakeDecoder { time: times.sound, calls: Arc::default(), seen: seen.clone() });
     let mut cx = context(&seen);
     change(&mut cx);
-    runtime.spawn(run(listener, Setup { slots, beside_streams: BESIDE_STREAMS, queue, keep_voices: times.keep_voices, takes }, cx, move |_| Ok((engine, clips, decoder))));
+    runtime.spawn(run(listener, Setup { slots, beside_streams: BESIDE_STREAMS, queue, keep_voices: times.keep_voices, gather: times.gather, takes }, cx, move |_| Ok((engine, clips, decoder))));
     Host { at, seen, _runtime: runtime }
 }
 
@@ -1663,15 +1675,15 @@ fn sent(h: &Host, body: serde_json::Value, in_all: u64) -> TcpStream {
     tcp
 }
 
-const CLIP_TIME: Duration = Duration::from_millis(150);
-
-fn host_with_clips() -> Host {
-    host_timed(12, 12, None, Times { clip: CLIP_TIME, ..USUAL })
+/// The wait for the clips of others has no end of its own here. So a line that starts while clips are held did not
+/// wait for them, however slow the machine is, and one that waits wrongly never starts.
+fn host_that_gathers() -> Host {
+    host_timed(12, 12, None, Times { gather: Duration::from_secs(24 * 60 * 60), ..USUAL })
 }
 
 #[test]
 fn new_voices_that_come_together_start_together() {
-    let h = host_with_clips();
+    let h = host_that_gathers();
     h.hold_clips(true);
     let all: Vec<_> = (0..3).map(|i| sent(&h, line("Hello.", 20 + i), i as u64 + 1)).collect();
     h.hold_clips(false);
@@ -1695,14 +1707,16 @@ fn a_clip_that_takes_too_long_goes_into_the_next_pass() {
 
 #[test]
 fn nobody_waits_for_clips_when_a_stream_comes() {
-    let h = host_with_clips();
+    let h = host_that_gathers();
+    h.hold_clips(true);
     let first = sent(&h, line("Hello.", 20), 1);
     let others = [sent(&h, line("Hello.", 21), 2), sent(&h, line("Hello.", 22), 3)];
-    until("the first clip is ready", || h.seen.lock().unwrap().encoded == 1);
-    let t = Instant::now();
+    h.let_one_clip_through();
+    assert!(starts(&h).is_empty(), "it waits for the others");
     let stream = open(h.at, "application/json", streamed("Hello.", 23).to_string().as_bytes());
     until("the first line starts", || !starts(&h).is_empty());
-    assert!(t.elapsed() < CLIP_TIME && h.seen.lock().unwrap().encoded == 1, "{:?}", t.elapsed());
+    assert_eq!(h.seen.lock().unwrap().encoded, 1, "no other clip was ready");
+    h.hold_clips(false);
     for one in std::iter::once(first).chain(others).chain([stream]) {
         assert_eq!(read(one).status, 200);
     }
@@ -1711,19 +1725,21 @@ fn nobody_waits_for_clips_when_a_stream_comes() {
 #[test]
 fn nobody_waits_for_a_clip_that_fails_or_whose_client_left() {
     for fails in [true, false] {
-        let h = host_with_clips();
+        let h = host_that_gathers();
+        h.hold_clips(true);
         let first = sent(&h, line("Hello.", 20), 1);
         let second = sent(&h, line("Hello.", if fails { 55 } else { 21 }), 2);
-        until("the first clip is ready", || h.seen.lock().unwrap().encoded == 1);
-        assert!(starts(&h).is_empty());
+        h.let_one_clip_through();
+        assert!(starts(&h).is_empty(), "it waits for the other");
         if fails {
+            h.let_one_clip_through();
             assert_eq!(read(second).status, 500);
         } else {
             drop(second);
         }
-        let t = Instant::now();
+        // The clip of the client that left is still held.
         assert_eq!(read(first).spoken(5).0, 20);
-        assert!(t.elapsed() < CLIP_TIME * 2 / 3, "{:?}", t.elapsed());
+        h.hold_clips(false);
     }
 }
 
@@ -1733,7 +1749,7 @@ fn lines_without_a_new_voice_do_not_wait_for_clips() {
     // but not each time; a server that waits is. Each try has a server of its own, because it saves the voice.
     for body in [line("Hello.", 20), json!({"input": "Hello."})] {
         let quick = (0..10).any(|_| {
-            let h = host_with_clips();
+            let h = host_timed(12, 12, None, Times { clip: Duration::from_millis(150), ..USUAL });
             assert_eq!(post(&h, line("Hello.", 20)).status, 200);
             h.hold_clips(true);
             let new = sent(&h, line("Hello.", 21), 1);

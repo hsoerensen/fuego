@@ -349,9 +349,10 @@ fn take<E: Engine>(
 
 /// Runs until no request can come any more, or until the engine cannot go on. A voice that was not used for
 /// `keep` is forgotten. At most `beside_streams` lines speak while one of them is a stream, because more do not
-/// keep up with playback.
+/// keep up with playback. `gather` is the longest wait for the clips of others.
+#[allow(clippy::too_many_arguments)]
 pub fn run<E: Engine, C: Clips>(
-    engine: E, encoder: C, decoder: impl Decoder, cx: &Context, asks: mpsc::Receiver<Ask>, load: &Load, keep: Duration, beside_streams: usize,
+    engine: E, encoder: C, decoder: impl Decoder, cx: &Context, asks: mpsc::Receiver<Ask>, load: &Load, keep: Duration, beside_streams: usize, gather: Duration,
 ) -> Result<(), String> {
     std::thread::scope(|s| {
         let (work, to_do) = mpsc::channel();
@@ -360,7 +361,7 @@ pub fn run<E: Engine, C: Clips>(
         let ended = std::thread::scope(|s| {
             let _close = Close(queue);
             s.spawn(|| queue.run(encoder, load));
-            speak(engine, queue, cx, asks, load, keep, beside_streams, work)
+            speak(engine, queue, cx, asks, load, keep, beside_streams, Gather::new(gather), work)
         });
         // Sound of complete lines is still made.
         load.stopped.store(true, Ordering::Relaxed);
@@ -370,7 +371,7 @@ pub fn run<E: Engine, C: Clips>(
 
 #[allow(clippy::too_many_arguments)]
 fn speak<E: Engine>(
-    mut engine: E, queue: &ClipQueue, cx: &Context, asks: mpsc::Receiver<Ask>, load: &Load, keep: Duration, beside_streams: usize, work: mpsc::Sender<Work>,
+    mut engine: E, queue: &ClipQueue, cx: &Context, asks: mpsc::Receiver<Ask>, load: &Load, keep: Duration, beside_streams: usize, mut gather: Gather, work: mpsc::Sender<Work>,
 ) -> Result<(), String> {
     let mut waiting: VecDeque<Waiting<E>> = VecDeque::new();
     let mut speaking: Vec<Speaking<E>> = Vec::new();
@@ -378,7 +379,6 @@ fn speak<E: Engine>(
     let mut reader = ClipReader { queue, took: Duration::from_millis(100), samples: 4 * SAMPLE_RATE as usize };
     let mut lines = 0;
     let mut idle = true;
-    let mut gather = Gather::default();
     loop {
         load.now(speaking.len(), waiting.len());
         let expires = voices.expire(keep);
