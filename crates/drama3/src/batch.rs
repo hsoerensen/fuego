@@ -301,11 +301,32 @@ impl Drama3Batch {
         })
     }
 
-    /// For the checks of this crate: the runner, whose own sequence is apart from the lines. The captured passes
-    /// hold its addresses, so it must never be exchanged for another.
+    /// What the model of these lines is. The runner itself is not given out: the captured passes hold its
+    /// addresses and the buffers have its sizes, so it must never be exchanged for another.
+    ///
+    /// ```no_run
+    /// fn end(batch: &fuego_drama3::Drama3Batch) -> i32 { batch.cfg().eos as i32 }
+    /// ```
+    /// ```compile_fail
+    /// fn runner(batch: &mut fuego_drama3::Drama3Batch) -> &mut fuego_drama3::Drama3Runner { batch.runner() }
+    /// ```
+    pub fn cfg(&self) -> &Drama3Config {
+        self.runner.cfg()
+    }
+
+    /// For the checks of this crate: a voice read by the runner, whose own sequence is apart from the lines.
     #[doc(hidden)]
-    pub fn runner(&mut self) -> &mut Drama3Runner {
-        &mut self.runner
+    pub fn voice_alone(&mut self, prompt: &Prompt) -> Result<Snapshot, String> {
+        self.runner.voice(prompt)
+    }
+
+    /// For the checks of this crate: the first frame of a line read by the runner, and the state after it.
+    #[doc(hidden)]
+    pub fn first_frame_alone(&mut self, prompt: &Prompt, params: &SamplerParams) -> Result<(Frame, Snapshot), String> {
+        self.runner.prefill(prompt)?;
+        let frame = self.runner.sample(params, 0, None)?.frame;
+        self.runner.advance(&[frame])?;
+        Ok((frame, self.runner.snapshot()?))
     }
 
     /// Ends every line and gives the runner back.

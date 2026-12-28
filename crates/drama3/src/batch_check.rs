@@ -351,7 +351,7 @@ pub fn run_check(model_dir: &str, request: &str, out: &str, max_seq: usize, join
     let at_pause = made[&1000].last == Some(StepOut::Fault) && made[&1000].frames.is_empty() && !made.contains_key(&2);
     ids.push((all.admit(&mut batch, 4)?, 4));
     let l = &all.lines[1];
-    let voice_same = batch.runner().voice(&l.prompt)?.same_state(&all.voices[l.voice]);
+    let voice_same = batch.voice_alone(&l.prompt)?.same_state(&all.voices[l.voice]);
     let mut before_voice = [false; 2];
     while !ids.is_empty() {
         step(&mut batch, &mut made, &mut ids)?;
@@ -533,7 +533,7 @@ pub fn run_check(model_dir: &str, request: &str, out: &str, max_seq: usize, join
 
     // A voice is read in a bounded number of steps beside a steady flow of texts, also with no time for prompts, and
     // the line that speaks is not to wait longer than a frame lasts, by the estimate.
-    let layers = batch.runner().cfg().linear_layers.len();
+    let layers = batch.cfg().linear_layers.len();
     // One line speaks all the time, so that there is never a step for prompts alone.
     let long_line = (0..all.lines.len()).max_by_key(|&i| all.lines[i].frames.len()).unwrap();
     for (i, time) in [(2, Duration::ZERO), (2, PROMPT_TIME), (long[0], PROMPT_TIME)] {
@@ -687,11 +687,7 @@ pub fn run_check(model_dir: &str, request: &str, out: &str, max_seq: usize, join
     // A text of one row after its voice: the state after the first frame is that of the one-line engine.
     let l = &all.lines[0];
     let short = Prompt { rows: l.prompt.rows[..l.prompt.reference_rows + 1].to_vec(), reference_rows: l.prompt.reference_rows };
-    let r = batch.runner();
-    r.prefill(&short)?;
-    let f = r.sample(&l.params, 0, None)?.frame;
-    r.advance(&[f])?;
-    let alone = r.snapshot()?;
+    let (f, alone) = batch.first_frame_alone(&short, &l.params)?;
     let id = batch.admit_new_voice(&short, l.params, 5)?;
     let first = batch.step(PROMPT_TIME)?;
     let voice = batch.take_voice(id).ok_or("no voice")?;
@@ -769,7 +765,7 @@ pub fn run_bench(model_dir: &str, request: &str, out: &str, max_seq: usize, code
     for together in [false, true] {
         let distinct: Vec<&Prompt> = (0..voices.len()).map(|v| &lines.iter().find(|l| l.0 == v).unwrap().1).collect();
         let t = Instant::now();
-        if together { batch.read_voices(&distinct)?; } else { for p in &distinct { batch.runner().voice(p)?; } }
+        if together { batch.read_voices(&distinct)?; } else { for p in &distinct { batch.voice_alone(p)?; } }
         println!("voices of {:?} rows, {}: {:.0} ms", distinct.iter().map(|p| p.reference_rows).collect::<Vec<_>>(), if together { "together" } else { "one after another" }, ms(t));
     }
     let mut by_lines = serde_json::Map::new();
@@ -816,7 +812,7 @@ pub fn run_bench(model_dir: &str, request: &str, out: &str, max_seq: usize, code
         pauses.push(json!({"with": what, "steps_ms": steps}));
     }
     // How long lines with new voices wait for their first frame, each with a clip of its own.
-    let first_code = batch.runner().cfg().semantic_begin;
+    let first_code = batch.cfg().semantic_begin;
     for speaking in [0, 4] {
         for new in [1, 4, 6] {
             for (i, (voice, prompt, _)) in lines.iter().take(speaking).enumerate() { batch.admit(&voices[*voice], prompt, SamplerParams::with_seed(i as u64), 400)?; }
@@ -843,7 +839,7 @@ pub fn run_bench(model_dir: &str, request: &str, out: &str, max_seq: usize, code
     let mut scenes = Vec::new();
     if let Some(codec) = codec.as_mut() {
         // Each prompt's own voice as sound. Its codes are known, so only the length of the clip matters here.
-        let (first, last) = (batch.runner().cfg().semantic_begin, batch.runner().cfg().semantic_begin + 4096);
+        let (first, last) = (batch.cfg().semantic_begin, batch.cfg().semantic_begin + 4096);
         let clips = lines.iter().map(|(_, p, _)| {
             let codes: Vec<_> = p.rows[..p.reference_rows].iter().filter(|r| (first..last).contains(&r[0])).map(codes_of).collect();
             codec.decode(&codes)
