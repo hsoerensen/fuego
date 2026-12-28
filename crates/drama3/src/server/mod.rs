@@ -32,7 +32,7 @@ use fuego_drama3::codec::{limited_codes, pcm16, wav_header, wav_pcm16, Clip, Cli
 use fuego_drama3::{build_prompt, SpokenPart, BatchError, Drama3Batch, Drama3Config, Drama3Runner, Frame, JoinedPrompts, LineId, Prompt, SamplerParams, Snapshot, StepOut, MAX_LINES, NUM_CODEBOOKS};
 use fuego_drama3::record::codebooks;
 use clips::Clips;
-use connection::{pieces, whole, Conn, Connections, Piece};
+use connection::{pieces, whole, Conn, Connections, Held, Piece, Place};
 use request::{Context, Cutting, Delivery, Line};
 use serde_json::json;
 use sound::{Codes, Decoder};
@@ -228,15 +228,17 @@ async fn read<T: Send + 'static>(
     }).await.map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", "the request could not be read"))?
 }
 
-/// A complete answer. `held` goes when it is sent.
-fn answer<T: Send + Unpin + 'static>(kind: &str, mut head: Vec<(&'static str, String)>, parts: Vec<Vec<u8>>, held: T) -> Response {
-    let (body, bytes) = whole(parts, held);
+/// A complete answer.
+fn answer(kind: &str, mut head: Vec<(&'static str, String)>, parts: Vec<Vec<u8>>, places: Vec<Place>) -> Response {
+    let (body, bytes) = whole(parts);
     head.push(("content-length", bytes.to_string()));
-    respond(kind, head, body)
+    respond(kind, head, body, places)
 }
 
-fn respond(kind: &str, head: Vec<(&'static str, String)>, body: Body) -> Response {
+/// `places` are free again when the answer is sent.
+fn respond(kind: &str, head: Vec<(&'static str, String)>, body: Body, places: Vec<Place>) -> Response {
     let mut response = Response::new(body);
+    response.extensions_mut().insert(Held(places));
     for (name, value) in head.into_iter().chain([("content-type", kind.to_string())]) {
         response.headers_mut().insert(name, value.parse().expect("header values here are plain ASCII"));
     }
@@ -256,8 +258,8 @@ async fn speech(State(server): State<Server>, request: Request) -> Result<Respon
         let sound = open.all().await?;
         head.push(("x-fuego-waited-ms", open.waited.as_millis().to_string()));
         return Ok(match delivery {
-            Delivery::Wav => answer("audio/wav", head, vec![wav_pcm16(&sound, SAMPLE_RATE)], open.place),
-            _ => answer("audio/pcm", head, vec![pcm16(&sound)], open.place),
+            Delivery::Wav => answer("audio/wav", head, vec![wav_pcm16(&sound, SAMPLE_RATE)], vec![open.place]),
+            _ => answer("audio/pcm", head, vec![pcm16(&sound)], vec![open.place]),
         });
     }
     // Errors before the first sound still get their own status.
@@ -265,8 +267,9 @@ async fn speech(State(server): State<Server>, request: Request) -> Result<Respon
     head.push(("x-fuego-play-after-ms", worker::RESERVE.as_millis().to_string()));
     head.push(("x-fuego-waited-ms", open.waited.as_millis().to_string()));
     let (to, body) = pieces();
+    let places = vec![open.place.clone()];
     tokio::spawn(send_sound(open, first, to));
-    Ok(respond("audio/pcm", head, body))
+    Ok(respond("audio/pcm", head, body, places))
 }
 
 /// Experimental: lines of several characters, spoken together, or one of them again.
@@ -323,7 +326,7 @@ async fn scene(State(server): State<Server>, request: Request) -> Result<Respons
                 parts.push(line.to_string().into_bytes());
             }
             parts.push(b"]}".to_vec());
-            Ok(answer("application/json", Vec::new(), parts, open.into_iter().map(|o| o.place).collect::<Vec<_>>()))
+            Ok(answer("application/json", Vec::new(), parts, open.into_iter().map(|o| o.place).collect()))
         }
     }
 }
@@ -338,7 +341,7 @@ async fn delete_voice(State(server): State<Server>, request: Request) -> Result<
 }
 
 /// Sends a stream piece by piece. Only a complete line gives `End`; without it the connection breaks off.
-/// Returning early drops `open`, which frees the slot.
+/// Returning early drops `open`, which frees the slot. The place stays with the answer (`Held`).
 async fn send_sound(mut open: Open, first: Option<Vec<f32>>, to: channel::Sender<Piece>) {
     let mut sound = first;
     while let Some(piece) = sound {

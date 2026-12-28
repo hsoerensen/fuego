@@ -38,9 +38,22 @@ const PIECE: usize = 64 << 10;
 /// A body may take this many times the idle time in all, with its end and with what is read after a refusal.
 pub const WHOLE_BODY: u32 = 20;
 
-/// Since when a connection has had no request; None while it has one.
+/// What a connection and its requests know together.
 #[derive(Clone)]
-pub struct Conn(Arc<Mutex<Option<Instant>>>);
+pub struct Conn(Arc<Mutex<Now>>);
+
+struct Now {
+    /// Since when it has had no request; None while it has one.
+    since: Option<Instant>,
+    /// Of answers that hyper has taken to their end, but may not have written yet.
+    places: Vec<Place>,
+}
+
+pub type Place = Arc<OwnedSemaphorePermit>;
+
+/// Goes with an answer: its places, which are free when the answer is written or its connection has ended.
+#[derive(Clone)]
+pub struct Held(pub Vec<Place>);
 
 impl Connected<IncomingStream<'_, Connections>> for Conn {
     fn connect_info(stream: IncomingStream<'_, Connections>) -> Self {
@@ -90,7 +103,7 @@ impl Listener for Connections {
                 Ok((tcp, from)) => {
                     // Small pieces of sound must not wait for more.
                     let _ = tcp.set_nodelay(true);
-                    let conn = Conn(Arc::new(Mutex::new(Some(Instant::now()))));
+                    let conn = Conn(Arc::new(Mutex::new(Now { since: Some(Instant::now()), places: Vec::new() })));
                     let timer = || Box::pin(sleep(self.idle));
                     return (Io { tcp, conn, idle: self.idle, to_read: timer(), to_write: timer(), stuck: None, _one: one }, from);
                 }
@@ -142,7 +155,7 @@ impl Io {
 impl AsyncRead for Io {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context, buf: &mut ReadBuf) -> Poll<io::Result<()>> {
         let me = &mut *self;
-        let since = *me.conn.0.lock().unwrap();
+        let since = me.conn.0.lock().unwrap().since;
         // For the whole head, however many pieces it comes in.
         if since.is_some_and(|t| is_late(&mut me.to_read, t + me.idle, cx)) {
             return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
@@ -167,7 +180,13 @@ impl AsyncWrite for Io {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.tcp).poll_flush(cx)
+        let flushed = Pin::new(&mut self.tcp).poll_flush(cx);
+        // hyper comes here only when it has nothing left to write itself. What it holds of an answer whose end it has
+        // not taken yet is not among these places.
+        if flushed.is_ready() {
+            self.conn.0.lock().unwrap().places.clear();
+        }
+        flushed
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> {
@@ -175,12 +194,14 @@ impl AsyncWrite for Io {
     }
 }
 
-/// A connection with a request, until its answer is sent or given up.
-struct Busy(Conn);
+/// A connection with a request, until hyper has taken its answer or given it up.
+struct Busy { conn: Conn, places: Vec<Place> }
 
 impl Drop for Busy {
     fn drop(&mut self) {
-        *self.0 .0.lock().unwrap() = Some(Instant::now());
+        let mut now = self.conn.0.lock().unwrap();
+        now.since = Some(Instant::now());
+        now.places.append(&mut self.places);
     }
 }
 
@@ -195,11 +216,14 @@ impl<S: Stream + Unpin, T: Unpin> Stream for With<S, T> {
     }
 }
 
-/// Around every request: marks its connection as in use.
+/// Around every request: marks its connection as in use, and keeps the places of its answer.
 pub async fn in_use(ConnectInfo(conn): ConnectInfo<Conn>, request: Request, next: Next) -> Response {
-    *conn.0.lock().unwrap() = None;
-    let busy = Busy(conn);
+    conn.0.lock().unwrap().since = None;
+    let mut busy = Busy { conn, places: Vec::new() };
     let mut response = next.run(request).await;
+    if let Some(Held(places)) = response.extensions_mut().remove() {
+        busy.places = places;
+    }
     // A stream does not know its length.
     if let Some(n) = response.body().size_hint().exact() {
         response.headers_mut().entry(header::CONTENT_LENGTH).or_insert(n.into());
@@ -207,10 +231,10 @@ pub async fn in_use(ConnectInfo(conn): ConnectInfo<Conn>, request: Request, next
     response.map(|body| Body::from_stream(With { from: body.into_data_stream(), _with: busy }))
 }
 
-/// The body of an answer that is complete: `parts` in pieces, and `held` until the last one is on its way.
-struct Whole<T> { parts: VecDeque<Vec<u8>>, at: usize, _held: T }
+/// The body of an answer that is complete: `parts` in pieces.
+struct Whole { parts: VecDeque<Vec<u8>>, at: usize }
 
-impl<T: Unpin> Stream for Whole<T> {
+impl Stream for Whole {
     type Item = Result<Vec<u8>, io::Error>;
 
     fn poll_next(mut self: Pin<&mut Self>, _: &mut Context) -> Poll<Option<Self::Item>> {
@@ -228,9 +252,9 @@ impl<T: Unpin> Stream for Whole<T> {
 }
 
 /// The body and its length.
-pub fn whole<T: Send + Unpin + 'static>(parts: Vec<Vec<u8>>, held: T) -> (Body, usize) {
+pub fn whole(parts: Vec<Vec<u8>>) -> (Body, usize) {
     let bytes = parts.iter().map(Vec::len).sum();
-    (Body::from_stream(Whole { parts: parts.into(), at: 0, _held: held }), bytes)
+    (Body::from_stream(Whole { parts: parts.into(), at: 0 }), bytes)
 }
 
 /// What a body made piece by piece is told.

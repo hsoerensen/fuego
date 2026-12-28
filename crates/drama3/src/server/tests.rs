@@ -1959,15 +1959,21 @@ fn a_voice_that_cannot_be_kept_ahead_waits_for_a_place() {
     until("the server ended the streams", || h.seen.lock().unwrap().dropped == BESIDE_STREAMS);
 }
 
+/// A server without its engine, and what it asks the engine.
+fn server_alone(places: usize) -> (Server, mpsc::Receiver<Ask>) {
+    let (asks, engine) = mpsc::channel();
+    let server = Server {
+        asks, places: Arc::new(Semaphore::new(places)), all_places: places, bodies: connection::room_for_bodies(), parsers: Arc::new(Semaphore::new(PARSERS)), idle: IDLE, is_local: true,
+        cx: Arc::new(context(&Arc::default())), load: Arc::default(), slots: 1, beside_streams: 1,
+    };
+    (server, engine)
+}
+
 #[test]
 fn a_deletion_keeps_its_place_until_the_engine_has_done_it() {
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
-    let (asks, engine) = mpsc::channel();
-    let places = Arc::new(Semaphore::new(2));
-    let server = Server {
-        asks, places: places.clone(), all_places: 2, bodies: connection::room_for_bodies(), parsers: Arc::new(Semaphore::new(PARSERS)), idle: IDLE, is_local: true,
-        cx: Arc::new(context(&Arc::default())), load: Arc::default(), slots: 1, beside_streams: 1,
-    };
+    let (server, engine) = server_alone(2);
+    let places = server.places.clone();
     let body = json!({"references": [reference(&clip_at(20, 0.5, 44_100))]}).to_string();
     let request = Request::builder().header("content-type", "application/json").body(Body::from(body)).unwrap();
     let handler = runtime.spawn(async move { delete_voice(State(server), request).await.is_ok() });
@@ -2050,5 +2056,122 @@ fn an_error_quotes_little_of_the_request() {
         assert!(error.status == 400 && error.message.chars().count() <= 404, "{what}: {} {}", error.status, error.message.len());
         // The longest that the JSON reader may write once, in a buffer that doubles as it grows.
         assert!(held < 2 * 6 * most.len(), "{what}: {held} bytes");
+    }
+}
+
+/// Lets everything go on that needs no time, then the time pass at once, in steps.
+async fn passes(time: Duration) {
+    tokio::time::pause();
+    for _ in 0..100 {
+        tokio::time::sleep(time / 100).await;
+    }
+    tokio::time::resume();
+}
+
+/// Samples of a line that is more than the system keeps for a connection, about 600 KB, while the rest fits whole into
+/// the buffer of hyper, 408 KiB.
+const UNREAD: usize = 400_000;
+
+/// A connection to `server_alone` whose client asks for such lines.
+struct Unread { tcp: tokio::net::TcpStream, stream: bool, places: Arc<Semaphore>, engine: mpsc::Receiver<Ask> }
+
+impl Unread {
+    async fn new(stream: bool) -> Self {
+        let (server, engine) = server_alone(1);
+        let places = server.places.clone();
+        let listener = Connections::bind("127.0.0.1:0", IDLE).await.unwrap();
+        let at = listener.address().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router(server).into_make_service_with_connect_info::<Conn>()).await });
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(64 << 10).unwrap();
+        Self { tcp: socket.connect(at).await.unwrap(), stream, places, engine }
+    }
+
+    async fn asks(&self) {
+        let body = json!({"input": "Hello.", "response_format": "pcm", "stream": self.stream}).to_string();
+        let request = format!("POST /v1/audio/speech HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        self.tcp.writable().await.unwrap();
+        assert_eq!(self.tcp.try_write(request.as_bytes()).unwrap(), request.len());
+    }
+
+    /// The engine gets a line, makes all of it and is done with it.
+    async fn is_spoken(&self) {
+        let asked = async {
+            loop {
+                match self.engine.try_recv() {
+                    Ok(Ask::Speak(job)) => return job,
+                    _ => tokio::time::sleep(Duration::from_millis(1)).await,
+                }
+            }
+        };
+        let job = tokio::time::timeout(IDLE, asked).await.expect("the line got a place");
+        assert_eq!(self.places.available_permits(), 0);
+        let made = Finished { frames: Vec::new(), ended: true, largest_batch: 1, times: Default::default() };
+        for _ in 0..10 {
+            assert!(job.reply.send(Reply::Sound(vec![0.5; UNREAD / 10])).is_ok());
+        }
+        assert!(job.reply.send(Reply::Done(Box::new(made))).is_ok());
+    }
+
+    /// Reads one whole answer, or what comes before the connection ends.
+    async fn reads(&self) -> Vec<u8> {
+        let (mut got, mut piece) = (Vec::new(), vec![0; 64 << 10]);
+        let is_whole = |got: &[u8]| match got.windows(4).position(|w| w == b"\r\n\r\n") {
+            Some(head) if !self.stream => got.len() == head + 4 + 2 * UNREAD,
+            _ => got.ends_with(b"0\r\n\r\n"),
+        };
+        while !is_whole(&got) {
+            self.tcp.readable().await.unwrap();
+            match self.tcp.try_read(&mut piece) {
+                Ok(n) if n > 0 => got.extend(&piece[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                _ => break,
+            }
+        }
+        got
+    }
+}
+
+#[tokio::test]
+async fn an_answer_keeps_its_place_until_the_connection_has_written_it() {
+    for stream in [true, false] {
+        let c = Unread::new(stream).await;
+        c.asks().await;
+        c.is_spoken().await;
+        passes(Duration::from_secs(1)).await;
+        assert_eq!(c.places.available_permits(), 0, "nothing was read, stream {stream}");
+        // The next request on the same connection comes meanwhile. The place of the first is free for it.
+        c.asks().await;
+        assert!(c.reads().await.len() > 2 * UNREAD);
+        c.is_spoken().await;
+        passes(Duration::from_secs(1)).await;
+        assert_eq!(c.places.available_permits(), 0, "the second was not read, stream {stream}");
+        assert!(c.reads().await.len() > 2 * UNREAD);
+        passes(Duration::from_secs(1)).await;
+        assert_eq!(c.places.available_permits(), 1, "all is read and the connection is open, stream {stream}");
+    }
+}
+
+#[tokio::test]
+async fn a_client_that_leaves_or_never_reads_gives_its_place_back() {
+    let second = Duration::from_secs(1);
+    for (stream, leaves) in [(true, true), (true, false), (false, true), (false, false)] {
+        let c = Unread::new(stream).await;
+        c.asks().await;
+        c.is_spoken().await;
+        passes(second).await;
+        assert_eq!(c.places.available_permits(), 0, "nothing was read, stream {stream}");
+        if leaves {
+            let places = c.places.clone();
+            drop(c);
+            passes(second).await;
+            assert_eq!(places.available_permits(), 1, "the client has left, stream {stream}");
+            continue;
+        }
+        passes(IDLE - 5 * second).await;
+        assert_eq!(c.places.available_permits(), 0, "it still has time, stream {stream}");
+        passes(5 * second).await;
+        assert_eq!(c.places.available_permits(), 1, "its time is over, stream {stream}");
+        assert!(c.reads().await.len() < 2 * UNREAD, "all of it came, so this test shows nothing");
     }
 }
