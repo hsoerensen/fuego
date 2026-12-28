@@ -497,9 +497,20 @@ impl JoinedPrompts {
     }
 }
 
+/// The model on the GPU with one sequence. Its buffers and captured passes have the size `load` gave them, so
+/// `cfg` and `max_seq` can only be read from outside:
+/// ```no_run
+/// fn rows(runner: &fuego_drama3::Drama3Runner) -> usize { runner.max_seq() + runner.cfg().vocab }
+/// ```
+/// ```compile_fail
+/// fn longer(runner: &mut fuego_drama3::Drama3Runner) { runner.max_seq += 1; }
+/// ```
+/// ```compile_fail
+/// fn wider(runner: &mut fuego_drama3::Drama3Runner) { runner.cfg.vocab += 1; }
+/// ```
 pub struct Drama3Runner {
-    pub cfg: Drama3Config,
-    pub max_seq: usize,
+    pub(crate) cfg: Drama3Config,
+    pub(crate) max_seq: usize,
     /// When set, intermediate results are appended here by name, row after row. For comparison
     /// runs only: every entry is a blocking copy.
     pub trace: Option<BTreeMap<String, Vec<u8>>>,
@@ -603,6 +614,15 @@ impl Drama3Runner {
         runner.graphs[DRAW] = capture(runner.stream, || runner.draw_frame())?;
         runner.graphs[APPEND] = capture(runner.stream, || runner.append_one())?;
         Ok(runner)
+    }
+
+    pub fn cfg(&self) -> &Drama3Config {
+        &self.cfg
+    }
+
+    /// Rows a sequence can have.
+    pub fn max_seq(&self) -> usize {
+        self.max_seq
     }
 
     pub fn rows(&self) -> &[Frame] {

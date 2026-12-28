@@ -150,7 +150,7 @@ pub fn run(model_dir: &str, request: &str, out: &str, max_seq: usize, codec_dir:
     let mut runner = Drama3Runner::load(model_dir, max_seq)?;
     let mut codec = Codec::load(codec_dir)?;
     let (voices, lines) = read_lines(&mut runner, model_dir, request)?;
-    let first = runner.cfg.semantic_begin;
+    let first = runner.cfg().semantic_begin;
     let mut clips = Vec::new();
     for v in voices.iter().take(2) {
         let codes: Vec<[u16; 10]> = v.rows().iter().filter(|r| (first..first + 4096).contains(&r[0])).map(codes_of).collect();

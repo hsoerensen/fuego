@@ -49,7 +49,7 @@ impl Lines {
             let first = runner.sample_with(&params, step, None, 0)?.frame[0];
             let f = runner.sample(&params, step, None)?.frame;
             redraws += usize::from(first != f[0]);
-            ended = f[0] == runner.cfg.eos;
+            ended = f[0] == runner.cfg().eos;
             if !ended {
                 frames.push(f);
                 runner.advance(&[f])?;
@@ -167,7 +167,7 @@ pub fn run_check(model_dir: &str, request: &str, out: &str, max_seq: usize, join
     if requests.len() < MAX_LINES || voices.len() < 2 {
         return Err(format!("needs {MAX_LINES} lines and two voices; got {} and {}", requests.len(), voices.len()));
     }
-    let (first_code, eos) = (runner.cfg.semantic_begin, runner.cfg.eos);
+    let (first_code, eos) = (runner.cfg().semantic_begin, runner.cfg().eos);
     let mut all = Lines { voices, lines: Vec::new() };
     for (i, (voice, prompt, base)) in requests.into_iter().enumerate() {
         // Own settings and, for two of them, a limit that cuts the line.
@@ -533,7 +533,7 @@ pub fn run_check(model_dir: &str, request: &str, out: &str, max_seq: usize, join
 
     // A voice is read in a bounded number of steps beside a steady flow of texts, also with no time for prompts, and
     // the line that speaks is not to wait longer than a frame lasts, by the estimate.
-    let layers = batch.runner().cfg.linear_layers.len();
+    let layers = batch.runner().cfg().linear_layers.len();
     // One line speaks all the time, so that there is never a step for prompts alone.
     let long_line = (0..all.lines.len()).max_by_key(|&i| all.lines[i].frames.len()).unwrap();
     for (i, time) in [(2, Duration::ZERO), (2, PROMPT_TIME), (long[0], PROMPT_TIME)] {
@@ -816,7 +816,7 @@ pub fn run_bench(model_dir: &str, request: &str, out: &str, max_seq: usize, code
         pauses.push(json!({"with": what, "steps_ms": steps}));
     }
     // How long lines with new voices wait for their first frame, each with a clip of its own.
-    let first_code = batch.runner().cfg.semantic_begin;
+    let first_code = batch.runner().cfg().semantic_begin;
     for speaking in [0, 4] {
         for new in [1, 4, 6] {
             for (i, (voice, prompt, _)) in lines.iter().take(speaking).enumerate() { batch.admit(&voices[*voice], prompt, SamplerParams::with_seed(i as u64), 400)?; }
@@ -843,7 +843,7 @@ pub fn run_bench(model_dir: &str, request: &str, out: &str, max_seq: usize, code
     let mut scenes = Vec::new();
     if let Some(codec) = codec.as_mut() {
         // Each prompt's own voice as sound. Its codes are known, so only the length of the clip matters here.
-        let (first, last) = (batch.runner().cfg.semantic_begin, batch.runner().cfg.semantic_begin + 4096);
+        let (first, last) = (batch.runner().cfg().semantic_begin, batch.runner().cfg().semantic_begin + 4096);
         let clips = lines.iter().map(|(_, p, _)| {
             let codes: Vec<_> = p.rows[..p.reference_rows].iter().filter(|r| (first..last).contains(&r[0])).map(codes_of).collect();
             codec.decode(&codes)

@@ -149,7 +149,7 @@ pub(crate) fn generate(runner: &mut Drama3Runner, params: &SamplerParams, limit:
     let mut frames = Vec::with_capacity(limit);
     while frames.len() < limit {
         let frame = runner.sample(params, frames.len() as u32, None)?.frame;
-        if frame[0] == runner.cfg.eos {
+        if frame[0] == runner.cfg().eos {
             return Ok((frames, true));
         }
         frames.push(frame);
@@ -212,7 +212,7 @@ pub fn run_parity(model_dir: &str, input: &str, out: &str, max_seq: usize) -> Re
     let t = Instant::now();
     let mut runner = Drama3Runner::load(model_dir, max_seq)?;
     println!("load {:.1} s", t.elapsed().as_secs_f64());
-    let prompt = dumped_prompt(input, runner.cfg.eos)?;
+    let prompt = dumped_prompt(input, runner.cfg().eos)?;
 
     // The packed one-row products against the plain ones, on the real weights and state.
     runner.prefill(&prompt)?;
@@ -295,7 +295,7 @@ pub fn run_parity(model_dir: &str, input: &str, out: &str, max_seq: usize) -> Re
         runner.restore(&in_speech)?;
         for i in half..limit {
             let f = runner.sample(&params, i as u32, None)?.frame;
-            if f[0] == runner.cfg.eos { break; }
+            if f[0] == runner.cfg().eos { break; }
             b.push(f);
             runner.advance(&[f])?;
         }
@@ -318,7 +318,7 @@ pub fn run_bench(model_dir: &str, input: &str, out: &str, max_seq: usize) -> Res
     let t = Instant::now();
     let mut runner = Drama3Runner::load(model_dir, max_seq)?;
     let load_s = t.elapsed().as_secs_f64();
-    let prompt = dumped_prompt(Path::new(input), runner.cfg.eos)?;
+    let prompt = dumped_prompt(Path::new(input), runner.cfg().eos)?;
     let params = SamplerParams::with_seed(1);
     let ms = |t: Instant| t.elapsed().as_secs_f64() * 1e3;
     let median = |mut v: Vec<f64>| { v.sort_by(f64::total_cmp); v[v.len() / 2] };
