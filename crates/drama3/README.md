@@ -39,10 +39,11 @@ On a DGX Spark with CUDA, from the repository root:
 ```bash
 cargo build --release --locked -p fuego-drama3
 cargo test --locked -p fuego-drama3
-cargo test --locked -p fuego-drama3 -- --ignored --skip clips_get_the_codes_of_sglang   # tests that need the GPU
+cargo test --locked -p fuego-drama3 -- --ignored --skip clips_get_the_codes_of_sglang --skip server::   # tests that need the GPU
+cargo test --locked -p fuego-drama3 server::tests:: -- --ignored --test-threads=1   # tests that watch the clock, on a quiet machine
 ```
 
-Plain `cargo test`, and so CI, leaves out the tests that need the GPU. A change to this crate needs the `--ignored` run in its proof. With another cuBLASLt than 13.1.1 `the_library_rounds_between_at_known_shapes_only` fails and names the version: the engine still rounds once, but prompts may get other bytes. These tests cover the sampler, the rounding of prompt products, kernels for several lines and parts of the codec; no test here checks the calculation of the model, or the codec as a whole. `clips_get_the_codes_of_sglang` needs clips and the codes SGLang-Omni made of them, which are not in this repository, so the command above leaves it out.
+Plain `cargo test`, and so CI, leaves out the tests that need the GPU and 13 tests of the server that watch the clock and can fail on a busy machine. A change to the server needs those 13 in its proof too. A change to this crate needs the `--ignored` run in its proof. With another cuBLASLt than 13.1.1 `the_library_rounds_between_at_known_shapes_only` fails and names the version: the engine still rounds once, but prompts may get other bytes. These tests cover the sampler, the rounding of prompt products, kernels for several lines and parts of the codec; no test here checks the calculation of the model, or the codec as a whole. `clips_get_the_codes_of_sglang` needs clips and the codes SGLang-Omni made of them, which are not in this repository, so the command above leaves it out.
 
 Without CUDA, for Rust types and pure logic only:
 

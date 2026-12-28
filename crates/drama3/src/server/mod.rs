@@ -43,7 +43,7 @@ use std::time::{Duration, Instant};
 use takes::Takes;
 use tokio::sync::{mpsc as channel, oneshot, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
-use worker::{Ask, Engine, Finished, Job, Load, Reply};
+use worker::{Ask, Engine, Finished, Job, Load, Reply, Waits};
 
 /// For a client that sends nothing of its request, or takes nothing of its answer.
 const IDLE: Duration = Duration::from_secs(30);
@@ -432,7 +432,7 @@ fn router(server: Server) -> Router {
         .with_state(server)
 }
 
-struct Setup { slots: usize, beside_streams: usize, queue: usize, keep_voices: Duration, gather: Duration, takes: Option<Takes> }
+struct Setup { slots: usize, beside_streams: usize, queue: usize, keep_voices: Duration, waits: Waits, takes: Option<Takes> }
 
 /// Marks the engine as stopped, however its thread ends.
 struct Alive(Arc<Load>);
@@ -459,7 +459,7 @@ async fn run<E: Engine, C: Clips, D: Decoder>(
                 Err(e) => return drop(ready.send(Err(e))),
             };
             let _ = ready.send(Ok(()));
-            if let Err(e) = worker::run(engine, clips, decoder, &cx, from, &alive.0, setup.keep_voices, setup.beside_streams, setup.gather) {
+            if let Err(e) = worker::run(engine, clips, decoder, &cx, from, &alive.0, setup.keep_voices, setup.beside_streams, setup.waits) {
                 eprintln!("serve: the engine stopped: {e}");
             }
         }
@@ -632,7 +632,7 @@ pub fn serve(args: &[String]) -> Result<(), String> {
     runtime.block_on(async {
         // Before the weights are read, so that a taken port fails at once.
         let listener = Connections::bind(&bind, IDLE).await.map_err(|e| format!("--bind {bind}: {e}"))?;
-        run(listener, Setup { slots, beside_streams, queue, keep_voices: Duration::from_secs(voice_minutes as u64 * 60), gather: gather::LONGEST, takes }, cx, move |cx| {
+        run(listener, Setup { slots, beside_streams, queue, keep_voices: Duration::from_secs(voice_minutes as u64 * 60), waits: worker::WAITS, takes }, cx, move |cx| {
             let joined = joined.then(JoinedPrompts::prepare).transpose()?;
             let mut runner = Drama3Runner::load(&model_dir, max_seq)?;
             if let Some(joined) = joined { runner.join_prompts(joined) }

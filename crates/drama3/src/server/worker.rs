@@ -2,7 +2,7 @@
 //! is made beside it, on threads of their own.
 
 use super::clips::{ClipQueue, Clips, Close};
-use super::gather::{Gather, LOOK};
+use super::gather::{Gather, LONGEST, LOOK};
 use super::request::{Context, Line, VoiceKey};
 use super::sound::{self, failed, hand, Codes, Decoder, Ending, Listener, Piece, Work};
 use super::ApiError;
@@ -34,6 +34,12 @@ const OVERTAKEN: Duration = Duration::from_secs(3);
 /// How long the engine lets the first sound of a stream be made alone, so that it does not come later because the
 /// next step runs beside it. It takes about 8 ms.
 const FIRST_SOUND: Duration = Duration::from_millis(15);
+
+/// The longest waits of the engine for other work. Tests set them, so that no result depends on the clock.
+#[derive(Clone, Copy)]
+pub struct Waits { pub gather: Duration, pub overtaken: Duration, pub first_sound: Duration }
+
+pub const WAITS: Waits = Waits { gather: LONGEST, overtaken: OVERTAKEN, first_sound: FIRST_SOUND };
 
 /// The engine, or a stand-in for tests without a GPU.
 pub trait Engine {
@@ -349,10 +355,10 @@ fn take<E: Engine>(
 
 /// Runs until no request can come any more, or until the engine cannot go on. A voice that was not used for
 /// `keep` is forgotten. At most `beside_streams` lines speak while one of them is a stream, because more do not
-/// keep up with playback. `gather` is the longest wait for the clips of others.
+/// keep up with playback.
 #[allow(clippy::too_many_arguments)]
 pub fn run<E: Engine, C: Clips>(
-    engine: E, encoder: C, decoder: impl Decoder, cx: &Context, asks: mpsc::Receiver<Ask>, load: &Load, keep: Duration, beside_streams: usize, gather: Duration,
+    engine: E, encoder: C, decoder: impl Decoder, cx: &Context, asks: mpsc::Receiver<Ask>, load: &Load, keep: Duration, beside_streams: usize, waits: Waits,
 ) -> Result<(), String> {
     std::thread::scope(|s| {
         let (work, to_do) = mpsc::channel();
@@ -361,7 +367,7 @@ pub fn run<E: Engine, C: Clips>(
         let ended = std::thread::scope(|s| {
             let _close = Close(queue);
             s.spawn(|| queue.run(encoder, load));
-            speak(engine, queue, cx, asks, load, keep, beside_streams, Gather::new(gather), work)
+            speak(engine, queue, cx, asks, load, keep, beside_streams, waits, work)
         });
         // Sound of complete lines is still made.
         load.stopped.store(true, Ordering::Relaxed);
@@ -371,7 +377,7 @@ pub fn run<E: Engine, C: Clips>(
 
 #[allow(clippy::too_many_arguments)]
 fn speak<E: Engine>(
-    mut engine: E, queue: &ClipQueue, cx: &Context, asks: mpsc::Receiver<Ask>, load: &Load, keep: Duration, beside_streams: usize, mut gather: Gather, work: mpsc::Sender<Work>,
+    mut engine: E, queue: &ClipQueue, cx: &Context, asks: mpsc::Receiver<Ask>, load: &Load, keep: Duration, beside_streams: usize, waits: Waits, work: mpsc::Sender<Work>,
 ) -> Result<(), String> {
     let mut waiting: VecDeque<Waiting<E>> = VecDeque::new();
     let mut speaking: Vec<Speaking<E>> = Vec::new();
@@ -379,6 +385,7 @@ fn speak<E: Engine>(
     let mut reader = ClipReader { queue, took: Duration::from_millis(100), samples: 4 * SAMPLE_RATE as usize };
     let mut lines = 0;
     let mut idle = true;
+    let mut gather = Gather::new(waits.gather);
     loop {
         load.now(speaking.len(), waiting.len());
         let expires = voices.expire(keep);
@@ -415,7 +422,7 @@ fn speak<E: Engine>(
         });
         // If the engine hangs in what follows, `/health` shows for how long.
         load.now(speaking.len(), waiting.len());
-        let started = start(&mut engine, cx, &mut waiting, &mut speaking, &mut voices, &mut reader, &mut gather, beside_streams);
+        let started = start(&mut engine, cx, &mut waiting, &mut speaking, &mut voices, &mut reader, &mut gather, beside_streams, waits.overtaken);
         let nothing_to_step = speaking.is_empty() && waiting.iter().all(|w| w.reading.is_none());
         // Then only a new request or the codes of a clip can change anything.
         idle = nothing_to_step && (waiting.is_empty() || waiting.iter().any(|w| w.encoding() > 0));
@@ -426,7 +433,7 @@ fn speak<E: Engine>(
             let out = engine.step(spare(&speaking).unwrap_or(Duration::MAX))?;
             take_voices(&mut engine, &mut waiting, speaking.is_empty(), &mut voices, &out)?;
             take_frames(&mut engine, &mut speaking, &mut voices, out);
-            hand_over(&engine, &mut speaking, &work)?;
+            hand_over(&engine, &mut speaking, &work, waits.first_sound)?;
             for at in (0..speaking.len()).rev() {
                 if speaking[at].end.is_some() {
                     finish(&mut engine, speaking.swap_remove(at), &work)?;
@@ -453,9 +460,10 @@ fn speak<E: Engine>(
 /// Gives free slots to waiting lines, oldest first. A new line starts at the next step rather than waiting for
 /// others, and lines whose voice is saved do not wait for one that has to be read. An error means that the engine
 /// is broken.
+#[allow(clippy::too_many_arguments)]
 fn start<E: Engine>(
     engine: &mut E, cx: &Context, waiting: &mut VecDeque<Waiting<E>>, speaking: &mut Vec<Speaking<E>>, voices: &mut Voices<E::Voice>,
-    reader: &mut ClipReader, gather: &mut Gather, beside_streams: usize,
+    reader: &mut ClipReader, gather: &mut Gather, beside_streams: usize, overtaken: Duration,
 ) -> Result<(), String> {
     let room = |engine: &E, waiting: &VecDeque<Waiting<E>>, speaking: &[Speaking<E>]| {
         engine.free_slots().min(if has_streams(waiting, speaking) { beside_streams.saturating_sub(speaking.len()) } else { usize::MAX })
@@ -468,7 +476,7 @@ fn start<E: Engine>(
         let w = &mut waiting[at];
         if w.state.is_none() {
             let Some(saved) = voices.get(&w.job.line.voice).filter(|_| !held) else {
-                held |= w.job.sent.elapsed() > OVERTAKEN;
+                held |= w.job.sent.elapsed() > overtaken;
                 at += 1;
                 continue;
             };
@@ -691,7 +699,7 @@ fn take_frames<E: Engine>(engine: &mut E, speaking: &mut [Speaking<E>], voices: 
 }
 
 /// Hands over the frames that streaming lines are due. For a first sound the engine waits a little.
-fn hand_over<E: Engine>(engine: &E, speaking: &mut [Speaking<E>], work: &mpsc::Sender<Work>) -> Result<(), String> {
+fn hand_over<E: Engine>(engine: &E, speaking: &mut [Speaking<E>], work: &mpsc::Sender<Work>, first_sound: Duration) -> Result<(), String> {
     let (mut pieces, mut first) = (Vec::new(), false);
     for s in speaking.iter_mut().filter(|s| s.job.stream && !matches!(s.end, Some(End::Failed(_)))) {
         let new = s.codes.len() - s.sounded;
@@ -712,7 +720,7 @@ fn hand_over<E: Engine>(engine: &E, speaking: &mut [Speaking<E>], work: &mpsc::S
     hand(work, Work::Pieces { pieces, done: first.then_some(done) })?;
     if first {
         // Nothing is ever sent: it ends when the sound was made.
-        let _: Result<(), _> = is_done.recv_timeout(FIRST_SOUND);
+        let _: Result<(), _> = is_done.recv_timeout(first_sound);
     }
     Ok(())
 }
@@ -728,4 +736,19 @@ fn finish<E: Engine>(engine: &mut E, s: Speaking<E>, work: &mpsc::Sender<Work>) 
         }), (!s.job.stream).then_some(s.codes)),
     };
     hand(work, Work::End { line: s.line, to: s.to, how })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_use_keeps_a_voice_from_expiring() {
+        let long_ago = Instant::now() - Duration::from_secs(120);
+        let voice = |key| Voice { key: [key; 32], references: Arc::default(), state: (), used: long_ago };
+        let mut voices = Voices(VecDeque::from([voice(1), voice(2)]));
+        assert!(voices.get(&[2; 32]).is_some());
+        voices.expire(Duration::from_secs(60));
+        assert!(voices.has(&[2; 32]) && !voices.has(&[1; 32]), "only the one that was used stays");
+    }
 }

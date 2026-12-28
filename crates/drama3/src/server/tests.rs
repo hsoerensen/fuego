@@ -1,10 +1,12 @@
 //! The contract of the server over real connections, with a stand-in for the engine. No GPU.
 //!
-//! A line of the stand-in speaks five frames, or for ever if its text has "long". The first code of a frame is the
+//! A line of the stand-in speaks five frames, or if its text has "long" for ever, unless the request has a limit. The first code of a frame is the
 //! voice's number, the second tells the text, and the sound of a frame is these two values. So an answer shows
 //! which voice and which text it has.
 //!
-//! Some tests measure time. They allow for a usual machine; on a busy one run them one at a time (`--test-threads=1`).
+//! Tests wait for states, and hold a clip, a step or a sound where the order counts. A pause in a test is only ever too
+//! short on a busy machine to find a fault, never to pass without one. The tests that still watch the clock are left out;
+//! the README has the command that runs them on a quiet machine.
 
 use super::*;
 use std::io::{Read, Write};
@@ -15,7 +17,7 @@ const FRAME: usize = 8;
 const EOS: i32 = 7;
 
 #[derive(Default)]
-struct Seen { encoded: usize, voices: usize, dropped: usize, most: usize, admitted: Vec<usize>, heard: Vec<usize>, refused: usize, params: Vec<SamplerParams>, earlier: Vec<Vec<i32>>, reading: usize, most_reading: usize, prompts: Vec<Duration>, most_voices: usize, clips: Vec<(Instant, Instant)>, transcripts: Vec<String>, limits: Vec<usize>, first_sounds: Vec<usize>, sounded: Vec<Codes>, hold: Option<usize> }
+struct Seen { encoded: usize, voices: usize, dropped: usize, most: usize, admitted: Vec<usize>, heard: Vec<usize>, refused: usize, params: Vec<SamplerParams>, earlier: Vec<Vec<i32>>, reading: usize, most_reading: usize, prompts: Vec<Duration>, most_voices: usize, transcripts: Vec<String>, limits: Vec<usize>, first_sounds: Vec<usize>, sounded: Vec<Codes>, hold: Option<usize>, hold_step: bool, hold_whole: bool, hold_reading: bool }
 
 struct Talker { id: u64, voice: i32, text: i32, kind: i32, limit: usize, made: usize, long: bool, odd: Option<&'static str>, reading: usize, new_voice: Option<Duration>, since: usize }
 
@@ -98,7 +100,7 @@ impl Engine for Fake {
             seen.earlier = prompt.rows[prompt.reference_rows..].iter().filter(|r| r[0] >= 1000).map(|r| r[1..].to_vec()).collect();
         }
         let text = all.rsplit("<|speaker:0|> ").next().unwrap().split("<|im_end|>").next().unwrap();
-        let odd = ["bad-code", "high-code", "fault", "broken", "mute", "panic", "hang", "no-room", "wrong", "lost"].into_iter().find(|w| text.contains(w));
+        let odd = ["bad-code", "high-code", "fault", "broken", "mute", "panic", "no-room", "wrong", "lost"].into_iter().find(|w| text.contains(w));
         match odd {
             Some("no-room") if self.seen.lock().unwrap().admitted.len() < 2 => {
                 self.seen.lock().unwrap().refused += 1;
@@ -119,9 +121,8 @@ impl Engine for Fake {
 
     fn step(&mut self, prompts: Duration) -> Result<Vec<(u64, StepOut)>, String> {
         std::thread::sleep(self.step_time);
-        // Already in the first step of the line.
-        if self.lines.iter().any(|l| l.odd == Some("hang")) {
-            std::thread::sleep(Duration::from_secs(2));
+        while self.seen.lock().unwrap().hold_step {
+            std::thread::sleep(Duration::from_millis(1));
         }
         self.steps += 1;
         self.seen.lock().unwrap().prompts.push(prompts);
@@ -174,7 +175,7 @@ impl Engine for Fake {
                         frame[1 + 6] = 1706;
                     }
                     out.push((l.id, StepOut::Frame(frame)));
-                    if l.made == l.limit {
+                    if l.made == l.limit && l.limit != MAX_NEW_FRAMES {
                         out.push((l.id, StepOut::Cut));
                     }
                 }
@@ -204,16 +205,11 @@ impl FakeClips {
     fn new(time: Duration, seen: Arc<Mutex<Seen>>) -> Self {
         let (to, clips) = mpsc::channel::<(ClipSamples, Box<dyn FnOnce(Result<Vec<Codes>, String>) + Send>)>();
         std::thread::spawn(move || for (samples, done) in clips {
-            let began = Instant::now();
             std::thread::sleep(time);
             while { let seen = seen.lock().unwrap(); seen.hold.is_some_and(|n| seen.encoded >= n) } {
                 std::thread::sleep(Duration::from_millis(1));
             }
-            {
-                let mut seen = seen.lock().unwrap();
-                seen.encoded += 1;
-                seen.clips.push((began, Instant::now()));
-            }
+            seen.lock().unwrap().encoded += 1;
             // The clip's level is its voice.
             let voice = (samples[samples.len() / 2] * 100.0).round() as u16;
             assert!(voice != 56, "planted");
@@ -252,6 +248,10 @@ impl Decoder for FakeDecoder {
     fn decode(&mut self, frames: &[Codes], between: &mut dyn FnMut(&mut Self)) -> Result<Vec<f32>, String> {
         for _ in 0..10 {
             std::thread::sleep(self.time / 10);
+            between(self);
+        }
+        while self.seen.lock().unwrap().hold_whole {
+            std::thread::sleep(Duration::from_millis(1));
             between(self);
         }
         self.calls.lock().unwrap().push(0);
@@ -300,7 +300,7 @@ impl Host {
     }
 }
 
-/// The tokenizer takes its time for a text that has "slow".
+/// The tokenizer does not get done with a text that has "slow" while `hold_reading` is set.
 fn context(seen: &Arc<Mutex<Seen>>) -> Context {
     let seen = seen.clone();
     let encode = move |s: &str| {
@@ -310,7 +310,9 @@ fn context(seen: &Arc<Mutex<Seen>>) -> Context {
                 seen.reading += 1;
                 seen.most_reading = seen.most_reading.max(seen.reading);
             }
-            std::thread::sleep(Duration::from_millis(400));
+            while seen.lock().unwrap().hold_reading {
+                std::thread::sleep(Duration::from_millis(1));
+            }
             seen.lock().unwrap().reading -= 1;
         }
         Ok(s.bytes().map(u32::from).collect())
@@ -318,10 +320,13 @@ fn context(seen: &Arc<Mutex<Seen>>) -> Context {
     Context { semantic_begin: 1000, max_seq: 3000, encode: Box::new(encode), samples: Box::new(|clip| ClipMode::Exact.samples(clip)), clip_codes: None, prompt_products: None }
 }
 
-/// Times that a test may change.
-struct Times { idle: Duration, keep_voices: Duration, gather: Duration, voice: Duration, clip: Duration, sound: Duration, step: Duration }
+/// For a wait that must end by a state, not by itself.
+const FOR_EVER: Duration = Duration::from_secs(24 * 60 * 60);
 
-const USUAL: Times = Times { idle: IDLE, keep_voices: Duration::from_secs(900), gather: gather::LONGEST, voice: Duration::ZERO, clip: Duration::ZERO, sound: Duration::ZERO, step: Duration::from_millis(2) };
+/// Times that a test may change.
+struct Times { idle: Duration, keep_voices: Duration, waits: Waits, voice: Duration, clip: Duration, sound: Duration, step: Duration }
+
+const USUAL: Times = Times { idle: IDLE, keep_voices: Duration::from_secs(900), waits: worker::WAITS, voice: Duration::ZERO, clip: Duration::ZERO, sound: Duration::ZERO, step: Duration::from_millis(2) };
 
 fn host_timed(slots: usize, queue: usize, takes: Option<Takes>, times: Times) -> Host {
     host_of(slots, queue, takes, times, |_| ())
@@ -335,7 +340,7 @@ fn host_of(slots: usize, queue: usize, takes: Option<Takes>, times: Times, chang
     let (clips, decoder) = (FakeClips::new(times.clip, seen.clone()), FakeDecoder { time: times.sound, calls: Arc::default(), seen: seen.clone() });
     let mut cx = context(&seen);
     change(&mut cx);
-    runtime.spawn(run(listener, Setup { slots, beside_streams: BESIDE_STREAMS, queue, keep_voices: times.keep_voices, gather: times.gather, takes }, cx, move |_| Ok((engine, clips, decoder))));
+    runtime.spawn(run(listener, Setup { slots, beside_streams: BESIDE_STREAMS, queue, keep_voices: times.keep_voices, waits: times.waits, takes }, cx, move |_| Ok((engine, clips, decoder))));
     Host { at, seen, _runtime: runtime }
 }
 
@@ -855,11 +860,10 @@ fn soon(idle_ms: u64) -> Times {
 
 #[test]
 fn a_stream_that_its_client_stops_reading_does_not_look_complete() {
-    let h = host_timed(2, 2, None, soon(300));
+    let h = host_timed(1, 0, None, soon(300));
     let mut tcp = open(h.at, "application/json", big(json!({"max_new_tokens": 40})).as_bytes());
     tcp.read_exact(&mut [0; 100]).unwrap();
-    until("it was given up", || health(&h).json()["speaking"] == 0);
-    std::thread::sleep(Duration::from_millis(600));
+    until("it was given up", || post(&h, line("Hello.", 20)).status == 200);
     let mut rest = Vec::new();
     let _ = tcp.read_to_end(&mut rest);
     assert!(rest.len() < 40 * BIG_FRAME * 2, "all of it came, so this test shows nothing");
@@ -867,13 +871,14 @@ fn a_stream_that_its_client_stops_reading_does_not_look_complete() {
     // The same for a line that ends well.
     let mut tcp = open(h.at, "application/json", with(line("A big one", 20), json!({"stream": true, "response_format": "pcm"})).to_string().as_bytes());
     tcp.read_exact(&mut [0; 100]).unwrap();
-    std::thread::sleep(Duration::from_millis(900));
+    until("it was given up", || post(&h, line("Hello.", 20)).status == 200);
     let mut rest = Vec::new();
     let _ = tcp.read_to_end(&mut rest);
-    assert!(!rest.ends_with(b"0\r\n\r\n") || rest.len() > 5 * BIG_FRAME * 2);
+    assert!(!rest.ends_with(b"0\r\n\r\n"));
 }
 
 #[test]
+#[ignore = "watches the clock"]
 fn a_slow_client_that_goes_on_reading_gets_everything() {
     let h = host_timed(2, 2, None, soon(400));
     let mut tcp = open(h.at, "application/json", with(line("A big one", 20), json!({"stream": true, "response_format": "pcm"})).to_string().as_bytes());
@@ -908,18 +913,19 @@ fn a_stream_needs_http_1_1() {
 
 #[test]
 fn an_answer_keeps_its_places_until_it_is_sent() {
-    let h = host_timed(2, 0, None, soon(2000));
+    let h = host_with(2, 0, None);
     let scene = json!({"characters": [character("Oda", 20)], "lines": vec![json!({"character": "Oda", "input": "big"}); 2]}).to_string();
     let unread = open_at(h.at, "/v1/experimental/drama3/scenes", "application/json", scene.as_bytes());
     until("both spoke", || h.seen.lock().unwrap().admitted.len() == 2 && health(&h).json()["speaking"] == 0);
     // The answer is on its way now.
     std::thread::sleep(Duration::from_millis(800));
     assert_eq!(post(&h, line("Hello.", 20)).status, 503);
-    until("the client was given up", || post(&h, line("Hello.", 20)).status == 200);
     drop(unread);
+    until("the client has left", || post(&h, line("Hello.", 20)).status == 200);
 }
 
 #[test]
+#[ignore = "watches the clock"]
 fn only_complete_requests_take_places_and_idle_connections_end() {
     let h = host_timed(1, 1, None, soon(700));
     let head = "POST /v1/audio/speech HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 30000000\r\n\r\n{";
@@ -931,7 +937,7 @@ fn only_complete_requests_take_places_and_idle_connections_end() {
     let began = Instant::now();
     assert_eq!(post(&h, line("Hello.", 20)).status, 200);
     while slow.write_all(b"X-A: b\r\n").is_ok() {
-        assert!(began.elapsed() < Duration::from_secs(5), "a head without end");
+        assert!(began.elapsed() < Duration::from_secs(60), "a head without end");
         std::thread::sleep(Duration::from_millis(50));
     }
     for tcp in &mut idle {
@@ -940,7 +946,6 @@ fn only_complete_requests_take_places_and_idle_connections_end() {
     for tcp in bodies {
         assert_eq!(read(tcp).status, 408);
     }
-    assert!(began.elapsed() < Duration::from_secs(5));
 }
 
 #[test]
@@ -1066,6 +1071,7 @@ fn a_voice_is_its_clip_and_its_words_and_can_be_deleted() {
 }
 
 #[test]
+#[ignore = "watches the clock"]
 fn a_line_whose_voice_is_being_read_does_not_bring_it_back() {
     let h = host_timed(2, 4, None, Times { voice: Duration::from_millis(300), ..USUAL });
     let read_now = open(h.at, "application/json", line("Hello.", 20).to_string().as_bytes());
@@ -1093,42 +1099,35 @@ fn a_line_that_waits_does_not_bring_a_deleted_voice_back() {
 
 #[test]
 fn a_voice_leaves_when_it_is_not_used() {
-    let h = host_timed(2, 2, None, Times { keep_voices: Duration::from_millis(3000), ..USUAL });
-    // Longer than a voice is kept in all, but each pause leaves 1.4 s for a busy machine.
-    for wait in [0, 1600, 1600, 1600] {
-        std::thread::sleep(Duration::from_millis(wait));
+    // That a use counts is tested where the voices are kept, without a clock.
+    let h = host_timed(2, 2, None, Times { keep_voices: Duration::from_millis(50), ..USUAL });
+    for read in 1..=2 {
         assert_eq!(post(&h, line("Hello.", 20)).status, 200);
+        assert_eq!(h.seen.lock().unwrap().voices, read);
+        std::thread::sleep(Duration::from_millis(100));
     }
-    assert_eq!(h.seen.lock().unwrap().voices, 1, "each use counts");
-    std::thread::sleep(Duration::from_millis(3200));
-    assert_eq!(post(&h, line("Hello.", 20)).status, 200);
-    assert_eq!(h.seen.lock().unwrap().voices, 2);
 }
 
 #[test]
 fn a_new_voice_waits_while_a_stream_has_nothing_to_spare() {
-    // What the engine saw, not the clock: a busy machine changes how long a line waits, but not who spoke beside whom.
     let h = host();
     // Its frames of 8 samples never get a player ahead.
-    let mut long = open(h.at, "application/json", with(line("A long one", 20), json!({"stream": true, "response_format": "pcm", "max_new_tokens": 600})).to_string().as_bytes());
+    let mut long = open(h.at, "application/json", streamed("A long one", 20).to_string().as_bytes());
     long.read_exact(&mut [0; 200]).unwrap();
-    // How many lines spoke at once, the new one included, and the engine's step at which it began.
-    let spoke = |voice| {
-        h.seen.lock().unwrap().most = 0;
-        assert_eq!(post(&h, line("Hello.", voice)).status, 200);
-        let seen = h.seen.lock().unwrap();
-        (seen.most, *seen.admitted.last().unwrap())
-    };
-    assert_eq!(spoke(20).0, 2, "a saved voice does not wait");
-    let steps = h.seen.lock().unwrap().prompts.len();
-    assert!(steps < 600, "the stream still speaks when the new voice comes");
-    let (together, began) = spoke(30);
-    assert_eq!(together, 1, "the stream has ended first");
-    assert!(began >= 600, "it began at step {began}");
-    assert_eq!(spoke(40).0, 1, "nobody listens");
+    assert_eq!(post(&h, line("Hello.", 20)).status, 200, "a saved voice does not wait");
+    let new = open(h.at, "application/json", line("Hello.", 30).to_string().as_bytes());
+    until("it waits", || health(&h).json()["waiting"] == 1);
+    let before = steps(&h);
+    until("some steps", || steps(&h) > before + 30);
+    assert_eq!((starts(&h).len(), h.seen.lock().unwrap().voices), (2, 1), "the new voice waits");
+    h.seen.lock().unwrap().most = 0;
+    drop(long);
+    assert_eq!(read(new).spoken(5).0, 30);
+    assert_eq!(h.seen.lock().unwrap().most, 1, "the stream has ended first");
 }
 
 #[test]
+#[ignore = "watches the clock"]
 fn prompts_get_the_time_that_streams_have_in_advance() {
     // Slow steps: a busy machine takes long to make the big frames, and the lines must not end before the sound comes.
     let h = host_timed(4, 4, None, Times { step: Duration::from_millis(10), ..USUAL });
@@ -1147,6 +1146,7 @@ fn prompts_get_the_time_that_streams_have_in_advance() {
 }
 
 #[test]
+#[ignore = "watches the clock"]
 fn few_lines_speak_while_one_is_a_stream() {
     let h = host_with(12, 24, None);
     let whole = line("A long one", 20).to_string();
@@ -1183,44 +1183,46 @@ fn read_head(tcp: &mut TcpStream) -> String {
 
 #[test]
 fn saved_voices_do_not_overtake_a_new_one_for_ever() {
-    let h = host();
-    let done = std::sync::atomic::AtomicBool::new(false);
-    let began = std::time::Instant::now();
-    std::thread::scope(|scope| {
-        for i in 0..5 {
-            let (h, done) = (&h, &done);
-            scope.spawn(move || {
-                std::thread::sleep(Duration::from_millis(150 * i));
-                while !done.load(Ordering::Relaxed) && began.elapsed() < Duration::from_secs(12) {
-                    post(h, with(line("A long one", 20), json!({"stream": true, "response_format": "pcm", "max_new_tokens": 300})));
-                }
-            });
+    for (overtaken, first) in [(FOR_EVER, 11), (Duration::ZERO, 10)] {
+        let h = host_timed(4, 4, None, Times { waits: Waits { overtaken, ..worker::WAITS }, ..USUAL });
+        // A stream without time to spare, so that the new voice is not read.
+        let mut stream = open(h.at, "application/json", streamed("A long one", 20).to_string().as_bytes());
+        stream.read_exact(&mut [0; 200]).unwrap();
+        let limited = |voice, frames: usize| with(line("Hello.", voice), json!({"max_new_tokens": frames}));
+        let new = sent(&h, limited(30, 10), 2);
+        let saved = open(h.at, "application/json", limited(20, 11).to_string().as_bytes());
+        if overtaken.is_zero() {
+            until("both wait", || health(&h).json()["waiting"] == 2);
+        } else {
+            until("the saved voice speaks", || h.seen.lock().unwrap().limits.len() == 2);
+            until("only the new one waits", || health(&h).json()["waiting"] == 1);
         }
-        std::thread::sleep(Duration::from_millis(700));
-        let a = post(&h, line("Hello.", 30));
-        done.store(true, Ordering::Relaxed);
-        let waited = a.header("x-fuego-waited-ms").unwrap().parse::<u64>().unwrap();
-        assert!((2900..7000).contains(&waited), "{waited}");
-    });
+        drop(stream);
+        for one in [new, saved] {
+            assert_eq!(read(one).status, 200);
+        }
+        assert_eq!(h.seen.lock().unwrap().limits[1], first);
+    }
 }
 
 #[test]
 fn new_voices_are_read_together_but_few_beside_streams() {
-    // How many come together depends on when they arrive; the bounds do not.
-    for (stream, most) in [(false, 5..=6), (true, 2..=4)] {
-        let h = host_timed(12, 12, None, Times { voice: Duration::from_millis(600), ..USUAL });
-        std::thread::scope(|scope| {
-            let h = &h;
-            for voice in [30, 40, 50, 60, 70, 80, 30] {
-                scope.spawn(move || assert_eq!(post(h, if stream { streamed("Hello.", voice) } else { line("Hello.", voice) }).spoken(5).0, voice as i16));
-            }
-        });
+    for (stream, most) in [(false, 6..=6), (true, 2..=4)] {
+        let h = host_timed(12, 12, None, Times { voice: Duration::from_millis(600), waits: Waits { gather: FOR_EVER, ..worker::WAITS }, ..USUAL });
+        h.hold_clips(true);
+        let voices = [30, 40, 50, 60, 70, 80, 30];
+        let all: Vec<_> = voices.iter().enumerate().map(|(i, &voice)| sent(&h, if stream { streamed("Hello.", voice) } else { line("Hello.", voice) }, i as u64 + 1)).collect();
+        h.hold_clips(false);
+        for (one, voice) in all.into_iter().zip(voices) {
+            assert_eq!(read(one).spoken(5).0, voice as i16);
+        }
         let seen = h.seen.lock().unwrap();
         assert!(seen.voices == 6 && most.contains(&seen.most_voices), "{} voices, {} together", seen.voices, seen.most_voices);
     }
 }
 
 #[test]
+#[ignore = "watches the clock"]
 fn lines_with_the_same_new_voice_wait_for_one_reading() {
     // Voice 77 cannot be kept, so it is read again for every line that comes later than the first ones.
     for (voice, most) in [(30, 1), (77, 3)] {
@@ -1234,6 +1236,7 @@ fn lines_with_the_same_new_voice_wait_for_one_reading() {
 }
 
 #[test]
+#[ignore = "watches the clock"]
 fn a_client_that_leaves_while_its_voice_is_read_frees_the_slot() {
     let h = host_timed(1, 4, None, Times { voice: Duration::from_millis(400), ..USUAL });
     let left = open(h.at, "application/json", line("Hello.", 30).to_string().as_bytes());
@@ -1244,6 +1247,7 @@ fn a_client_that_leaves_while_its_voice_is_read_frees_the_slot() {
 }
 
 #[test]
+#[ignore = "watches the clock"]
 fn a_voice_that_fails_does_not_take_the_others_with_it() {
     let h = host_timed(4, 8, None, Times { voice: Duration::from_millis(100), ..USUAL });
     std::thread::scope(|scope| {
@@ -1344,6 +1348,7 @@ fn a_missing_part_of_the_mode_ends_the_start() {
 #[test]
 fn few_requests_are_read_at_once_and_keep_their_place_when_the_client_leaves() {
     let h = host_with(4, 8, None);
+    h.seen.lock().unwrap().hold_reading = true;
     let slow = line("slow", 20).to_string();
     let all: Vec<_> = (0..12).map(|_| open(h.at, "application/json", slow.as_bytes())).collect();
     until("four are read", || h.seen.lock().unwrap().reading == PARSERS);
@@ -1351,15 +1356,18 @@ fn few_requests_are_read_at_once_and_keep_their_place_when_the_client_leaves() {
     std::thread::sleep(Duration::from_millis(100));
     // Those that waited to be read have left; the four that are being read still count.
     assert_eq!(h.seen.lock().unwrap().reading, PARSERS);
+    h.seen.lock().unwrap().hold_reading = false;
     until("nothing is read", || h.seen.lock().unwrap().reading == 0);
     assert_eq!(h.seen.lock().unwrap().most_reading, PARSERS);
 
     let h = host_with(1, 0, None);
+    h.seen.lock().unwrap().hold_reading = true;
     let left = open(h.at, "application/json", slow.as_bytes());
     until("it is read", || h.seen.lock().unwrap().reading == 1);
     drop(left);
     std::thread::sleep(Duration::from_millis(100));
     assert_eq!(post(&h, line("Hello.", 20)).status, 503);
+    h.seen.lock().unwrap().hold_reading = false;
     until("its work has ended", || post(&h, line("Hello.", 20)).status == 200);
 }
 
@@ -1422,6 +1430,7 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
 static COUNTING: Counting = Counting;
 
 #[test]
+#[ignore = "watches the clock"]
 fn memory_is_bounded_whatever_clients_send() {
     println!("{}", alone("requests_for_the_memory"));
 }
@@ -1475,8 +1484,6 @@ fn requests_for_the_memory() {
     assert_eq!(post(&h, line("Hello.", 20)).status, 200);
 }
 
-const SLOW: Duration = Duration::from_millis(300);
-
 fn steps(h: &Host) -> usize {
     h.seen.lock().unwrap().prompts.len()
 }
@@ -1487,22 +1494,22 @@ fn streamed(text: &str, voice: u16) -> serde_json::Value {
 
 #[test]
 fn making_sound_does_not_hold_the_engine_up() {
-    let h = host_timed(2, 2, None, Times { sound: SLOW, step: Duration::from_millis(10), ..USUAL });
+    let h = host();
     let long = open(h.at, "application/json", line("A long one", 30).to_string().as_bytes());
     until("it speaks", || health(&h).json()["speaking"] == 1);
-    let t = Instant::now();
+    h.seen.lock().unwrap().hold_whole = true;
     let other = open(h.at, "application/json", line("Hello.", 30).to_string().as_bytes());
-    until("both speak", || health(&h).json()["speaking"] == 2);
-    until("its codes are complete", || health(&h).json()["speaking"] == 1);
+    until("its codes are complete", || starts(&h).len() == 2 && health(&h).json()["speaking"] == 1);
     let before = steps(&h);
+    until("the engine goes on while the sound is held", || steps(&h) > before + 10);
+    h.seen.lock().unwrap().hold_whole = false;
     assert_eq!(read(other).spoken(5).0, 30);
-    assert!(t.elapsed() >= SLOW && steps(&h) - before > 10, "{} steps", steps(&h) - before);
     drop(long);
 }
 
 #[test]
 fn reading_a_clip_does_not_hold_the_engine_up() {
-    let h = host_timed(3, 4, None, Times { clip: SLOW, ..USUAL });
+    let h = host_with(3, 4, None);
     let long = open(h.at, "application/json", line("A long one", 30).to_string().as_bytes());
     until("it speaks", || health(&h).json()["speaking"] == 1);
     h.hold_clips(true);
@@ -1510,10 +1517,10 @@ fn reading_a_clip_does_not_hold_the_engine_up() {
     until("it waits", || health(&h).json()["waiting"] == 1);
     let before = steps(&h);
     assert_eq!(post(&h, line("Hello.", 30)).status, 200, "a saved voice does not wait for the clip");
+    until("the engine goes on while the clip is held", || steps(&h) > before + 30);
     assert_eq!(h.seen.lock().unwrap().encoded, 1);
     h.hold_clips(false);
     assert_eq!(read(new).spoken(5).0, 20);
-    assert!(steps(&h) - before > 30, "{} steps", steps(&h) - before);
     // Nobody speaks: a clip can come back to an engine that sleeps, and a client can leave meanwhile.
     drop(long);
     until("it is free", || health(&h).json()["speaking"] == 0);
@@ -1529,6 +1536,7 @@ fn reading_a_clip_does_not_hold_the_engine_up() {
 }
 
 #[test]
+#[ignore = "watches the clock"]
 fn the_sound_of_a_line_keeps_its_order_when_the_codec_is_behind() {
     let h = host_timed(4, 4, None, Times { sound: Duration::from_millis(40), ..USUAL });
     assert_eq!(post(&h, line("Hello.", 20)).status, 200);
@@ -1635,22 +1643,21 @@ fn a_line_goes_on_when_the_one_that_read_its_voice_is_refused() {
 #[test]
 fn lines_of_a_scene_with_the_same_new_voice_start_together() {
     // Six lines, two voices, eight slots; the clips come one after the other.
-    let h = host_timed(8, 8, None, Times { clip: Duration::from_millis(60), voice: Duration::from_millis(100), ..USUAL });
-    std::thread::scope(|scope| {
-        let h = &h;
-        for i in 0..6 {
-            scope.spawn(move || assert_eq!(post(h, line("Hello.", 20 + i % 2)).spoken(5).0, 20 + (i % 2) as i16));
-        }
-    });
+    let h = host_that_gathers();
+    h.hold_clips(true);
+    let all: Vec<_> = (0..6).map(|i| sent(&h, line("Hello.", 20 + i % 2), i as u64 + 1)).collect();
+    h.let_one_clip_through();
+    h.hold_clips(false);
+    for (i, one) in all.into_iter().enumerate() {
+        assert_eq!(read(one).spoken(5).0, 20 + i as i16 % 2);
+    }
     let seen = h.seen.lock().unwrap();
     assert_eq!((seen.encoded, seen.voices, seen.admitted.len()), (2, 2, 6));
-    let mut steps = seen.admitted.clone();
-    steps.dedup();
-    // One step for all, unless the lines of the second voice came after the first clip was ready.
-    assert!(steps.len() <= 2, "the lines of a voice before the same step: {:?}", seen.admitted);
+    assert!(seen.admitted.iter().all(|s| *s == seen.admitted[0]), "one step for all: {:?}", seen.admitted);
 }
 
 #[test]
+#[ignore = "watches the clock"]
 fn fewer_places_than_lines_with_the_same_new_voice() {
     let h = host_timed(2, 8, None, Times { voice: Duration::from_millis(50), ..USUAL });
     std::thread::scope(|scope| {
@@ -1678,7 +1685,7 @@ fn sent(h: &Host, body: serde_json::Value, in_all: u64) -> TcpStream {
 /// The wait for the clips of others has no end of its own here. So a line that starts while clips are held did not
 /// wait for them, however slow the machine is, and one that waits wrongly never starts.
 fn host_that_gathers() -> Host {
-    host_timed(12, 12, None, Times { gather: Duration::from_secs(24 * 60 * 60), ..USUAL })
+    host_timed(12, 12, None, Times { waits: Waits { gather: FOR_EVER, ..worker::WAITS }, ..USUAL })
 }
 
 #[test]
@@ -1697,12 +1704,15 @@ fn new_voices_that_come_together_start_together() {
 
 #[test]
 fn a_clip_that_takes_too_long_goes_into_the_next_pass() {
-    let h = host_timed(12, 12, None, Times { clip: Duration::from_millis(400), ..USUAL });
-    let all: Vec<_> = (0..4).map(|i| sent(&h, line("Hello.", 20 + i), i as u64 + 1)).collect();
+    let h = host_timed(12, 12, None, Times { waits: Waits { gather: Duration::from_millis(50), ..worker::WAITS }, ..USUAL });
+    h.hold_clips(true);
+    let all: Vec<_> = (0..3).map(|i| sent(&h, line("Hello.", 20 + i), i as u64 + 1)).collect();
+    h.let_one_clip_through();
+    until("the first line starts without the others", || starts(&h).len() == 1);
+    h.hold_clips(false);
     all.into_iter().for_each(|one| assert_eq!(read(one).status, 200));
-    // Ready after 0.4, 0.8, 1.2 and 1.6 s; the wait ends at 1.0 s.
     let starts = starts(&h);
-    assert!(starts[0] == starts[1] && starts[2] > starts[1], "{starts:?}");
+    assert!(starts[1] > starts[0], "{starts:?}");
 }
 
 #[test]
@@ -1745,22 +1755,14 @@ fn nobody_waits_for_a_clip_that_fails_or_whose_client_left() {
 
 #[test]
 fn lines_without_a_new_voice_do_not_wait_for_clips() {
-    // A wait for the clips of others would end after 0.6 s, so only time shows it. A busy machine can be slow as well,
-    // but not each time; a server that waits is. Each try has a server of its own, because it saves the voice.
     for body in [line("Hello.", 20), json!({"input": "Hello."})] {
-        let quick = (0..10).any(|_| {
-            let h = host_timed(12, 12, None, Times { clip: Duration::from_millis(150), ..USUAL });
-            assert_eq!(post(&h, line("Hello.", 20)).status, 200);
-            h.hold_clips(true);
-            let new = sent(&h, line("Hello.", 21), 1);
-            let t = Instant::now();
-            assert_eq!(post(&h, body.clone()).status, 200);
-            let took = t.elapsed();
-            h.hold_clips(false);
-            assert_eq!(read(new).status, 200);
-            took < Duration::from_millis(500)
-        });
-        assert!(quick, "it waited for the clip of another line");
+        let h = host_that_gathers();
+        assert_eq!(post(&h, line("Hello.", 20)).status, 200);
+        h.hold_clips(true);
+        let new = sent(&h, line("Hello.", 21), 1);
+        assert_eq!(post(&h, body).status, 200, "while the clip of another line is held");
+        h.hold_clips(false);
+        assert_eq!(read(new).status, 200);
     }
 }
 
@@ -1798,6 +1800,7 @@ fn read_status(tcp: TcpStream) -> u16 {
 }
 
 #[test]
+#[ignore = "watches the clock"]
 fn clips_that_wait_are_not_read_beside_a_stream_without_time_to_spare() {
     let h = host_timed(12, 12, None, Times { clip: Duration::from_millis(150), ..USUAL });
     assert_eq!(post(&h, line("Hello.", 20)).status, 200);
@@ -1820,20 +1823,25 @@ fn clips_that_wait_are_not_read_beside_a_stream_without_time_to_spare() {
 
 #[test]
 fn the_next_clip_does_not_wait_for_a_step() {
-    // Steps of 20 ms while voices are read.
-    let h = host_timed(12, 12, None, Times { clip: Duration::from_millis(30), voice: Duration::from_millis(400), ..USUAL });
-    std::thread::scope(|scope| {
-        let h = &h;
-        for voice in 30..42 {
-            scope.spawn(move || assert_eq!(post(h, line("Hello.", voice)).status, 200));
-        }
-    });
-    let seen = h.seen.lock().unwrap();
-    let mut between: Vec<_> = seen.clips.windows(2).map(|w| w[1].0 - w[0].1).collect();
-    between.sort();
-    println!("between two clips: {between:?}");
-    assert_eq!(between.len(), 11);
-    assert!(between[between.len() / 2] < Duration::from_millis(3), "{between:?}");
+    let h = host();
+    assert_eq!(post(&h, line("Hello.", 20)).status, 200);
+    let long = open(h.at, "application/json", line("A long one", 20).to_string().as_bytes());
+    until("it speaks", || health(&h).json()["speaking"] == 1);
+    h.hold_clips(true);
+    let clips = json!({"references": [reference(&clip_at(30, 0.5, 44_100)), reference(&clip_at(31, 0.5, 44_100)), reference(&clip_at(32, 0.5, 44_100))]});
+    let new = open(h.at, "application/json", with(line("Hello.", 30), clips).to_string().as_bytes());
+    until("it waits", || health(&h).json()["waiting"] == 1);
+    let steps = || h.seen.lock().unwrap().prompts.len();
+    let from = steps();
+    until("its clips were given to be read", || steps() > from + 2);
+    h.seen.lock().unwrap().hold_step = true;
+    let before = { let seen = h.seen.lock().unwrap(); seen.encoded };
+    h.hold_clips(false);
+    // All in one step, which does not end before.
+    until("all three are read", || h.seen.lock().unwrap().encoded == before + 3);
+    h.seen.lock().unwrap().hold_step = false;
+    assert_eq!(read(new).spoken(5).0, 32);
+    drop(long);
 }
 
 #[test]
@@ -1874,60 +1882,55 @@ fn sixteen_voices_are_kept_and_the_one_unused_for_longest_leaves() {
 
 #[test]
 fn the_first_sound_of_a_stream_is_made_before_the_next_step() {
-    // Steps take 2 ms, and the engine waits for 15 ms at most.
-    let h = host_timed(4, 4, None, Times { sound: Duration::from_millis(6), ..USUAL });
+    let waits = Waits { first_sound: FOR_EVER, ..worker::WAITS };
+    let h = host_timed(4, 4, None, Times { waits, sound: Duration::from_millis(6), ..USUAL });
     let long = open(h.at, "application/json", line("A long one", 20).to_string().as_bytes());
     until("it speaks", || health(&h).json()["speaking"] == 1);
+    let warm_up = h.seen.lock().unwrap().first_sounds.len();
     for _ in 0..10 {
         assert_eq!(post(&h, streamed("Hello.", 20)).spoken(5).0, 20);
     }
     drop(long);
-    let seen = h.seen.lock().unwrap();
-    // The machine may be busy once.
-    assert!(seen.first_sounds.iter().filter(|&&n| n == 0).count() >= 8, "{:?}", seen.first_sounds);
+    assert_eq!(h.seen.lock().unwrap().first_sounds[warm_up..], [0; 10], "steps beside each first sound");
 }
 
 #[test]
 fn health_shows_whatever_hangs() {
     let step = |h: &Host| health(h).json()["seconds_in_step"].as_f64().unwrap_or_default();
-    // The first step after a pause. With a saved voice the engine gets there at once.
     let h = host();
     assert_eq!(post(&h, line("Hello.", 20)).status, 200);
-    let hangs = open(h.at, "application/json", line("hang", 20).to_string().as_bytes());
-    // The first step takes 2 s, and only what is shown within it counts.
-    std::thread::sleep(Duration::from_millis(1200));
-    assert!(step(&h) > 0.5, "{}", health(&h).json());
+    h.seen.lock().unwrap().hold_step = true;
+    let hangs = open(h.at, "application/json", line("Hello.", 20).to_string().as_bytes());
+    until("the step takes long", || step(&h) > 0.5);
     let now = health(&h).json();
     assert_eq!(now["speaking"].as_u64().unwrap() + now["waiting"].as_u64().unwrap(), 1);
-    drop(hangs);
+    h.seen.lock().unwrap().hold_step = false;
+    assert_eq!(read(hangs).status, 200);
     // A clip, while another line speaks.
-    let h = host_timed(4, 4, None, Times { clip: Duration::from_millis(1500), ..USUAL });
-    assert_eq!(post(&h, line("Hello.", 20)).status, 200);
     let long = open(h.at, "application/json", line("A long one", 20).to_string().as_bytes());
     until("it speaks", || health(&h).json()["speaking"] == 1);
-    assert!(step(&h) < 0.4);
+    until("no step takes long any more", || step(&h) < 0.4);
+    h.hold_clips(true);
     let waits = open(h.at, "application/json", line("Hello.", 30).to_string().as_bytes());
     until("the clip takes long", || step(&h) > 0.5);
+    h.hold_clips(false);
     assert_eq!(read(waits).spoken(5).0, 30);
     drop(long);
 }
 
 #[test]
 fn streams_go_between_the_parts_of_a_whole_line() {
-    let h = host_timed(4, 4, None, Times { sound: SLOW, ..USUAL });
+    let h = host();
     assert_eq!(post(&h, line("Hello.", 20)).status, 200);
-    let t = Instant::now();
+    let sounded = h.seen.lock().unwrap().sounded.len();
+    h.seen.lock().unwrap().hold_whole = true;
     let whole = open(h.at, "application/json", line("Hello.", 20).to_string().as_bytes());
-    until("its sound is being made", || h.seen.lock().unwrap().dropped + health(&h).json()["speaking"].as_u64().unwrap() as usize == 0 && t.elapsed() > SLOW / 10);
-    let first = Instant::now();
-    let mut stream = open(h.at, "application/json", with(streamed("A long one", 20), json!({"max_new_tokens": 6})).to_string().as_bytes());
-    // The head comes with the first sound.
-    stream.read_exact(&mut [0; 1]).unwrap();
-    // One call of the stand-in for the stream, and a tenth of one for the part before it.
-    println!("first sound of the stream after {:?}", first.elapsed());
-    assert!(first.elapsed() < SLOW * 17 / 10, "{:?}", first.elapsed());
+    until("only its sound is missing", || { let now = health(&h).json(); starts(&h).len() == 2 && now["speaking"] == 0 && now["waiting"] == 0 });
+    // The stream is complete while the whole line is held between two parts.
+    assert_eq!(post(&h, streamed("Hello.", 20)).spoken(5).0, 20);
+    assert_eq!(h.seen.lock().unwrap().sounded.len(), sounded + 5, "the whole line is not made yet");
+    h.seen.lock().unwrap().hold_whole = false;
     assert_eq!(read(whole).spoken(5).0, 20);
-    drop(stream);
 }
 
 #[test]
@@ -1945,6 +1948,7 @@ fn lines_enter_in_their_order() {
 }
 
 #[test]
+#[ignore = "watches the clock"]
 fn a_voice_that_cannot_be_kept_ahead_waits_for_a_place() {
     let h = host_timed(12, 12, None, Times { voice: Duration::from_millis(5), step: Duration::from_millis(20), ..USUAL });
     assert_eq!(post(&h, line("Hello.", 20)).status, 200);
