@@ -63,6 +63,23 @@ V15_MANIFEST_SHAS = {
     "xhigh": "20c26657da6b50df8e33ad1d141ecabb3c559a6da95d79b183bfafc537d44f88",
 }
 
+V16_MANIFEST_SHAS = {
+    "none": "07bdb6ca49329d68eedbbf0d158c55301b8654ce741f6b3f64c421c794d84cfe",
+    "adaptive": "92c2404261bc0ca054d621da824ea3b1862ace718598a19dd8509f72053e3346",
+    "enabled": "65ffdbee41dafea26854f9e1469e2d1d217dc10d983c02de125184ef5728cbb7",
+    "high": "d1d5644ede96c2822244859a73f61b5bf152400a39d45746a40b72c7dcf4e4cd",
+    "low": "4285d544b5e6baee6fce75d4dac14f789a483a79a48727bec1185c3ca0345509",
+    "max": "78d151ecc52b98af3b5eb4a7e34f30d7d7e835590939cb69b83086ff9d7bcb93",
+    "medium": "1a54ad4942d6ee484b5fe3eb5be6717fcfa4f33d8ab062ee2c94b4ebff5c1fc1",
+    "xhigh": "30bdc60cb166d81032305e107a0bce7510373bdf0744564ba7adf00dbd77cfa8",
+}
+LOCAL_MANIFEST_SHAS = {"quality_v1_5": V15_MANIFEST_SHAS, "quality_v1_6": V16_MANIFEST_SHAS}
+
+# Add the in-flight 1214 Thinking On and Muse low/medium evals in their publication PRs only; then this list is closed.
+V15_ACCEPTED_EVALS = {
+    "426c27ed984b0671b722c4ffb4b03f3c37d50768615f569b1d811ae3ea8b76e5",  # deep4-switch 1214 Thinking Off
+}
+
 MAX_SHORT_TEXT = 128
 
 # Declarative typed schema for every allowed field of every local and cloud artifact container.
@@ -351,6 +368,26 @@ ARTIFACT_SCHEMAS = {
     },
 }
 
+ARTIFACT_SCHEMAS["grader_environment"] = {
+    "langdetect": "short_text",
+    "langdetect_seed": "int",
+    "nltk": "short_text",
+    "nltk_tokenizer": "short_text",
+}
+ARTIFACT_SCHEMAS["raw_answers"] = {"count": "int", "sha256": "short_text"}
+ARTIFACT_SCHEMAS["reply_tallies"] = {
+    "modes": ("dict_of_prim", "int"),
+    "finish_reasons": ("dict_of_prim", "int"),
+    "seeded_requests": "int",
+}
+ARTIFACT_SCHEMAS["eval_v16"] = {
+    **ARTIFACT_SCHEMAS["eval"],
+    "grader_environment": ("schema", "grader_environment"),
+    "raw_answers": ("schema", "raw_answers"),
+    "reply_tallies": ("schema", "reply_tallies"),
+}
+
+
 # Optional schema keys allowed to be absent in check_artifact_schema, with the reason for each.
 # Conditional presence (max_reasoning_tokens with thinking, status-specific Stage 4 level fields,
 # streamed vs buffered cloud timing fields) is enforced immediately after by the stage checks.
@@ -466,6 +503,12 @@ def check_artifact_schema(
             raise ValueError(f"{fctx}: unknown schema spec {spec!r}")
 
 
+def check_local_eval_schema(artifact, ctx: str):
+    digest = artifact.get("protocol_sha256") if isinstance(artifact, dict) else None
+    schema = "eval_v16" if digest in V16_MANIFEST_SHAS.values() else "eval"
+    check_artifact_schema(artifact, schema, ctx)
+
+
 def check_shared_fields(
     expected: dict,
     actual: dict,
@@ -497,7 +540,7 @@ def resolve_repo_artifact(rel: str, ctx: str) -> Path:
 # pairs grandfathered before quality_v1_5 and strict per-stage engine_revision/stage1 fields.
 # Applies only to profiles that are "ready" in main today (muse1, muse2, muse4) with their
 # exact unmodified published pair; replacing either artifact requires the full pair to satisfy
-# quality_v1_5 and all strict checks without exception.
+# a current or frozen v1.5 local manifest and all strict checks without exception.
 LEGACY_PUBLISHED_READY_PAIRS = {
     ("muse1", "19644d7eb970eb057a24af1583e890b7ed9a3726"): (
         "a3c712b903ef563d7423263a9bd93f81ae2cd13818a898aef26d8dbf53e73dd2",
@@ -517,14 +560,13 @@ LEGACY_PUBLISHED_READY_PAIRS = {
 }
 
 
-def v15_protocol_manifest_for_effort(effort: str) -> tuple[str, Path]:
-    req(effort in EFFORTS, f"unknown reasoning_effort: {effort}")
-    fname = "quality_v1_5_protocol.json" if effort == "none" else f"quality_v1_5_protocol_{effort}.json"
-    p = resolve_repo_artifact(f"bench/results/{fname}", fname)
-    digest = hashlib.sha256(p.read_bytes()).hexdigest()
-    req(digest == V15_MANIFEST_SHAS[effort], f"{fname}: manifest SHA-256 drifted from pinned digest")
-    load_strict_json_file(p, fname)
-    return digest, p
+def load_local_protocol_manifest(revision: str, effort: str) -> dict:
+    suffix = "" if effort == "none" else f"_{effort}"
+    fname = f"{revision}_protocol{suffix}.json"
+    path = resolve_repo_artifact(f"bench/results/{fname}", fname)
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    req(digest == LOCAL_MANIFEST_SHAS[revision][effort], f"{fname}: manifest SHA-256 drifted from pinned digest")
+    return load_strict_json_file(path, fname)
 
 
 def pinned_protocol_sha_for_effort(effort: str) -> str:
@@ -931,6 +973,25 @@ def check_context_sweep(cs, ctx, is_ready, expected_effort=None, profile_key=Non
                     req(ct_out + rt <= 256 + cs_mrt, f"{tctx}: completion_tokens ({ct_out}) + reasoning_tokens ({rt}) exceeds 256 + max_reasoning_tokens ({256 + cs_mrt})")
 
 
+def check_v16_evidence(ev_art: dict, manifest: dict, ctx: str):
+    req(ev_art["grader_environment"] == manifest["dependencies"],
+        f"{ctx}: grader_environment must match the pinned dependencies")
+    answers = ev_art["raw_answers"]
+    req(answers["count"] == 240 and HEX64.fullmatch(answers["sha256"]) and answers["sha256"] != "0" * 64,
+        f"{ctx}: raw_answers must record 240 replies and their SHA-256")
+    tallies = ev_art["reply_tallies"]
+    req(tallies["modes"] == {ev_art["mode"]: 240},
+        f"{ctx}: reply_tallies.modes must report the eval mode on all 240 replies")
+    reasons = tallies["finish_reasons"]
+    req(set(reasons) <= {"stop", "length"} and all(n > 0 for n in reasons.values()) and sum(reasons.values()) == 240,
+        f"{ctx}: reply_tallies.finish_reasons must total 240 replies with stop or length")
+    req(reasons.get("length", 0) == sum(ev_art["truncated_count"].values()),
+        f"{ctx}: reply_tallies.finish_reasons length count must match truncated_count")
+    expected_seeded = 240 if manifest["decoding"]["temperature"] > 0 else 0
+    req(tallies["seeded_requests"] == expected_seeded,
+        f"{ctx}: reply_tallies.seeded_requests must be {expected_seeded} for the manifest temperature")
+
+
 def check_ready_run(sp_entry, q_entry, profile_key, effort, ctx, is_variant=False, stage1_registry=None):
     """Unified readiness gate shared by ready profiles (effort='none') and ready variants."""
     model_k, _, topo_k = PROFILES[profile_key]
@@ -954,7 +1015,7 @@ def check_ready_run(sp_entry, q_entry, profile_key, effort, ctx, is_variant=Fals
     req(bool(sp_art_rel), f"{ctx}: requires speed artifact")
     sp_art = load_strict_json_file(ROOT / sp_art_rel, f"{ctx}.speed")
     if not is_legacy_pair:
-        check_artifact_schema(ev_art, "eval", f"{ctx}.eval")
+        check_local_eval_schema(ev_art, f"{ctx}.eval")
         check_artifact_schema(sp_art, "speed", f"{ctx}.speed")
 
     # Quality entry fields, artifact consistency, 5/5 parity, 4x60 suites, task digests, reasoning_usage, truncated_count, and solve_time
@@ -971,14 +1032,15 @@ def check_ready_run(sp_entry, q_entry, profile_key, effort, ctx, is_variant=Fals
     req(isinstance(iv["quantization"], str) and len(iv["quantization"]) > 0, f"{ctx}.quality.index_v1.quantization invalid")
 
     proto_sha = iv["protocol_sha256"]
+    revision = None
     if is_legacy_pair:
         manifests = allowed_protocol_manifests_for_effort(effort)
         req(proto_sha in manifests, f"{ctx}: protocol_sha256 mismatch for effort {effort}")
         proto_obj = load_strict_json_file(manifests[proto_sha], f"{ctx}.manifest")
     else:
-        v15_sha, v15_path = v15_protocol_manifest_for_effort(effort)
-        req(proto_sha == v15_sha, f"{ctx}: protocol_sha256 must match quality_v1_5 for effort {effort}")
-        proto_obj = load_strict_json_file(v15_path, f"{ctx}.manifest")
+        revision = next((name for name, shas in LOCAL_MANIFEST_SHAS.items() if shas[effort] == proto_sha), None)
+        req(revision is not None, f"{ctx}: protocol_sha256 must match quality_v1_5 or quality_v1_6 for effort {effort}")
+        proto_obj = load_local_protocol_manifest(revision, effort)
 
     scores = q_entry.get("scores")
     req(isinstance(scores, dict), f"{ctx}: missing quality scores")
@@ -1088,8 +1150,13 @@ def check_ready_run(sp_entry, q_entry, profile_key, effort, ctx, is_variant=Fals
     req(isinstance(tc, dict) and set(tc) == set(FIRE_SUITES), f"{ctx}: bad truncated_count keys")
     for sk in FIRE_SUITES:
         req(type(tc[sk]) is int and 0 <= tc[sk] <= 60, f"{ctx}: invalid truncated_count.{sk}")
+    if revision == "quality_v1_6":
+        check_v16_evidence(ev_art, proto_obj, ctx)
     req("solve_time" in ev_art, f"{ctx}: eval artifact missing solve_time")
     check_solve_time(ev_art["solve_time"], {"http_submit_to_body"}, ctx)
+    if revision == "quality_v1_5":
+        req(ev_sha in V15_ACCEPTED_EVALS,
+            f"{ctx}: unlisted quality_v1_5 eval artifact SHA-256; new results require quality_v1_6")
 
     # Speed entry fields, artifact consistency, effort match, and full 18-trial context_sweep
     sp_fields = set(sp_entry) - {"model", "sparks", "topology", "source"}
@@ -1445,8 +1512,9 @@ def check_concurrency_sweep_meta(meta, profile_key, ctx, expected_effort="none",
 
 
 def validate():
-    for v15_effort in V15_MANIFEST_SHAS:
-        v15_protocol_manifest_for_effort(v15_effort)
+    for revision, shas in LOCAL_MANIFEST_SHAS.items():
+        for effort in shas:
+            load_local_protocol_manifest(revision, effort)
 
     data = load_strict_json_file(REPORT, "v1.json")
     req({"version", "status", "references", "speed", "quality"} <= set(data) <= {"version", "status", "references", "speed", "quality", "concurrency_sweep", "variants"}, "Unexpected top-level keys")
@@ -1454,7 +1522,8 @@ def validate():
 
     # References
     refs = data["references"]
-    req(set(refs) == {"muse", "deep"}, "references must cover muse and deep")
+    req({"muse", "deep"} <= set(refs) <= {"muse", "deep", "deep4-ring"},
+        "references must cover muse and deep; only deep4-ring may override a family reference")
     for model_key, r in refs.items():
         req(set(r) <= {"model_card", "drafter_card", "harness", "baselines"}, f"references.{model_key}: bad keys")
         mc = r.get("model_card", {})
@@ -1514,7 +1583,7 @@ def validate():
             f"quality.{key}: hardware/model mismatch")
         check_source(run["source"], {"eval"}, f"quality.{key}")
         if status.get(key) == "ready" and not _is_legacy_pair(key, speed.get(key), run):
-            check_artifact_schema(load_strict_json_file(ROOT / run["source"]["artifact"], f"quality.{key}"), "eval", f"quality.{key}")
+            check_local_eval_schema(load_strict_json_file(ROOT / run["source"]["artifact"], f"quality.{key}"), f"quality.{key}")
         check_artifact(run, key, "quality", f"quality.{key}", effort="none" if status.get(key) == "ready" else None)
         fields = set(run) - {"model", "sparks", "topology", "source"}
         req(fields <= {"scores", "exact_match_ar", "reference_scores", "index_v1"}, f"quality.{key}: unexpected keys")
@@ -1593,11 +1662,12 @@ def validate():
                                 req(sec[hw_k] == hw_exp, f"variants.{slug}.{section}: hardware/model mismatch")
                     check_source(sec.get("source"), {"sse" if section == "speed" else "eval"}, f"variants.{slug}.{section}")
                     if vst == "ready":
-                        check_artifact_schema(
-                            load_strict_json_file(ROOT / sec["source"]["artifact"], f"variants.{slug}.{section}"),
-                            "speed" if section == "speed" else "eval",
-                            f"variants.{slug}.{section}",
-                        )
+                        ctx = f"variants.{slug}.{section}"
+                        artifact = load_strict_json_file(ROOT / sec["source"]["artifact"], ctx)
+                        if section == "quality":
+                            check_local_eval_schema(artifact, ctx)
+                        else:
+                            check_artifact_schema(artifact, "speed", ctx)
                     check_artifact(sec, prof, section, f"variants.{slug}.{section}", effort=eff)
                     if section == "quality" and "scores" in sec:
                         check_score_map(sec["scores"], f"variants.{slug}.quality.scores", allow_pct=False)
