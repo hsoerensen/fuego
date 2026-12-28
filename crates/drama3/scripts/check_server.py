@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Checks a running `fuego-drama3 serve` on the real weights. Standard library only.
 
-  check_server.py --url http://127.0.0.1:8080 --scene scene.json --clips DIR [--program DIR]
+  check_server.py --url http://127.0.0.1:8080 --revision COMMIT --scene scene.json --clips DIR [--program DIR]
 
 scene.json: {"characters": {"0": {"wav": NAME, "text": TRANSCRIPT}, ...}, "lines": [["0", TEXT], ...]}, at least two characters.
+--revision is the commit under test, all 40 characters; a server of any other commit is an error before the first check.
 --program holds NN.json, the records `drama3` wrote for the lines alone, with seed 100 + NN and codes from `drama3-encode`; the
 server must make the same codes. two.json there is line 00 with the clips of the first two characters, in their order, as one voice.
 
@@ -14,11 +15,19 @@ sound instead: byte for byte for whole lines, up to rounding for streamed ones. 
 - the prompt rows and the settings that the server used: with --program, equal codes stand for them
 - whether a voice was read or was saved: the tests in src/server/tests.rs count that with a stand-in for the engine
 """
-import argparse, array, base64, concurrent.futures as cf, http.client, io, json, math, pathlib, sys, threading, time, urllib.parse, wave
+import argparse, array, base64, concurrent.futures as cf, http.client, io, json, math, pathlib, re, sys, threading, time, urllib.parse, wave
+
+
+def revision(text):
+    if not re.fullmatch("[0-9a-f]{40}", text):
+        raise argparse.ArgumentTypeError("not a commit of 40 characters")
+    return text
+
 
 a = argparse.ArgumentParser()
 for name in ("--url", "--scene", "--clips"):
     a.add_argument(name, required=True)
+a.add_argument("--revision", required=True, type=revision)
 a.add_argument("--program")
 a = a.parse_args()
 scene = json.loads(pathlib.Path(a.scene).read_text())
@@ -115,6 +124,9 @@ def until_idle(what):
 
 
 n = min(12, len(scene["lines"]))
+served = health()["engine"]["commit"]
+if served != a.revision:
+    sys.exit(f"the server is of commit {served}, not {a.revision}")
 check("health", health()["status"] == "ok", health())
 alone = [speak(body(i)) for i in range(n)]
 check("lines alone", all(x[0] == 200 for x in alone), [x[0] for x in alone])
@@ -161,7 +173,7 @@ def speak_scene(**more):
 
 status, got = speak_scene(**{"return": "lines"})
 made = json.loads(got)["lines"]
-check("scene, single lines: each line as alone", status == 200 and all(base64.b64decode(x["audio"]) == y[2] and x["take"]["codes"] == z for x, y, z in zip(made, alone, codes)))
+check("scene, single lines: each line as alone", status == 200 and len(made) == n and all(base64.b64decode(x["audio"]) == y[2] and x["take"]["codes"] == z for x, y, z in zip(made, alone, codes)))
 status, got = speak_scene(pause_ms=250)
 gap = bytes(44100 // 4 * 2)
 check("scene, one file: the lines with the pause between them", status == 200 and pcm(got) == gap.join(pcm(x[2]) for x in alone))
@@ -199,7 +211,7 @@ places = 60
 with cf.ThreadPoolExecutor(places) as pool:
     many = list(pool.map(lambda k: speak(body(k % n)), range(places)))
 full = [x for x in many if x[0] == 503]
-check("more requests than places: 503 with Retry-After, the others speak", full and all(x[1]["Retry-After"] for x in full) and all(x[0] in (200, 503) for x in many), f"{len(full)} of {places} refused")
+check("more requests than places: 503 with Retry-After, the others speak", 0 < len(full) < places and all(x[1]["Retry-After"] for x in full) and all(x[0] in (200, 503) for x in many), f"{len(full)} of {places} refused")
 check("  and those have the right sound", all(x[2] == alone[k % n][2] for k, x in enumerate(many) if x[0] == 200))
 until_idle("the server is idle again")
 print("FAILED" if bad else "ALL PASS", bad or "")
