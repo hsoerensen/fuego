@@ -83,7 +83,7 @@ The file `drama3` writes records the request, the prompt rows the engine used, t
 
 ## The last frame of a take
 
-In the last frame of a line, this engine and SGLang-Omni can give clearly different chances for a code. We looked at lines whose last frame has main code 0, the first of its ten codes; other frames were not tested this way. In such a frame the model may draw a code above 1023 for a codebook that has 1024 entries, and the codec takes it as 1023. We compared the chance of such a code in codebook 6 (counted from 0) with an exact calculation in FP64, with the same earlier frames for both engines.
+In the last frame of a line, this engine and SGLang-Omni can give clearly different chances for a code. We looked at lines whose last frame has main code 0, the first of its ten codes; other frames were not tested this way. In such a frame the model may draw a code above 1023 for a codebook that has 1024 entries, and the codec takes it as 1023. We compared the chance of such a code in codebook 6 (counted from 0) with an exact calculation in FP64, with the same earlier frames for both engines. These are the model's chances before temperature, top-p and top-k, not the chances after them, from which a code is drawn.
 
 **Example:** one line of 91 frames from our tests, picked because our server had refused the code drawn there. For its last frame the chance was 0.209 in FP64, 0.208 in SGLang-Omni and 0.339 in this engine.
 
