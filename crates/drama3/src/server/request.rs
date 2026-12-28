@@ -3,7 +3,7 @@
 use super::ApiError;
 use axum::http::StatusCode;
 use crate::commands::frame_limit;
-use fuego_drama3::codec::{self, frame_codes, ClipSamples, read_wav, FRAME_SAMPLES, MAX_FRAMES, SAMPLE_RATE};
+use fuego_drama3::codec::{self, frame_codes, ClipSamples, read_wav, MAX_FRAMES};
 use fuego_drama3::{build_prompt, SamplerParams, SpokenPart, NUM_CODEBOOKS};
 use serde::de::{Error, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
@@ -30,12 +30,16 @@ pub type Encode = Box<dyn Fn(&str) -> Result<Vec<u32>, String> + Send + Sync>;
 /// Makes the samples of a clip, in the way of the encoder that will read them. An error is the client's.
 pub type Samples = Box<dyn Fn(&codec::Clip) -> Result<ClipSamples, String> + Send + Sync>;
 
+/// The number of frames that such samples have, without making them.
+pub type Frames = Box<dyn Fn(&codec::Clip) -> usize + Send + Sync>;
+
 /// What is needed to build a prompt and to know whether it fits.
 pub struct Context {
     pub semantic_begin: i32,
     pub encode: Encode,
     pub max_seq: usize,
     pub samples: Samples,
+    pub frames: Frames,
     /// Name of the way in which clips become codes, unless it is the exact one.
     pub clip_codes: Option<&'static str>,
     /// Name of the products that read the prompts, unless they are the usual ones.
@@ -274,12 +278,7 @@ impl Texts {
             }
             clips.push((clip, part.transcript));
         }
-        let frames = clips.iter().map(|(c, _)| {
-            let samples = (c.samples.len() / c.channels * SAMPLE_RATE as usize).div_ceil(c.rate as usize);
-            // SGLang's way may make one sample more.
-            (samples + cx.clip_codes.is_some() as usize).div_ceil(FRAME_SAMPLES)
-        }).sum();
-        fits(frames)?;
+        fits(clips.iter().map(|(c, _)| (cx.frames)(c)).sum())?;
         let clips = clips.into_iter().enumerate().map(|(i, (c, transcript))| {
             let samples = (cx.samples)(&c).map_err(|e| bad(format!("{at}references.{i}: {e}")))?;
             Ok(Clip { samples, transcript })

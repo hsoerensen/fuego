@@ -595,7 +595,8 @@ pub fn serve(args: &[String]) -> Result<(), String> {
     let cx = Context {
         semantic_begin: Drama3Config::load(&model_dir)?.semantic_begin, max_seq,
         encode: Box::new(move |s| Ok(tokenizer.encode(s, true).map_err(|e| format!("tokenize: {e}"))?.get_ids().to_vec())),
-        samples: Box::new({ let mode = mode.clone(); move |clip| mode.samples(clip) }), clip_codes, prompt_products,
+        samples: Box::new({ let mode = mode.clone(); move |clip| mode.samples(clip) }),
+        frames: Box::new({ let mode = mode.clone(); move |clip| mode.frames(clip) }), clip_codes, prompt_products,
     };
     println!("fuego-drama3: clip codes: {}", mode.name());
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|e| e.to_string())?;

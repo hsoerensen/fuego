@@ -323,7 +323,7 @@ fn context(seen: &Arc<Mutex<Seen>>) -> Context {
         }
         Ok(s.bytes().map(u32::from).collect())
     };
-    Context { semantic_begin: 1000, max_seq: 3000, encode: Box::new(encode), samples: Box::new(|clip| ClipMode::Exact.samples(clip)), clip_codes: None, prompt_products: None }
+    Context { semantic_begin: 1000, max_seq: 3000, encode: Box::new(encode), samples: Box::new(|clip| ClipMode::Exact.samples(clip)), frames: Box::new(|clip| ClipMode::Exact.frames(clip)), clip_codes: None, prompt_products: None }
 }
 
 /// For a wait that must end by a state, not by itself.
@@ -1290,6 +1290,26 @@ fn clips_are_read_in_the_mode_of_the_server_and_what_it_refuses_is_a_400() {
     assert_eq!((post(&h, line("Hello.", 20)).status, voices()), (200, before), "saved");
     assert_eq!(delete(&h, clip).status, 200);
     assert_eq!((post(&h, line("Hello.", 20)).status, voices()), (200, before + 1), "read again");
+}
+
+#[test]
+fn a_clip_that_fits_exactly_is_accepted_in_every_mode() {
+    let clip = reference(&wav_pcm16(&vec![0.2; 10 * fuego_drama3::codec::FRAME_SAMPLES], SAMPLE_RATE));
+    let spoken = fuego_drama3::SpokenPart { transcript: "The words.".into(), codes: vec![vec![0; 10]; NUM_CODEBOOKS] };
+    let mut cx = context(&Arc::default());
+    // Room for five frames after the prompt that the engine gets.
+    cx.max_seq = fuego_drama3::build_prompt("Hello.", &[spoken], &[], cx.semantic_begin, &*cx.encode).unwrap().rows.len() + 5;
+    let limit = |cx: &Context, more: serde_json::Value| {
+        let body = with(json!({"input": "Hello.", "references": [clip]}), more).to_string();
+        request::parse(body.as_bytes(), cx).map(|(line, _)| line.limit).map_err(|e| e.message)
+    };
+    for mode in ["exact", "other"] {
+        if mode == "other" {
+            other_mode(&mut cx);
+        }
+        assert_eq!([json!({"max_new_tokens": 5}), json!({})].map(|more| limit(&cx, more)), [Ok(5), Ok(5)], "{mode}");
+        assert!(limit(&cx, json!({"max_new_tokens": 6})).unwrap_err().contains("do not fit"), "{mode}");
+    }
 }
 
 #[test]
