@@ -8,12 +8,15 @@ use fuego_drama3::files::read_model_file;
 use fuego_drama3::record::{sha256, sound_record, Heard, Made, Take, VoiceState};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use tokenizers::Tokenizer;
 
 pub const MAX_NEW_FRAMES: usize = 2048;
+/// Largest JSON file read, and the most that all codes files of one request may have together. The longest
+/// request there can be is far smaller.
+const MAX_JSON_BYTES: usize = 32 << 20;
 /// Both sides add the same exact products in FP32, in a different order.
 const MAX_PRODUCT_DIFFERENCE: f64 = 1e-5;
 /// A block rounds to BF16 (up to 3.9e-3 per value), so the order of a sum can flip a last bit. Every
@@ -73,10 +76,12 @@ impl Request {
 fn read_spoken(base: &Path, parts: &[SpokenFile]) -> Result<(Vec<SpokenPart>, Vec<Heard>), String> {
     let mut spoken = Vec::new();
     let mut heard = Vec::new();
+    let mut left = MAX_JSON_BYTES;
     for p in parts {
         let path = base.join(&p.codes);
         let fail = |e: String| format!("{}: {e}", path.display());
-        let bytes = std::fs::read(&path).map_err(|e| fail(e.to_string()))?;
+        let bytes = read_at_most(&path, left)?;
+        left -= bytes.len();
         let mut value: Value = serde_json::from_slice(&bytes).map_err(|e| fail(e.to_string()))?;
         if value.is_object() {
             value = value["codes"].take();
@@ -89,8 +94,19 @@ fn read_spoken(base: &Path, parts: &[SpokenFile]) -> Result<(Vec<SpokenPart>, Ve
 }
 
 pub(crate) fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
+    serde_json::from_slice(&read_at_most(path, MAX_JSON_BYTES)?).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// The content of a file, which may not have more than `most` bytes; nothing is read past them, also when the
+/// file grows meanwhile.
+fn read_at_most(path: &Path, most: usize) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    let read = std::fs::File::open(path).and_then(|f| f.take(most as u64 + 1).read_to_end(&mut bytes));
+    match read {
+        Err(e) => Err(format!("read {}: {e}", path.display())),
+        Ok(n) if n > most => Err(format!("{}: more than the {most} bytes accepted here", path.display())),
+        Ok(_) => Ok(bytes),
+    }
 }
 
 /// Writes `path` whole or not at all: a new file beside it first, then renamed over it. So a link there is
@@ -428,6 +444,9 @@ fn codec_frames(books: &[Vec<u16>]) -> Result<Vec<[u16; NUM_CODEBOOKS]>, String>
     if books[0].is_empty() {
         return Err("no frames".into());
     }
+    if books[0].len() > MAX_FRAMES {
+        return Err(format!("{} frames; the codec takes at most {MAX_FRAMES}", books[0].len()));
+    }
     if let Some(code) = books.iter().flatten().find(|&&c| c as usize >= CODEBOOK_SIZE) {
         return Err(format!("code {code} is not one the model can draw; codes are below {CODEBOOK_SIZE}"));
     }
@@ -440,7 +459,7 @@ fn codec_frames(books: &[Vec<u16>]) -> Result<Vec<[u16; NUM_CODEBOOKS]>, String>
 pub fn run_wav(codec_dir: &str, request: &str, out: &str) -> Result<(), String> {
     let record = format!("{out}.json");
     clear_outputs(&[Path::new(out), Path::new(&record)], &[request, codec_dir])?;
-    let bytes = std::fs::read(request).map_err(|e| format!("read {request}: {e}"))?;
+    let bytes = read_at_most(Path::new(request), MAX_JSON_BYTES)?;
     let codes: CodesFile = serde_json::from_slice(&bytes).map_err(|e| format!("{request}: {e}"))?;
     let frames = codec_frames(&codes.codes).map_err(|e| format!("{request}: {e}"))?;
     let t = Instant::now();
@@ -733,12 +752,7 @@ fn code_lists(frames: &[[u16; NUM_CODEBOOKS]]) -> Vec<Vec<u16>> {
 }
 
 fn read_clip(path: &Path) -> Result<Clip, String> {
-    let fail = |e: String| format!("{}: {e}", path.display());
-    let size = std::fs::metadata(path).map_err(|e| fail(e.to_string()))?.len();
-    if size > MAX_CLIP_BYTES as u64 {
-        return Err(fail(format!("{size} bytes; at most {MAX_CLIP_BYTES} are accepted")));
-    }
-    read_wav(&std::fs::read(path).map_err(|e| fail(e.to_string()))?).map_err(fail)
+    read_wav(&read_at_most(path, MAX_CLIP_BYTES)?).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// `drama3-encode --model-dir CODEC_DIR --request clip.wav --out codes.json`: codes of a voice clip,
@@ -1124,6 +1138,32 @@ mod tests {
         assert!(write(&dir.0, b"new").is_err() && dir.0.is_dir());
         write(Path::new("/dev/null"), b"new").unwrap();
         assert_eq!(dir.0.read_dir().unwrap().count(), 1, "a staged file was left behind");
+    }
+
+    #[test]
+    fn files_are_read_up_to_their_limit() {
+        let dir = Dir::new("limits");
+        let (four, huge) = (PathBuf::from(dir.file("four", "1234")), PathBuf::from(dir.file("huge", "")));
+        assert_eq!(read_at_most(&four, 4).unwrap(), b"1234");
+        assert!(read_at_most(&four, 3).unwrap_err().contains("more than the 3 bytes"));
+        std::fs::File::create(&huge).unwrap().set_len(1 << 40).unwrap();
+        assert!(read_json::<Value>(&huge).unwrap_err().contains("more than"));
+        assert!(read_clip(&huge).unwrap_err().contains("more than"));
+        assert!(run_wav("none", huge.to_str().unwrap(), dir.0.join("x.wav").to_str().unwrap()).unwrap_err().contains("more than"));
+        // The codes files of a request count together.
+        let lists = format!("{}{}", json!(vec![vec![1]; 10]), " ".repeat(MAX_JSON_BYTES / 2));
+        dir.file("half.json", &lists);
+        let half = || SpokenFile { text: "Hi.".into(), codes: "half.json".into() };
+        assert!(read_spoken(&dir.0, &[half()]).is_ok());
+        assert!(read_spoken(&dir.0, &[half(), half()]).err().unwrap().contains("more than"));
+        #[cfg(unix)] // has no size and no end
+        assert!(read_at_most(Path::new("/dev/zero"), 100).is_err());
+    }
+
+    #[test]
+    fn more_frames_than_the_codec_takes_are_refused() {
+        assert_eq!(codec_frames(&vec![vec![1; MAX_FRAMES]; 10]).unwrap().len(), MAX_FRAMES);
+        assert!(codec_frames(&vec![vec![1; MAX_FRAMES + 1]; 10]).unwrap_err().contains("at most"));
     }
 
     #[test]
