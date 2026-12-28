@@ -105,7 +105,7 @@ with cf.ThreadPoolExecutor(n) as pool:
     streams = list(pool.map(lambda i: speak(body(i, stream=True, response_format="pcm")), range(n)))
 for name, takes in (("together", together), ("streamed together", streams)):
     r = [record(x[1]) for x in takes]
-    check(f"{name}: the codes of each line alone", all(x[0] == 200 and x[3] and y["frames"] == z["frames"] for x, y, z in zip(takes, r, records)), f"up to {max(y['largest_batch'] for y in r)} at once")
+    check(f"{name}: the codes of each line alone, and more than one at once", all(x[0] == 200 and x[3] and y["frames"] == z["frames"] for x, y, z in zip(takes, r, records)) and max(y["largest_batch"] for y in r) > 1, f"up to {max(y['largest_batch'] for y in r)} at once")
 check("together: the sound of each line alone, byte for byte", all(x[2] == y[2] for x, y in zip(together, alone)))
 far = [distance(pcm(x[2]), y[2]) if len(pcm(x[2])) == len(y[2]) else 9 for x, y in zip(alone, streams)]
 check("streamed: the sound of the whole line", max(far) < 0.01, f"largest difference {max(far):.1e}")
