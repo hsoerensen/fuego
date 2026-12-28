@@ -164,6 +164,9 @@ fn check_output(out: &Path, inputs: &[impl AsRef<Path>]) -> Result<(), String> {
         Err(e) => return Err(format!("{}: {e}", out.display())),
         Ok(_) => {}
     }
+    if out.is_dir() {
+        return Err(format!("{} is a directory; the output is a file", out.display()));
+    }
     let real = out.canonicalize().ok(); // none for a link to nothing
     let folder = out.parent().map(|p| if p.as_os_str().is_empty() { Path::new(".") } else { p }).and_then(|p| p.canonicalize().ok());
     let is_input = |p: PathBuf| {
@@ -1206,6 +1209,16 @@ mod tests {
         let other = PathBuf::from(dir.file("other", "an earlier output"));
         clear_output(&other, &[&library]).unwrap();
         assert!(!other.exists());
+    }
+
+    #[test]
+    fn a_directory_in_the_place_of_an_output_is_refused_first() {
+        let dir = Dir::new("folder");
+        let codes = dir.file("codes.json", &json!({"codes": vec![vec![1]; 10]}).to_string());
+        let out = dir.file("x.wav", "an earlier sound");
+        std::fs::create_dir(dir.0.join("x.wav.json")).unwrap();
+        assert!(run_wav("none", &codes, &out).unwrap_err().contains("is a directory"));
+        assert_eq!(std::fs::read(&out).unwrap(), b"an earlier sound");
     }
 
     #[test]
