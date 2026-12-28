@@ -84,8 +84,8 @@ pub struct Job {
 
 pub enum Ask {
     Speak(Job),
-    /// Forget a voice. `done` is told whether there was one or not.
-    Delete { voice: VoiceKey, done: oneshot::Sender<()> },
+    /// Forget a voice. `done` is told whether there was one or not. It keeps its place until then, also if the client left.
+    Delete { voice: VoiceKey, done: oneshot::Sender<()>, _places: OwnedSemaphorePermit },
     /// The codes of the next clip of a line that waits, and how long that took.
     Encoded { line: u64, codes: Result<Vec<Codes>, String>, took: Duration },
 }
@@ -343,7 +343,7 @@ fn take<E: Engine>(
                 Err(e) => drop(waiting.remove(place).unwrap().job.reply.send(failed(e))),
             }
         }
-        Ask::Delete { voice, done } => {
+        Ask::Delete { voice, done, _places } => {
             voices.delete(&voice);
             // Lines that were sent before still speak, but do not bring the voice back.
             let jobs = waiting.iter_mut().map(|w| &mut w.job).chain(speaking.iter_mut().map(|s| &mut s.job));

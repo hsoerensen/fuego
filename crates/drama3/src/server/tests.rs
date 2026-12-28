@@ -1,8 +1,8 @@
 //! The contract of the server over real connections, with a stand-in for the engine. No GPU.
 //!
-//! A line of the stand-in speaks five frames, or if its text has "long" for ever, unless the request has a limit. The first code of a frame is the
-//! voice's number, the second tells the text, and the sound of a frame is these two values. So an answer shows
-//! which voice and which text it has.
+//! A line of the stand-in speaks five frames, or for ever if its text has "long" and the request no limit. The
+//! first code of a frame is the voice's number, the second tells the text, and the sound of a frame is these two
+//! values. So an answer shows which voice and which text it has.
 //!
 //! Tests wait for states, and hold a clip, a step or a sound where the order counts. A pause in a test is only ever too
 //! short on a busy machine to find a fault, never to pass without one. The tests that still watch the clock are left out;
@@ -2003,4 +2003,25 @@ fn a_take_that_is_there_is_not_replaced() {
     assert_eq!(std::fs::read(dir.join("take000001.wav.json")).unwrap(), b"earlier");
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "and nothing beside it");
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_deletion_keeps_its_place_until_the_engine_has_done_it() {
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let (asks, engine) = mpsc::channel();
+    let places = Arc::new(Semaphore::new(2));
+    let server = Server {
+        asks, places: places.clone(), all_places: 2, bodies: connection::room_for_bodies(), parsers: Arc::new(Semaphore::new(PARSERS)), idle: IDLE, is_local: true,
+        cx: Arc::new(context(&Arc::default())), load: Arc::default(), slots: 1, beside_streams: 1, takes: None,
+    };
+    let body = json!({"references": [reference(&clip_at(20, 0.5, 44_100))]}).to_string();
+    let request = Request::builder().header("content-type", "application/json").body(Body::from(body)).unwrap();
+    let handler = runtime.spawn(async move { delete_voice(State(server), request).await.is_ok() });
+    let ask = engine.recv().unwrap();
+    // The client leaves while the engine is busy.
+    handler.abort();
+    assert!(runtime.block_on(handler).is_err());
+    assert_eq!(places.available_permits(), 1);
+    drop(ask);
+    assert_eq!(places.available_permits(), 2);
 }

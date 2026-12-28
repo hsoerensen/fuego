@@ -363,9 +363,9 @@ async fn scene(State(server): State<Server>, request: Request) -> Result<Respons
 
 /// Experimental: forgets a voice. The answer does not tell whether it was saved.
 async fn delete_voice(State(server): State<Server>, request: Request) -> Result<Response, ApiError> {
-    let (voice, _places) = read(&server, request, |body, cx, _| request::parse_voice(body, cx)).await?;
+    let (voice, places) = read(&server, request, |body, cx, _| request::parse_voice(body, cx)).await?;
     let (done, is_done) = oneshot::channel();
-    server.asks.send(Ask::Delete { voice, done }).map_err(|_| ApiError::stopped())?;
+    server.asks.send(Ask::Delete { voice, done, _places: places.held }).map_err(|_| ApiError::stopped())?;
     is_done.await.map_err(|_| ApiError::stopped())?;
     Ok(Json(json!({"status": "not saved"})).into_response())
 }
