@@ -64,9 +64,9 @@ mod tests {
         b
     }
 
-    /// Zeros, then what `run` writes there.
+    /// What `run` writes over NaN.
     fn output(bytes: usize, run: impl FnOnce(*mut c_void)) -> Vec<u8> {
-        let (b, mut host) = (DeviceBuf::alloc_zeroed(bytes), vec![0u8; bytes]);
+        let (b, mut host) = (device(&vec![0xFF; bytes]), vec![0u8; bytes]);
         run(b.ptr);
         assert_eq!(unsafe { spark_cuda_stream_sync(std::ptr::null_mut()) }, 0);
         assert_eq!(unsafe { fuego_cuda_last_error() }, 0);
@@ -82,12 +82,32 @@ mod tests {
         f32::from_bits((bits as u32) << 16) as f64
     }
 
-    /// In the worst row, the share of numbers that are the exact sum rounded once: no neighbour in BF16 is nearer.
+    /// The BF16 number nearest to `x`, ties to even, straight from float64.
+    fn nearest(x: f64) -> u16 {
+        // Eight bits from 2^e on, as BF16 has them; below its smallest normal number they get fewer.
+        let e = (((x.abs().to_bits() >> 52) as i32) - 1023).max(-126);
+        let steps = (x.abs() * 2f64.powi(7 - e)).round_ties_even() as u16;
+        assert!(e < 127 && steps <= 256, "{x} has no BF16 number");
+        // 256 steps are the first number of the next exponent, and so are the bits.
+        (x.is_sign_negative() as u16) << 15 | (((e + 126) as u16) << 7) + steps
+    }
+
+    #[test]
+    fn nearest_is_the_only_rounding() {
+        for bits in (0..0x7F00).chain(0x8000..0xFF00) {
+            assert_eq!(nearest(value(bits)), bits);
+            // The middle to the number after it goes to the even one, and the least bit beside the middle decides.
+            let (here, next) = (value(bits), value(bits + 1));
+            let middle = (here + next) / 2.0;
+            assert_eq!(nearest(middle), bits + (bits & 1), "{bits:04x}");
+            assert_eq!([nearest(f64::from_bits(middle.to_bits() - 1)), nearest(f64::from_bits(middle.to_bits() + 1))], [bits, bits + 1], "{bits:04x}");
+        }
+    }
+
+    /// In the worst row, the share of numbers that are the exact sum rounded once.
     fn worst_row(y: &[u8], sums: &[f64], m: usize) -> f64 {
         numbers(y).chunks(m).zip(sums.chunks(m)).map(|(y, sums)| {
-            let off = |bits: u16, sum: f64| (value(bits) - sum).abs();
-            let right = y.iter().zip(sums).filter(|(&y, &sum)| off(y, sum) <= off(y.wrapping_add(1), sum).min(off(y.wrapping_sub(1), sum)));
-            right.count() as f64 / m as f64
+            y.iter().zip(sums).filter(|(&y, &sum)| y == nearest(sum)).count() as f64 / m as f64
         }).fold(1.0, f64::min)
     }
 
@@ -110,11 +130,15 @@ mod tests {
             let (w, x) = (made_up(m * k), made_up(t * k));
             let (dw, dx) = (device(&w), device(&x));
             let [w, x] = [w, x].map(|v| numbers(&v).into_iter().map(value).collect::<Vec<_>>());
+            // Exact: every product is a multiple of 2^-28 and the sum is below 2^3.
             let sums: Vec<f64> = x.chunks(k).flat_map(|x| w.chunks(k).map(|w| w.iter().zip(x).map(|(w, x)| w * x).sum()).collect::<Vec<f64>>()).collect();
             let ours = output(t * m * 2, |y| products.linear(&dw, dx.ptr, y, m, k, t));
             let library = output(t * m * 2, |y| unsafe { fuego_launch_ds_bf16_linear(dw.ptr, dx.ptr, std::ptr::null_mut(), y, m as i32, k as i32, t as i32, 1.0, std::ptr::null_mut()) });
             let [a, b] = [&ours, &library].map(|y| worst_row(y, &sums, m));
             println!("{m} x {k}, {t} rows: rounded once {a:.4} of the worst row, by the library alone {b:.4}");
+            // The rest are sums that FP32 brings over the middle between two numbers. No number is further off than that.
+            let far = numbers(&ours).iter().zip(&sums).map(|(&y, &sum)| (value(y) - sum).abs() - (value(nearest(sum)) - sum).abs()).fold(0.0, f64::max);
+            assert!(far <= 1e-6, "{m} x {k}, {t} rows: a number is {far:e} further from the sum than the nearest");
             // 1 of the 32 numbers of the smallest weights is 3 %.
             assert!(a >= if m == 32 { 0.9 } else { 0.98 }, "{m} x {k}, {t} rows: not rounded once");
             // Another version may round between at other shapes.
