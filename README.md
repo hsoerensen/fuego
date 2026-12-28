@@ -92,17 +92,21 @@ export FUEGO_TP4_IPS="10.0.0.11,10.0.0.12,10.0.0.13,10.0.0.14"
   --http-bind 0.0.0.0:18080
 ```
 
-### 4 Sparks (DeepSeek-V4.1-Flash, Switch 1-Hop Direct)
+### 4 Sparks (DeepSeek-V4.1-Flash-1214, Switch 1-Hop Direct)
 
-Prepare an official DeepSeek-V4.1-Flash snapshot as a TP4 pack.
-Keep the exact checkpoint revision used to build the pack: Engram tables,
-small weights, and the tokenizer used for the token map must come from that
-same checkpoint. Do not mix 1017 and 1214 tensors, even if the config and
-tokenizer match. The sharder requires Python `numpy` and `tokenizers==0.22.2`:
+Download the pinned official checkpoint with the Hugging Face CLI, then build
+a TP4 pack. The sharder requires Python `numpy` and `tokenizers==0.22.2`.
+Use the same snapshot for all weights, Engram tables, and the tokenizer.
 
 ```bash
-python3 scripts/shard_ds1214_tp4.py --src-dir /models/official-deepseek \
-  --out-root /models/deepseek-tp4 --engram-rank 0
+hf download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
+  --revision 1589ebaad349c28fa53ee02584ff0b48c1728522 \
+  --include 'model-*.safetensors' --include 'model.safetensors.index.json' \
+  --include 'config.json' --include 'tokenizer.json' --include 'tokenizer_config.json' \
+  --local-dir /models/official-deepseek-1214
+
+python3 scripts/shard_ds1214_tp4.py --src-dir /models/official-deepseek-1214 \
+  --out-root /models/deepseek-1214-tp4 --engram-rank 0
 ```
 
 Use a new or empty `--out-root` for a full build; the packer will not overwrite
@@ -145,8 +149,8 @@ drop any old table references. On rank 2, repair its pack, link the tables,
 and extract the two transfer files:
 
 ```bash
-python3 scripts/shard_ds1214_tp4.py --src-dir /models/official-deepseek \
-  --out-root /models/deepseek-tp4 --repair-engram --repair-rank 2 --engram-rank 2 \
+python3 scripts/shard_ds1214_tp4.py --src-dir /models/official-deepseek-1214 \
+  --out-root /models/deepseek-1214-tp4 --repair-engram --repair-rank 2 --engram-rank 2 \
   --link-engram-tables --export-engram-small /tmp/deepseek-engram
 ```
 
@@ -155,7 +159,7 @@ directory to `/tmp/deepseek-engram` on each non-owner. On rank 0, run:
 
 ```bash
 python3 scripts/shard_ds1214_tp4.py --engram-small-from /tmp/deepseek-engram \
-  --out-root /models/deepseek-tp4 --repair-engram --repair-rank 0 --engram-rank 2
+  --out-root /models/deepseek-1214-tp4 --repair-engram --repair-rank 0 --engram-rank 2
 ```
 
 Repeat on ranks 1 and 3 with their own `--repair-rank` and the same
@@ -170,12 +174,19 @@ one table owner. Pass `--no-engram` on **all** ranks to intentionally run withou
 ```bash
 export FUEGO_TP4_IPS="10.0.0.11,10.0.0.12,10.0.0.13,10.0.0.14"
 
-# Ranks 0..3 (pass --http-bind only on rank 0):
+# Rank 0: on a trusted network only.
 ./target/release/fuego serve-ds1214 \
-  --model-dir /models/deepseek-tp4/r0 \
+  --model-dir /models/deepseek-1214-tp4/r0 \
   --rank 0 --topo switch --max-seq 36864 \
   --http-bind 0.0.0.0:18080
 ```
+
+Run the same command on ranks 1–3 with their own `--rank` and matching
+`r1`, `r2`, or `r3` directory; omit `--http-bind` on those ranks. Once all
+ranks are up, check `/health` on rank 0: `engram` should be `true` and
+`weights_checkpoint` should name `DeepSeek-V4.1-Flash-1214` and the commit
+pinned above. A launch using linked tables or unverified inputs without
+release attestation is not a verified 1214 run.
 
 ### HTTP API
 
@@ -194,12 +205,18 @@ The DeepSeek contract harness expects Engram by default; pass `--no-engram` to t
 
 Every number published on [enfuego.dev](https://enfuego.dev) is tied to a 40-character git revision and SHA-256 checksummed benchmark artifacts under `bench/results/`.
 
+The [results registry](bench/results/v1.json) marks `deep4-switch` ready for
+single-user Thinking Off on the verified `DeepSeek-V4.1-Flash-1214` pack with
+Engram enabled. The counted run scored 185/240 on FIRE and averaged 89.99
+tokens/s across the five single-user decode workloads. This does not cover
+Thinking On or shared use.
+
 **[DeepSeek benchmark erratum (2026-12-27)](bench/results/runs/deep4-switch/ERRATUM.md):**
-The [results registry](bench/results/v1.json) listed `DeepSeek-V4.1-Flash-1214`
-as the model card starting on 2026-12-24. The published runs used
-`DeepSeek-V4.1-Flash-1017` without Engram tables. The corrected model card
-points to 1017; the original run artifacts and their recorded metadata are
-unchanged. DeepSeek remains `tuning` until it is benchmarked again.
+The December 24–25 runs used
+[DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017/tree/08c8657f02291e11b6f6b63e0e16014f8e748518)
+without Engram. That is also the checkpoint for the historical `deep4-ring`
+result, which remains `tuning`; the 1214 model card describes the new switch
+result. The original artifacts and their recorded metadata are unchanged.
 
 Before trusting a build or publishing benchmark results, run the automated test suites:
 
