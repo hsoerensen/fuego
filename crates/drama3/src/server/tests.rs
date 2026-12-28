@@ -1372,14 +1372,35 @@ fn lines_for_the_log() {
     post(&h, line("Sesame lost", 20));
 }
 
-/// Counts what the tests of this program hold, for `requests_for_the_memory`.
+/// Counts what the tests of this program hold, for `requests_for_the_memory`, and what each thread does by itself.
 struct Counting;
 static HELD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static MOST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+thread_local! {
+    /// What this thread took and did not give back, and the most of it.
+    static HERE: std::cell::Cell<(isize, isize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+fn count_here(bytes: isize) {
+    HERE.with(|here| {
+        let (held, most) = here.get();
+        here.set((held + bytes, most.max(held + bytes)));
+    });
+}
+
+/// The most memory that this thread holds during `work`, beyond what it held before.
+fn most_here<T>(work: impl FnOnce() -> T) -> (T, usize) {
+    let before = HERE.get().0;
+    HERE.set((before, before));
+    let done = work();
+    (done, (HERE.get().1 - before) as usize)
+}
+
 unsafe impl std::alloc::GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 {
         MOST.fetch_max(HELD.fetch_add(l.size(), Ordering::Relaxed) + l.size(), Ordering::Relaxed);
+        count_here(l.size() as isize);
         std::alloc::System.alloc(l)
     }
     unsafe fn realloc(&self, p: *mut u8, l: std::alloc::Layout, to: usize) -> *mut u8 {
@@ -1388,10 +1409,12 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
         } else {
             HELD.fetch_sub(l.size() - to, Ordering::Relaxed);
         }
+        count_here(to as isize - l.size() as isize);
         std::alloc::System.realloc(p, l, to)
     }
     unsafe fn dealloc(&self, p: *mut u8, l: std::alloc::Layout) {
         HELD.fetch_sub(l.size(), Ordering::Relaxed);
+        count_here(-(l.size() as isize));
         std::alloc::System.dealloc(p, l)
     }
 }
@@ -1955,4 +1978,77 @@ fn a_deletion_keeps_its_place_until_the_engine_has_done_it() {
     assert_eq!(places.available_permits(), 1);
     drop(ask);
     assert_eq!(places.available_permits(), 2);
+}
+
+/// A request whose body has this many pieces of one byte, each `every` after the one before, and its end as long after
+/// the last. The task tells when the server was done with the body. For a paused clock.
+fn slow_request(kind: &str, pieces: usize, every: Duration) -> (Request, tokio::task::JoinHandle<tokio::time::Instant>) {
+    let (to, body) = channel::channel::<Result<&str, std::io::Error>>(1);
+    let client = tokio::spawn(async move {
+        let send = async {
+            for _ in 0..pieces {
+                tokio::time::sleep(every).await;
+                let _ = to.send(Ok(" ")).await;
+            }
+            tokio::time::sleep(every).await;
+        };
+        tokio::select! { _ = to.closed() => {} _ = send => {} }
+        tokio::time::Instant::now()
+    });
+    let body = Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(body));
+    (Request::builder().header("content-type", kind).body(body).unwrap(), client)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_body_has_one_time_limit_for_its_pieces_and_its_end() {
+    let (whole, second) = (IDLE * connection::WHOLE_BODY, Duration::from_secs(1));
+    // The last one before the limit comes less than the idle time before it, and the next one after it.
+    let every = IDLE - second;
+    let before = (whole.as_secs() / every.as_secs()) as usize;
+    for (what, pieces, every, limit) in [("a late piece", usize::MAX, every, whole), ("a late end", before, every, whole), ("no piece", 1, IDLE + second, IDLE)] {
+        let (request, _client) = slow_request("application/json", pieces, every);
+        let began = tokio::time::Instant::now();
+        let refused = connection::read_body(request, &connection::room_for_bodies(), IDLE).await.err().map(|e| e.status);
+        assert_eq!((refused, began.elapsed().as_secs()), (Some(StatusCode::REQUEST_TIMEOUT), limit.as_secs()), "{what}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_is_refused_is_read_no_longer_than_a_body_may_take() {
+    let whole = IDLE * connection::WHOLE_BODY;
+    // The first is refused by its head, the second by its first piece, which finds no room.
+    for (kind, room, status) in [("text/plain", connection::room_for_bodies(), 415), ("application/json", Arc::new(Semaphore::new(0)), 503)] {
+        let (request, client) = slow_request(kind, usize::MAX, IDLE - Duration::from_secs(1));
+        let began = tokio::time::Instant::now();
+        assert_eq!(connection::read_body(request, &room, IDLE).await.err().map(|e| e.status.as_u16()), Some(status));
+        let ended = tokio::time::timeout(2 * whole, client).await.expect("the rest is read without an end").unwrap();
+        assert_eq!((ended - began).as_secs(), whole.as_secs(), "{status}");
+    }
+}
+
+#[tokio::test]
+async fn a_body_takes_no_more_memory_than_it_is_counted_with() {
+    let unit = connection::BODY_UNIT;
+    let pieces = [unit - 100, 200, unit - 150].map(|n| Ok::<_, std::io::Error>(vec![b' '; n]));
+    let request = Request::builder().header("content-type", "application/json").body(Body::from_stream(tokio_stream::iter(pieces))).unwrap();
+    let (body, counted) = connection::read_body(request, &connection::room_for_bodies(), IDLE).await.unwrap();
+    assert_eq!(body.len(), 2 * unit - 50);
+    assert!(body.capacity() <= counted.num_permits() * unit, "{} bytes counted as {} MiB", body.capacity(), counted.num_permits());
+}
+
+#[test]
+fn an_error_quotes_little_of_the_request() {
+    let cx = context(&Arc::default());
+    // A byte that takes six in an error, and as many of them as a text may have in JSON.
+    let most = "\u{7f}".repeat(6 * request::MAX_TEXT_BYTES);
+    let much = "x".repeat(4 << 20);
+    for (what, body) in [
+        ("a text for a number", format!("{{\"input\":\"x\",\"seed\":\"{most}\"}}")),
+        ("a name of a field after the word data", format!("{{\"input\":\"x\",\"model\":\"data\",\"{much}\":1}}")),
+    ] {
+        let (error, held) = most_here(|| request::parse(body.as_bytes(), &cx).map(|_| ()).unwrap_err());
+        assert!(error.status == 400 && error.message.chars().count() <= 404, "{what}: {} {}", error.status, error.message.len());
+        // The longest that the JSON reader may write once, in a buffer that doubles as it grows.
+        assert!(held < 2 * 6 * most.len(), "{what}: {held} bytes");
+    }
 }

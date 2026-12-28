@@ -8,6 +8,7 @@ use fuego_drama3::{build_prompt, SamplerParams, SpokenPart, NUM_CODEBOOKS};
 use serde::de::{Error, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use sha2::{Digest, Sha256};
+use std::fmt::{self, Display, Write};
 use std::sync::Arc;
 
 /// Clips of one voice.
@@ -165,14 +166,29 @@ struct Reference {
     audio: Option<serde::de::IgnoredAny>,
 }
 
-fn bad(message: impl Into<String>) -> ApiError {
-    // It may quote the request.
-    let mut message = message.into();
-    if let Some((end, _)) = message.char_indices().nth(400) {
-        message.truncate(end);
-        message.push_str(" ...");
+/// Keeps the first characters of a text and takes no memory for the rest.
+struct Begin { text: String, left: usize }
+
+impl Write for Begin {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        if let Some((end, _)) = s.char_indices().nth(self.left) {
+            self.text.push_str(&s[..end]);
+            self.left = 0;
+            return Err(fmt::Error);
+        }
+        self.text.push_str(s);
+        self.left -= s.chars().count();
+        Ok(())
     }
-    ApiError::new(StatusCode::BAD_REQUEST, "invalid_request", message)
+}
+
+fn bad(message: impl Display) -> ApiError {
+    // It may quote the request.
+    let mut begin = Begin { text: String::new(), left: 400 };
+    if write!(begin, "{message}").is_err() {
+        begin.text.push_str(" ...");
+    }
+    ApiError::new(StatusCode::BAD_REQUEST, "invalid_request", begin.text)
 }
 
 /// `Ok` if the field is missing or has one of `values`.
@@ -300,8 +316,9 @@ fn sampler(seed: Option<u64>, temperature: Option<f64>, top_p: Option<f64>, top_
     Ok(params)
 }
 
-/// Reads the JSON of a request. Only a clip may be a long string: an error quotes a value that does not belong
-/// where it is, which could take many times the memory of the request.
+/// Reads the JSON of a request. Only the value of a field `data` may be a long string, and no error quotes that one.
+/// An error quotes any other value that does not belong where it is, and the name of an unknown field, which could
+/// take many times the memory of the request.
 fn json<'a, T: Deserialize<'a>>(body: &'a [u8]) -> Result<T, ApiError> {
     let (mut at, mut last) = (0, &body[..0]);
     while let Some(start) = body[at..].iter().position(|&b| b == b'"').map(|n| at + n + 1) {
@@ -310,13 +327,14 @@ fn json<'a, T: Deserialize<'a>>(body: &'a [u8]) -> Result<T, ApiError> {
             end += if body[end] == b'\\' { 2 } else { 1 };
         }
         let end = end.min(body.len());
+        let is_data = last == b"data" && body[at..start - 1].trim_ascii() == b":";
         // An escape has up to six bytes for one.
-        if end - start > 6 * MAX_TEXT_BYTES && last != b"data" {
+        if end - start > 6 * MAX_TEXT_BYTES && !is_data {
             return Err(bad(format!("a text may have at most {MAX_TEXT_BYTES} bytes")));
         }
         (at, last) = ((end + 1).min(body.len()), &body[start..end]);
     }
-    serde_json::from_slice(body).map_err(|e| bad(e.to_string()))
+    serde_json::from_slice(body).map_err(bad)
 }
 
 pub fn parse(body: &[u8], cx: &Context) -> Result<(Line, Delivery), ApiError> {

@@ -1,7 +1,7 @@
 //! Connections and bodies: how many, how long they may be idle, and what they hold until they are done.
 
 use super::ApiError;
-use axum::body::{Body, HttpBody};
+use axum::body::{Body, BodyDataStream, Bytes, HttpBody};
 use axum::extract::connect_info::Connected;
 use axum::extract::{ConnectInfo, Request};
 use axum::http::{header, StatusCode};
@@ -19,7 +19,7 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
-use tokio::time::{sleep, timeout, Instant, Sleep};
+use tokio::time::{sleep, timeout_at, Instant, Sleep};
 use tokio_stream::{Stream, StreamExt};
 
 /// Bytes of a whole request.
@@ -27,7 +27,7 @@ pub const MAX_BODY_BYTES: usize = 32 << 20;
 /// More connections wait in the system's queue until one ends.
 const MAX_CONNECTIONS: usize = 512;
 /// Bodies on their way and not yet read are counted in units of this many bytes, as they arrive.
-const BODY_UNIT: usize = 1 << 20;
+pub const BODY_UNIT: usize = 1 << 20;
 /// For all bodies together.
 pub const MAX_BODIES_BYTES: usize = 512 << 20;
 /// What the system may keep of an answer for a slow client. Small, so that a client that reads at all is seen to
@@ -35,8 +35,8 @@ pub const MAX_BODIES_BYTES: usize = 512 << 20;
 const SEND_BUFFER: u32 = 256 << 10;
 /// An answer goes to the connection in pieces of this size.
 const PIECE: usize = 64 << 10;
-/// A body may take this many times the idle time in all.
-const WHOLE_BODY: u32 = 20;
+/// A body may take this many times the idle time in all, with its end and with what is read after a refusal.
+pub const WHOLE_BODY: u32 = 20;
 
 /// Since when a connection has had no request; None while it has one.
 #[derive(Clone)]
@@ -273,10 +273,18 @@ pub fn room_for_bodies() -> Arc<Semaphore> {
     Arc::new(Semaphore::new(MAX_BODIES_BYTES / BODY_UNIT))
 }
 
+/// The next piece of a body, or its end, and None if that took too long: `idle` since the last one, or past `end`.
+async fn next_piece(from: &mut BodyDataStream, idle: Duration, end: Instant) -> Option<Option<Result<Bytes, axum::Error>>> {
+    let piece = timeout_at(end.min(Instant::now() + idle), from.next()).await.ok()?;
+    // What is there already comes also when the time is over.
+    (Instant::now() < end).then_some(piece)
+}
+
 /// Reads a JSON body, and takes room for it as it comes, so that a client that only announces one takes none.
 /// What is refused before its end is still read and thrown away: a client that is sending would otherwise see a
 /// broken connection and not the reason.
 pub async fn read_body(request: Request, room: &Arc<Semaphore>, idle: Duration) -> Result<(Vec<u8>, OwnedSemaphorePermit), ApiError> {
+    let end = Instant::now() + idle * WHOLE_BODY;
     let kind = request.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
     // Also keeps web pages from sending requests: a browser asks before it sends this type to another site.
     let is_json = kind.split(';').next().unwrap().trim().eq_ignore_ascii_case("application/json");
@@ -292,12 +300,11 @@ pub async fn read_body(request: Request, room: &Arc<Semaphore>, idle: Duration) 
         let mut body = Vec::new();
         let mut taken = room.clone().try_acquire_many_owned(0).expect("never closed");
         let slow = || ApiError::new(StatusCode::REQUEST_TIMEOUT, "invalid_request", "the request took too long to arrive");
-        let end = Instant::now() + idle * WHOLE_BODY;
         loop {
-            let piece = match timeout(idle, from.next()).await {
-                Ok(Some(piece)) if Instant::now() < end => piece.map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "invalid_request", "the body broke off"))?,
-                Ok(None) => return Ok((body, taken)),
-                _ => return Err(slow()),
+            let piece = match next_piece(&mut from, idle, end).await {
+                Some(Some(piece)) => piece.map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "invalid_request", "the body broke off"))?,
+                Some(None) => return Ok((body, taken)),
+                None => return Err(slow()),
             };
             let bytes = body.len() + piece.len();
             if bytes > MAX_BODY_BYTES {
@@ -309,14 +316,15 @@ pub async fn read_body(request: Request, room: &Arc<Semaphore>, idle: Duration) 
                 Err(_) => break ApiError::busy("too many requests are on their way; try again later"),
             }
             if body.capacity() < bytes {
-                body.reserve_exact(BODY_UNIT.max(piece.len()));
+                // Whole units, so that the body never has more memory than it has taken room for.
+                body.reserve_exact(bytes.next_multiple_of(BODY_UNIT) - body.len());
             }
             body.extend_from_slice(&piece);
         }
     };
     tokio::spawn(async move {
         let mut left = 2 * MAX_BODY_BYTES;
-        while let Ok(Some(Ok(piece))) = timeout(idle, from.next()).await {
+        while let Some(Some(Ok(piece))) = next_piece(&mut from, idle, end).await {
             left = left.saturating_sub(piece.len());
             if left == 0 {
                 break;
