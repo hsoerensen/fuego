@@ -343,6 +343,7 @@ struct BatchReq {
     prefill_ms: f64,
     t_dec: Instant,
     rounds: usize,
+    peak_accept_width: usize,
     draft_ms: f64,
     verify_ms: f64,
     stream_tx: Option<tokio::sync::mpsc::UnboundedSender<StreamItem>>,
@@ -396,9 +397,17 @@ struct DsAppState {
     topo_label: String,
     max_seq: usize,
     prefill_chunk_tokens: usize,
+    attention: Arc<DsAttentionGeometry>,
     vocab_size: usize,
     engram_loaded: bool,
     weights_checkpoint: Option<Arc<DeepSeekCheckpoint>>,
+}
+
+#[derive(serde::Serialize)]
+struct DsAttentionGeometry {
+    sliding_window: usize,
+    index_topk: usize,
+    compress_ratios: Vec<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1215,6 +1224,7 @@ fn run_ds1214_worker_loop(
                     prefill_ms,
                     t_dec: Instant::now(),
                     rounds: 0,
+                    peak_accept_width: 0,
                     draft_ms: 0.0,
                     verify_ms: 0.0,
                     stream_tx,
@@ -1490,6 +1500,7 @@ fn run_ds1214_worker_loop(
                                     prefill_ms: apf_ms,
                                     t_dec: Instant::now(),
                                     rounds: 0,
+                                    peak_accept_width: 0,
                                     draft_ms: 0.0,
                                     verify_ms: 0.0,
                                     stream_tx: job.stream_tx,
@@ -1695,7 +1706,8 @@ fn run_ds1214_worker_loop(
                             runner.reset_profile();
                         }
 
-                        let mut accepted_all: Vec<(usize, Vec<u32>, bool)> = Vec::with_capacity(b);
+                        let spec_batch_width = k_user.iter().filter(|&&k| k > 0).count();
+                        let mut accepted_all: Vec<(usize, Vec<u32>, bool, bool)> = Vec::with_capacity(b);
                         for i in 0..b {
                             let ignore_eos = batch_ignores_eos(i);
                             let base = u_base[i];
@@ -1732,16 +1744,19 @@ fn run_ds1214_worker_loop(
                                 slot_seqs[sid].push(tk);
                             }
                             runner.commit_batch_verify_slot(slot_refs[i], poss[i], n_commit, base);
-                            accepted_all.push((n_commit, emitted, hit_eos));
+                            accepted_all.push((n_commit, emitted, hit_eos, n_match > 0));
                         }
                         drop(slot_refs);
 
                         if rank == 0 {
                             let mut keep: Vec<BatchReq> = Vec::with_capacity(active.len());
                             for (i, mut req) in active.into_iter().enumerate() {
-                                let (n_commit, emitted, hit_eos) = std::mem::take(&mut accepted_all[i]);
+                                let (n_commit, emitted, hit_eos, matched_draft) = std::mem::take(&mut accepted_all[i]);
                                 req.kv_len += n_commit;
                                 req.rounds += 1;
+                                if matched_draft {
+                                    req.peak_accept_width = req.peak_accept_width.max(spec_batch_width);
+                                }
                                 req.draft_ms += this_draft_ms;
                                 req.verify_ms += this_ver_ms;
                                 for tk in emitted {
@@ -1754,7 +1769,8 @@ fn run_ds1214_worker_loop(
                                 let done_len = req.out_ids.len() >= req.max_tokens || req.kv_len + bs + 2 >= BATCH_MAX_SEQ;
                                 if hit_eos || done_len {
                                     free_slots.push(req.slot_id);
-                                    req.finish(hit_eos, format!("ds1214-tp4-{}-bdspark{}", topo_label, b), true);
+                                    let mode = format!("ds1214-tp4-{topo_label}-bdspark{b}a{}", req.peak_accept_width);
+                                    req.finish(hit_eos, mode, true);
                                 } else {
                                     keep.push(req);
                                 }
@@ -2073,6 +2089,7 @@ async fn handle_health(State(st): State<DsAppState>) -> impl IntoResponse {
         "model": DS_MODEL_ID,
         "max_model_len": st.max_seq,
         "prefill_chunk_tokens": st.prefill_chunk_tokens,
+        "attention": st.attention.as_ref(),
         "engram": st.engram_loaded,
         "weights_checkpoint": st.weights_checkpoint.as_deref(),
         "default_reasoning_effort": "none",
@@ -2663,6 +2680,11 @@ pub fn run_serve_ds1214(
     let vocab_size = runner.cfg.vocab_size;
     let prefill_chunk_tokens = runner.scratch.max_t;
     let weights_checkpoint = runner.weights_checkpoint.take().map(Arc::new);
+    let attention = Arc::new(DsAttentionGeometry {
+        sliding_window: runner.cfg.sliding_window,
+        index_topk: runner.cfg.index_topk,
+        compress_ratios: runner.cfg.compress_ratios.clone(),
+    });
     let worker_send = DsWorkerSend(runner, dspark);
     std::thread::spawn(move || {
         worker_send.run(tl_worker, rx);
@@ -2674,6 +2696,7 @@ pub fn run_serve_ds1214(
         topo_label,
         max_seq,
         prefill_chunk_tokens,
+        attention,
         vocab_size,
         engram_loaded,
         weights_checkpoint,
@@ -2815,6 +2838,14 @@ mod tests {
         }
     }
 
+    fn test_attention_geometry() -> Arc<DsAttentionGeometry> {
+        Arc::new(DsAttentionGeometry {
+            sliding_window: 128,
+            index_topk: 512,
+            compress_ratios: vec![0, 4, 128],
+        })
+    }
+
     #[tokio::test]
     async fn ds_exact_prefill_http_inputs() {
         use std::io::{Read, Write};
@@ -2828,6 +2859,7 @@ mod tests {
             topo_label: "switch".into(),
             max_seq: 131_089,
             prefill_chunk_tokens: 5632,
+            attention: test_attention_geometry(),
             vocab_size: 129_280,
             engram_loaded: false,
             weights_checkpoint: None,
@@ -2981,6 +3013,7 @@ mod tests {
                 prefill_ms: 0.0,
                 t_dec: Instant::now(),
                 rounds: 1,
+                peak_accept_width: 0,
                 draft_ms: 0.0,
                 verify_ms: 0.0,
                 stream_tx,
@@ -3052,6 +3085,7 @@ mod tests {
             topo_label: "switch".to_owned(),
             max_seq: 1024,
             prefill_chunk_tokens: 512,
+            attention: test_attention_geometry(),
             vocab_size: 128,
             engram_loaded: false,
             weights_checkpoint: None,

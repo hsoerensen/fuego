@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -19,6 +20,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import ci_gate  # noqa: E402
+import spark_parity  # noqa: E402
 import spark_speed  # noqa: E402
 
 PASSED = {g: ("passed", "") for g in ci_gate.HOST_GATES + ci_gate.LIVE_GATES}
@@ -124,17 +126,24 @@ def sessions(commits=None, slow=1.0, order=spark_speed.ORDER):
     out = []
     for i, build in enumerate(order):
         samples = []
-        for rnd in range(spark_speed.ROUNDS):
+        for rnd in range(0 if build == "warmup" else spark_speed.ROUNDS):
             speed = (slow if build == "head" else 1.0) * (1 + 0.01 * rnd)
             for name, _, _ in spark_speed.WORKLOADS:
                 samples.append({
                     "workload": name, "prompt_sha256": name, "prompt_tokens": 95, "completion_tokens": 256,
+                    "generated_tokens": 256, "finish_reason": "length",
                     "cached_prefix_tokens": 68, "rounds": 44, "decode_tps": 50.0 * speed, "rounds_per_s": 9.4 * speed,
                 })
         out.append({
-            "build": build, "commit": commits[build], "started": 1000.0 + 100 * i, "machine": "m",
-            "binary_sha256": build, "model": "muse-glimmer-1.5-30b-nvfp4", "tp_size": 1, "samples": samples,
+            "build": build, "commit": commits["base" if build == "warmup" else build],
+            "started": 1000.0 + 100 * i, "machine": "m", "server_pid": 100 + i,
+            "binary_sha256": "base" if build == "warmup" else build,
+            "model": "muse-glimmer-1.5-30b-nvfp4", "tp_size": 1, "samples": samples,
         })
+        if build == "warmup":
+            out[-1]["warmup_workloads"] = [name for name, _, _ in spark_speed.WORKLOADS] * spark_speed.WARMUP_ROUNDS
+        else:
+            out[-1]["warmup_samples"] = [dict(x) for x in samples[:len(spark_speed.WORKLOADS)]]
     return out
 
 
@@ -164,12 +173,15 @@ class TestSpeed(unittest.TestCase):
         self.check("failed", "tok/s (-10.0%)", data)
 
     def test_session_order(self):
-        for order in ([], ["base"] * 4, ["base", "head"], ["base", "base", "head", "head"], ["base", "head", "head"]):
+        for order in ((), ("base", "head", "head", "base"), ("warmup", "base", "head"),
+                      ("warmup", "head", "base", "base", "head")):
             self.check("inconclusive", "needs sessions in the order", sessions(order=order))
         data = sessions()
-        data[3]["started"] += 3 * 3600
+        data[-1]["started"] += 3 * 3600
         self.check("inconclusive", "within two hours", data)
-        self.check("inconclusive", "time order", sessions()[::-1])
+        data = sessions()
+        data[0]["started"] = data[-1]["started"]
+        self.check("inconclusive", "time order", data)
 
     def test_sessions_must_match(self):
         for key in ("machine", "model", "tp_size", "commit", "binary_sha256"):
@@ -177,9 +189,38 @@ class TestSpeed(unittest.TestCase):
             data[1][key] = "other"
             self.check("inconclusive", "", data)
 
+    def test_throwaway_session_must_warm_the_exact_base_without_samples(self):
+        for key in ("commit", "binary_sha256"):
+            data = sessions()
+            data[0][key] = "other"
+            self.check("inconclusive", "warmup did not run the measured base binary", data)
+        data = sessions()
+        data[0]["samples"].append(data[1]["samples"][0])
+        self.check("inconclusive", "unmeasured workload passes", data)
+        data[0]["samples"].clear()
+        data[0]["warmup_workloads"].pop()
+        self.check("inconclusive", "unmeasured workload passes", data)
+
+    def test_process_warmup_is_required_and_validated_but_its_speed_does_not_count(self):
+        data = sessions()
+        data[1]["warmup_samples"][0].update(decode_tps=5.0, rounds_per_s=1.0)
+        data[2]["host_activity"] = {"load_average_start": [9, 8, 7], "processes_started": 60000}
+        self.check("passed", "process warm-ups excluded", data)
+        data[1]["warmup_samples"][0]["cached_prefix_tokens"] += 1
+        self.check("inconclusive", "process warm-up does not match", data)
+        data[1]["warmup_samples"][0].update(cached_prefix_tokens=68, generated_tokens=255)
+        self.check("inconclusive", "generated 255/256", data)
+        data[2].pop("warmup_samples")
+        self.check("inconclusive", "needs one unmeasured process warm-up pass", data)
+
+    def test_measured_base_must_restart_after_warmup(self):
+        data = sessions()
+        data[1]["server_pid"] = data[0]["server_pid"]
+        self.check("inconclusive", "separate server process", data)
+
     def test_requests_must_match(self):
         for key in ("prompt_sha256", "prompt_tokens", "completion_tokens", "cached_prefix_tokens"):
-            for value in (7, None):
+            for value in ((7,) if key == "completion_tokens" else (7, None)):
                 data = sessions()
                 for s in data:
                     if s["build"] == "head":
@@ -190,12 +231,32 @@ class TestSpeed(unittest.TestCase):
         data[2]["samples"].pop()
         self.check("inconclusive", "every workload", data)
 
+    def test_speed_receipt_rejects_unproven_or_mismatched_generated_lengths(self):
+        for generated, finish, detail in (
+            (None, "length", "generated None/256"),
+            (255, "length", "generated 255/256"),
+            (257, "stop", "generated 257/256"),
+            (255, "stop", "requests differ in generated_tokens"),
+        ):
+            with self.subTest(generated=generated, finish=finish):
+                data = sessions()
+                data[1]["samples"][0].update(generated_tokens=generated, finish_reason=finish)
+                for s in data[1:]:
+                    for sample in s["samples"]:
+                        sample["completion_tokens"] = 255
+                self.check("inconclusive", detail, data)
+        data = sessions()
+        for s in data[1:]:
+            for sample in s["samples"]:
+                sample["completion_tokens"] = 257
+        self.check("inconclusive", "inconsistent completion: visible count 257, generated 256", data)
+
     def test_spread(self):
         for field, label in (("decode_tps", "tok/s"), ("rounds_per_s", "rounds/s")):
             data = sessions()
-            data[0]["samples"][0][field] *= 0.95
+            data[1]["samples"][0][field] *= 0.95
             self.check("inconclusive", f"code_python: base {label} varies by", data)
-            data[0]["samples"][0][field] = 0
+            data[1]["samples"][0][field] = 0
             self.check("inconclusive", "no usable timing", data)
 
     def test_expected_builds(self):
@@ -218,7 +279,7 @@ class TestSpeed(unittest.TestCase):
                 else:
                     self.assertRaises(ci_gate.GateError, spark_speed.server_pid)
 
-    def test_measure_allows_empty_reset_and_warmup(self):
+    def test_fresh_process_logs_its_first_pass_but_only_counts_the_next_two(self):
         import sse_reader  # noqa: E402
 
         class _FakeSSEResp:
@@ -229,8 +290,9 @@ class TestSpeed(unittest.TestCase):
             def __exit__(self, *a):
                 return False
 
-        def make_stream(empty: bool, max_tok: int):
-            ct = 0 if empty else max_tok
+        def make_stream(empty: bool, max_tok: int, cold=False, cached=0, short=False):
+            generated = max_tok - short
+            ct = 0 if empty else generated - 1
             lines = []
             if not empty:
                 text_ev = {
@@ -244,18 +306,19 @@ class TestSpeed(unittest.TestCase):
                 "id": "spark-stream",
                 "object": "chat.completion.chunk",
                 "model": "muse",
-                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop" if empty else "length"}],
                 "usage": {
                     "prompt_tokens": 16, "completion_tokens": ct, "total_tokens": 16 + ct,
-                    "prompt_tokens_details": {"cached_tokens": 0},
+                    "prompt_tokens_details": {"cached_tokens": cached},
                     "completion_tokens_details": {"reasoning_tokens": 0},
                 },
                 "timings": {
-                    "mode": "tp1-dflash2", "prompt_tokens": 16, "cached_prefix_tokens": 0,
-                    "completion_tokens": ct + (1 if empty else 0),
+                    "mode": "tp1-dflash2", "prompt_tokens": 16, "cached_prefix_tokens": cached,
+                    "completion_tokens": generated,
                     "prefill_ms": 5.0, "decode_ms": 100.0 if not empty else 0.0,
                     "tok_per_sec": 50.0 if not empty else 0.0,
-                    "rounds": 10 if not empty else 0, "avg_tok_per_round": 2.0 if not empty else 0.0,
+                    "rounds": (99 if cold else 10) if not empty else 0,
+                    "avg_tok_per_round": 2.0 if not empty else 0.0,
                     "draft_ms_avg": 1.0 if not empty else 0.0, "verify_ms_avg": 2.0 if not empty else 0.0,
                     "saguaro_hits": 0, "saguaro_misses": 0,
                 },
@@ -263,32 +326,66 @@ class TestSpeed(unittest.TestCase):
             lines.extend([f"data: {json.dumps(last)}\n".encode("utf-8"), b"\n", b"data: [DONE]\n", b"\n"])
             return lines
 
-        calls = [0]
+        seen = set()
+        has_prefix = False
+
         def fake_urlopen(req, timeout=None):
-            calls[0] += 1
+            nonlocal has_prefix
             body = json.loads(req.data.decode("utf-8"))
-            # Call 1 = 1-token AR reset (empty ok), call 2 = unmeasured warmup (empty ok), calls 3.. = measured
-            return _FakeSSEResp(make_stream(empty=(calls[0] <= 2), max_tok=body["max_tokens"]))
+            if body.get("use_spec") is False:
+                has_prefix = False
+                return _FakeSSEResp(make_stream(empty=True, max_tok=1))
+            prompt = body["messages"][0]["content"]
+            cold = prompt not in seen
+            seen.add(prompt)
+            cached = 8 if has_prefix else 0
+            has_prefix = True
+            return _FakeSSEResp(make_stream(empty=False, max_tok=body["max_tokens"], cold=cold, cached=cached))
 
         with mock.patch.object(spark_speed, "server_pid", return_value=os.getpid()), \
              mock.patch.object(spark_speed, "get_health", return_value={"model": "muse", "tp_size": 1}), \
              mock.patch.object(spark_speed, "detect_model_info", return_value=("muse", 36864, ["none"])), \
+             mock.patch.object(spark_speed, "host_activity", side_effect=[
+                 (None, None), (None, None), ((0.1, 0.2, 0.3), 1000), ((1.1, 1.2, 1.3), 1750),
+             ]), \
              mock.patch.object(sse_reader.urllib.request, "urlopen", side_effect=fake_urlopen):
-            pid, sess = spark_speed.measure("http://127.0.0.1:18080", "head", "a" * 40)
-        self.assertEqual(pid, os.getpid())
-        self.assertEqual(len(sess["samples"]), len(spark_speed.WORKLOADS) * spark_speed.ROUNDS)
+            _, warmup = spark_speed.measure("http://127.0.0.1:18080", "warmup", "b" * 40)
+            seen.clear()  # Fresh process for the first measured session.
+            _, sess = spark_speed.measure("http://127.0.0.1:18080", "base", "b" * 40)
+        self.assertEqual(warmup["samples"], [])
+        names = [name for name, _, _ in spark_speed.WORKLOADS]
+        self.assertEqual(warmup["warmup_workloads"], names * spark_speed.WARMUP_ROUNDS)
+        self.assertEqual([(x["workload"], x["rounds"]) for x in sess["warmup_samples"]],
+                         [(name, 99) for name in names])
+        self.assertEqual(sess["host_activity"], {
+            "load_average_start": (0.1, 0.2, 0.3), "load_average_end": (1.1, 1.2, 1.3), "processes_started": 750,
+        })
+        self.assertEqual(
+            [(s["workload"], s["rounds"], s["cached_prefix_tokens"], s["completion_tokens"], s["generated_tokens"])
+             for s in sess["samples"]],
+            [(name, 10, 8 if i else 0, 255, 256) for _ in range(2) for i, name in enumerate(names)],
+        )
         # A measured workload returning empty completion must still fail.
-        calls[0] = 0
-        def empty_measured_urlopen(req, timeout=None):
-            calls[0] += 1
-            body = json.loads(req.data.decode("utf-8"))
-            return _FakeSSEResp(make_stream(empty=(calls[0] == 3), max_tok=body["max_tokens"]))
+        def invalid_workload(kind):
+            def fake(req, timeout=None):
+                body = json.loads(req.data.decode("utf-8"))
+                reset = body.get("use_spec") is False
+                return _FakeSSEResp(make_stream(empty=reset or kind == "empty", max_tok=body["max_tokens"],
+                                                short=not reset and kind == "short"))
+            return fake
         with mock.patch.object(spark_speed, "server_pid", return_value=os.getpid()), \
              mock.patch.object(spark_speed, "get_health", return_value={"model": "muse", "tp_size": 1}), \
              mock.patch.object(spark_speed, "detect_model_info", return_value=("muse", 36864, ["none"])), \
-             mock.patch.object(sse_reader.urllib.request, "urlopen", side_effect=empty_measured_urlopen):
+             mock.patch.object(sse_reader.urllib.request, "urlopen", side_effect=invalid_workload("empty")):
             with self.assertRaisesRegex(RuntimeError, "no visible content tokens received"):
                 spark_speed.measure("http://127.0.0.1:18080", "head", "a" * 40)
+        with mock.patch.object(spark_speed, "server_pid", return_value=os.getpid()), \
+             mock.patch.object(spark_speed, "get_health", return_value={"model": "muse", "tp_size": 1}), \
+             mock.patch.object(spark_speed, "detect_model_info", return_value=("muse", 36864, ["none"])), \
+             mock.patch.object(sse_reader.urllib.request, "urlopen", side_effect=invalid_workload("short")):
+            for build in ("warmup", "head"):
+                with self.subTest(build=build), self.assertRaisesRegex(ci_gate.GateError, "generated 255/256"):
+                    spark_speed.measure("http://127.0.0.1:18080", build, "a" * 40)
 
     def test_spark_speed_strict_health_and_detect_model_info(self):
         import sse_reader  # noqa: E402
@@ -339,21 +436,210 @@ class TestSpeed(unittest.TestCase):
 
 
 class FakeServer(BaseHTTPRequestHandler):
+    model = "muse-glimmer-1.5-30b-nvfp4"
+    deep_model = "deepseek-v4.1-flash"
+    quality_keys = dict(zip(
+        (problem for arm in spark_parity.quality_tasks() for problem, _ in arm),
+        (405, 833, 90, 369, 433, 864, 78, 504, 633, 754, 115, 513,
+         9, 23, 50, 48, 13, 31, 76, 51, 19, 34, 79, 45),
+        strict=True,
+    ))
+
     def reply(self, body):
         self.send_response(200)
         self.end_headers()
         self.wfile.write(json.dumps(body).encode())
 
     def do_GET(self):
-        model = "muse-glimmer-1.5-30b-nvfp4"
-        self.reply({"model": model, "tp_size": 1} if self.path == "/health" else {"data": [{"id": model}]})
+        model = self.server.model
+        deep = model == self.deep_model
+        if self.path == "/health":
+            health = {"model": model, "tp_size": 4 if deep else 1}
+            if deep and self.server.scenario != "no-attention":
+                health["attention"] = {"index_topk": 512, "compress_ratios": [0, 1, 2], "sliding_window": 128}
+            if not deep:
+                health.update(prefill_chunk_tokens=1024, draft_history_tokens=2048)
+            self.reply(health)
+        else:
+            self.reply({"data": [{"id": model}]})
 
     def do_POST(self):
-        self.rfile.read(int(self.headers["Content-Length"]))
-        self.reply({"choices": [{"message": {"content": "x"}}], "timings": {}})
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path == "/tokenize":
+            self.reply({"count": len(body["prompt"].split())})
+            return
+        model, scenario = self.server.model, self.server.scenario
+        with self.server.arrival_lock:
+            n = self.server.arrivals
+            self.server.arrivals += 1
+        spec = body["use_spec"]
+        ct = body["max_tokens"]
+        prompt = body["messages"][0]["content"]
+        pt = len(prompt.split()) + 8
+        setup, draft = ("ds1214-tp4-switch", "dspark") if model == self.deep_model else ("tp1", "dflash2")
+        forced = body["ignore_eos"]
+        quality = not forced and ct == 256
+        quality_index = n - (1 if scenario == "quality-only" else 27)
+        if quality:
+            if not (spec and body["temperature"] == 0 and body["reasoning_effort"] == "none"):
+                self.send_error(400)
+                return
+            width = 4 if quality_index >= 24 else 1
+        else:
+            width = 4 if forced and n >= 13 else (2 if forced and n >= 9 else 1)
+        if width == 1 or scenario == "no-batch":
+            suffix = draft if spec else "ar"
+        else:
+            wrong_width = scenario == ("quality-width3" if quality else "c4-width3")
+            actual_width = 3 if (wrong_width or scenario == "earlier-width4") and width == 4 else width
+            accepted_width = 1 if quality and scenario == "quality-narrower-acceptance" else actual_width
+            if scenario == "earlier-width4" and width == 4:
+                accepted_width = 4
+            mode = "bdspark" if model == self.deep_model else "dflash2-batch"
+            suffix = f"{mode}{actual_width}a{accepted_width}"
+        mismatch = ((scenario == "late-repeat" and n == 1)
+                    or (scenario == "spec-only" and forced and spec and width == 1)
+                    or (scenario == "c4-only" and width == 4))
+        finish = "length"
+        if not forced and (n == 17 or (n == 18 and scenario != "eos-only")):
+            ct -= 1
+            finish = "stop"
+        eos_pair = not forced and ct == 64 and n in (19, 20)
+        if quality:
+            question = prompt.splitlines()[-2]
+            key = self.quality_keys[question]
+            finish, text, ct = "stop", f"Calculation.\n{key}\n", 12
+            if scenario == "quality-one-loss" and quality_index >= 24 and key == 405:
+                text = " "
+            if scenario in ("quality-prefill-stop", "quality-invalid-prefill-stop") and (
+                (width == 4 and key == 405) if model == self.deep_model else quality_index == 0
+            ):
+                suffix, ct, text = ("batch" if model == self.deep_model else "specsched"), 0, ""
+                if scenario == "quality-invalid-prefill-stop":
+                    finish = "length"
+            if scenario == "quality-two-loss" and quality_index >= 24 and key == 405:
+                finish, ct = "length", 256
+            if scenario == "quality-two-loss" and quality_index >= 24 and key == 833:
+                text = f"The answer is {key}. Check 2."
+            if scenario == "quality-unsupported-form" and quality_index >= 24 and key in (405, 833):
+                text = f"= -**{key}**" if key == 405 else f": −**{key}**"
+            if scenario == "quality-partial":
+                if quality_index >= 24 and key == 433:
+                    self.send_error(503)
+                    return
+                if (quality_index < 24 and key == 405) or (quality_index >= 24 and key == 833):
+                    text = "1"
+            if scenario == "quality-low" and quality_index % 24 < 3:
+                text = f"{key + 1}"
+        else:
+            if eos_pair and scenario in ("eos-short-cap", "eos-hidden-cap", "eos-stop-at-cap", "eos-generated-difference"):
+                ct = 63
+                if scenario in ("eos-stop-at-cap", "eos-generated-difference"):
+                    finish = "stop"
+            text = "word " * (ct - 1) + ("other" if mismatch else "word")
+        generated = ct
+        if quality and scenario == "quality-zero-count" and quality_index >= 24 and key == 405:
+            generated = ct = 0
+        if quality and scenario == "quality-zero-visible" and quality_index == 0:
+            ct = 0
+        if quality and scenario == "quality-zero-rounds" and quality_index == 0:
+            generated, ct, text = 0, 0, ""
+        if eos_pair and (scenario in ("eos-hidden-cap", "eos-stop-at-cap")
+                         or (scenario == "eos-generated-difference" and spec)):
+            generated = 64
+        if quality and scenario == "quality-stop-at-budget" and quality_index >= 24 and key in (405, 833):
+            generated = 256
+            ct = 255 if key == 405 else generated  # Muse can hide a generated control token.
+        rounds = ct // 2 if spec else ct
+        if quality and scenario == "quality-zero-rounds" and quality_index == 0:
+            rounds = 1
+        avg = (2.0 if spec else 1.0) if ct else 0.0
+        if suffix == "specsched":
+            avg = 1.0
+        if scenario == "no-batch-accepts" and suffix.startswith("bdspark"):
+            rounds = ct - 1
+            avg = ct / rounds
+        common = {"id": "test", "object": "chat.completion.chunk", "model": model}
+        first = common | {"choices": [{"index": 0, "delta": {"content": text}, "finish_reason": None}]}
+        last = common | {
+            "choices": [{"index": 0, "delta": {}, "finish_reason": finish}],
+            "usage": {
+                "prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct,
+                "prompt_tokens_details": {"cached_tokens": 0},
+                "completion_tokens_details": {"reasoning_tokens": 0},
+            },
+            "timings": {
+                "mode": f"{setup}-{suffix}", "prompt_tokens": pt, "cached_prefix_tokens": 0,
+                "completion_tokens": generated, "prefill_ms": 5.0, "decode_ms": 100.0,
+                "tok_per_sec": 50.0, "rounds": rounds,
+                "avg_tok_per_round": avg, "draft_ms_avg": 1.0 if spec and rounds else 0.0,
+                "verify_ms_avg": 2.0 if rounds else 0.0, "saguaro_hits": 0, "saguaro_misses": 0,
+            },
+        }
+        if quality and scenario == "quality-http-error" and quality_index == 0:
+            self.send_error(503)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        if text:
+            self.wfile.write(f"data: {json.dumps(first)}\n\n".encode())
+            self.wfile.flush()
+        if width > 1 and not quality:
+            self.server.waves[(n - 9) // 2 if width == 2 else 2].wait(timeout=3)
+            time.sleep(0.025)
+        self.wfile.write(f"data: {json.dumps(last)}\n\ndata: [DONE]\n\n".encode())
 
     def log_message(self, *args):
         pass
+
+
+class TestQualityScoring(unittest.TestCase):
+    def test_last_line_requires_a_bare_answer_or_explicit_assignment(self):
+        other = "other form or number"
+        for text, finish, kind in (
+            ("405", "stop", None),
+            ("137 + 268 = 405\r\n \r\n", "stop", None),
+            ("Workings.\nResult: 405", "stop", None),
+            ("405\nNo final answer.", "stop", other),
+            ("405\n3", "stop", other),
+            ("405 then 2", "stop", other),
+            ("-405", "stop", other),
+            ("- 405", "stop", other),
+            ("= -405", "stop", other),
+            ("x = - 405", "stop", other),
+            ("-**405**", "stop", other),
+            ("**405**", "stop", other),
+            ("1,405", "stop", other),
+            (r"1\,405", "stop", other),
+            ("1e+405", "stop", other),
+            ("405.5", "stop", other),
+            (".405", "stop", other),
+            ("405.", "stop", other),
+            ("The result is 405", "stop", other),
+            ("= 0405", "stop", other),
+            ("1 405", "stop", other),
+            ("x = 1 405", "stop", other),
+            (r"-\boxed{405}", "stop", other),
+            ("٤٠٥", "stop", other),
+            ("４05", "stop", other),
+            ("1\u00a0405", "stop", other),
+            (" 405", "stop", other),
+            ("405\t", "stop", other),
+            ("", "stop", other),
+            ("405", "length", "cut off at the budget"),
+        ):
+            with self.subTest(text=text, finish=finish):
+                result = {"_text": text, "finish_reason": finish, "timings": {"completion_tokens": 255}}
+                miss = spark_parity.quality_miss(result, 405)
+                self.assertEqual(miss.split("; last line ")[0] if miss else None, kind)
+
+    def test_miss_preview_is_bounded_and_escaped(self):
+        text = "discard this line\n" + ("x" * 100) + "\t3"
+        result = {"_text": text, "finish_reason": "stop", "timings": {"completion_tokens": 12}}
+        miss = spark_parity.quality_miss(result, 405)
+        self.assertEqual(json.loads(miss.split("; last line ")[1]), ("x" * 78) + "\t3")
+        self.assertNotIn("\t", miss)
 
 
 class TestScript(unittest.TestCase):
@@ -377,7 +663,8 @@ class TestScript(unittest.TestCase):
         nvcc = "/usr/local/cuda/bin/nvcc"
         self.assertEqual(script.count(nvcc), 1)
         self.write("scripts/ci_spark.sh", script.replace(nvcc, str(self.bin / "nvcc")))
-        for name in ("scripts/ci_gate.py", "scripts/spark_speed.py", "bench/ds1214_head_to_head.py", "bench/sse_reader.py", "bench/results/v1.json"):
+        for name in ("scripts/ci_gate.py", "scripts/spark_speed.py", "scripts/spark_parity.py",
+                     "bench/ds1214_head_to_head.py", "bench/sse_reader.py", "bench/results/v1.json"):
             self.write(name, (ROOT / name).read_text(encoding="utf-8"))
         self.write("bench/results/validate.py", "")
         for test in ("bench/results/test_validate.py", "scripts/test_ci_gate.py"):
@@ -423,18 +710,27 @@ class TestScript(unittest.TestCase):
         self.write(name, text)
         self.commit()
 
-    def serve(self):
+    def serve(self, *, scenario="equal", deep=False):
         server = ThreadingHTTPServer(("127.0.0.1", 0), FakeServer)
+        server.model = FakeServer.deep_model if deep else FakeServer.model
+        server.scenario = scenario
+        server.arrival_lock = threading.Lock()
+        server.arrivals = 0
+        server.waves = [threading.Barrier(n) for n in (2, 2, 4)]
         threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         return ["--url", f"http://127.0.0.1:{server.server_port}"]
 
-    def speed(self, slow=1.0, **commits):
+    def speed(self, slow=1.0, *, deep=False, **commits):
         """Arguments with a measurement of main against HEAD."""
         built = {"base": self.git("rev-parse", "main"), "head": self.git("rev-parse", "HEAD"), **commits}
         path = self.tmp / "speed.json"
-        path.write_text(json.dumps({"sessions": sessions(built, slow)}), encoding="utf-8")
+        data = sessions(built, slow)
+        if deep:
+            for session in data:
+                session.update(model=FakeServer.deep_model, tp_size=4)
+        path.write_text(json.dumps({"sessions": data}), encoding="utf-8")
         return ["--speed-file", str(path)]
 
     def run_gate(self, *args, base="main"):
@@ -464,19 +760,213 @@ class TestScript(unittest.TestCase):
         self.assertEqual((code, receipt["overall_status"]), (0, "PASSED"), out)
         self.assertEqual((receipt["verified_models"], receipt["pending_maintainer_models"]), (["muse"], ["deepseek"]))
         self.assertEqual(receipt["engine_contract_suite"], "passed (15/15)")
+        parity = receipt["exact_ar_parity"]
+        self.assertIn("passed (C=1 contexts", parity)
+        self.assertIn("decode boundaries 2048; shared prefill chunk 1024; draft-history prefill cutoff 2048", parity)
+        self.assertIn("C=2 measured, not required: 4 of 4 texts equal; C=4 measured, not required: 4 of 4 texts equal",
+                      parity)
+        self.assertIn("default EOS 5/5 equal (up to 64 tokens); matching pairs: 1 stopped naturally, 4 reached the cap",
+                      parity)
+        self.assertIn("quality sentinel, 24 short tasks: alone 24/24, four at a time 24/24", parity)
         self.assertIn("passed (head against base, 5 workloads", receipt["decode_speed_check"])
         self.assertNotIn("max_drop_pct", receipt)
 
+    def test_repeat_ar_that_differs_late_fails_at_its_context(self):
+        self.change()
+        code, out, receipt = self.run_gate(*self.serve(scenario="late-repeat", deep=True),
+                                           "--profile", "deep4-switch", *self.speed(deep=True))
+        parity = receipt["exact_ar_parity"]
+        self.assertEqual(code, 1, out)
+        self.assertIn("decode boundaries 128, 512, 1025", parity)
+        self.assertIn("prompt 1 repeat AR: first difference at context ~1097", parity)
+
+    def test_deepseek_cannot_prove_boundaries_without_live_attention_geometry(self):
+        self.change()
+        code, out, receipt = self.run_gate(*self.serve(scenario="no-attention", deep=True),
+                                           "--profile", "deep4-switch", *self.speed(deep=True))
+        self.assertEqual(code, 1, out)
+        self.assertIn("DeepSeek /health did not report the loaded attention geometry", receipt["exact_ar_parity"])
+
+    def test_late_speculative_only_difference_fails(self):
+        self.change()
+        code, out, receipt = self.run_gate(*self.serve(scenario="spec-only", deep=True),
+                                           "--profile", "deep4-switch", *self.speed(deep=True))
+        self.assertEqual(code, 1, out)
+        self.assertIn("prompt 1 spec vs AR: first difference at context ~1097", receipt["exact_ar_parity"])
+        self.assertNotIn("repeat AR:", receipt["exact_ar_parity"])
+
+    def test_four_request_difference_is_measured_but_not_required(self):
+        self.change()
+        code, out, receipt = self.run_gate(*self.serve(scenario="c4-only"), "--profile", "muse1", *self.speed())
+        self.assertEqual(code, 0, out)
+        parity = receipt["exact_ar_parity"]
+        self.assertIn("C=2 measured, not required: 4 of 4 texts equal", parity)
+        self.assertIn("C=4 measured, not required: 0 of 4 texts equal: group 1 prompt 1: first difference at context",
+                      parity)
+
+    def test_standalone_quality_does_not_count_its_warmup_as_an_answer(self):
+        result = subprocess.run(
+            [sys.executable, "scripts/spark_parity.py", *self.serve(scenario="quality-only"),
+             "--model", FakeServer.model, "--quality-only"],
+            cwd=self.repo, capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+        self.assertIn("quality\tpassed\tquality sentinel, 24 short tasks: alone 24/24, four at a time 24/24",
+                      result.stdout)
+        self.assertIn("(uncounted)", result.stdout)
+
+    def test_quality_limit_and_unscorable_responses(self):
+        self.change()
+        for scenario, expected, scores in (
+            ("quality-one-loss", 0, "alone 24/24, four at a time 23/24"),
+            ("quality-prefill-stop", 0, "alone 23/24, four at a time 24/24"),
+            ("quality-two-loss", 1, "alone 24/24, four at a time 22/24"),
+            ("quality-stop-at-budget", 1, "alone 24/24, four at a time 22/24"),
+            ("quality-unsupported-form", 1, "alone 24/24, four at a time 22/24"),
+            ("quality-low", 1, "alone 21/24, four at a time 21/24"),
+        ):
+            with self.subTest(scenario=scenario):
+                code, out, receipt = self.run_gate(*self.serve(scenario=scenario), "--profile", "muse1", *self.speed())
+                self.assertEqual(code, expected, out)
+                self.assertIn(scores, receipt["exact_ar_parity"])
+                if scenario == "quality-one-loss":
+                    self.assertIn('task 1 C=4 expected 405: other form or number; last line ""', receipt["exact_ar_parity"])
+                if scenario == "quality-stop-at-budget":
+                    for task in ("task 1 C=4 expected 405", "task 2 C=4 expected 833"):
+                        self.assertIn(f"{task}: cut off at the budget", receipt["exact_ar_parity"])
+                if scenario == "quality-two-loss":
+                    self.assertIn("task 1 C=4 expected 405: cut off at the budget", receipt["exact_ar_parity"])
+                    self.assertIn('task 2 C=4 expected 833: other form or number; last line "The answer is 833. Check 2."',
+                                  receipt["exact_ar_parity"])
+
+    def test_quality_sentinel_requires_server_success_and_verified_c4(self):
+        self.change()
+        for scenario, detail in (
+            ("quality-http-error", "HTTP 503"),
+            ("quality-zero-visible", "C=1 quality task 1 incomplete: inconsistent completion: visible count 0, generated 12"),
+            ("quality-zero-rounds", "C=1 quality task 1 incomplete: inconsistent completion: zero generated tokens with 1 rounds"),
+            ("quality-invalid-prefill-stop", "incomplete comparison: generated 0/256 tokens with finish_reason='length'"),
+            ("quality-width3", "C=4 quality group 1 incomplete: server did not prove draft acceptance at speculative batch width 4"),
+        ):
+            with self.subTest(scenario=scenario):
+                code, out, receipt = self.run_gate(*self.serve(scenario=scenario), "--profile", "muse1", *self.speed())
+                self.assertEqual(code, 1, out)
+                self.assertEqual(receipt["overall_status"], "INCOMPLETE")
+                self.assertIn(detail, receipt["exact_ar_parity"])
+
+    def test_quality_requires_generated_evidence_for_visible_answers_but_allows_empty_stops(self):
+        self.change()
+        for deep, profile in ((False, "muse1"), (True, "deep4-switch")):
+            with self.subTest(profile=profile):
+                code, out, receipt = self.run_gate(*self.serve(scenario="quality-zero-count", deep=deep),
+                                                   "--profile", profile, *self.speed(deep=deep))
+                self.assertEqual(code, 1, out)
+                self.assertIn("C=4 quality group 1 incomplete: inconsistent completion: visible count 0, generated 0",
+                              receipt["exact_ar_parity"])
+        code, out, receipt = self.run_gate(*self.serve(scenario="quality-prefill-stop", deep=True),
+                                           "--profile", "deep4-switch", *self.speed(deep=True))
+        self.assertEqual(code, 0, out)
+        self.assertIn("alone 24/24, four at a time 23/24", receipt["exact_ar_parity"])
+
+    def test_quality_incomplete_group_keeps_previously_scored_misses(self):
+        self.change()
+        code, out, receipt = self.run_gate(*self.serve(scenario="quality-partial"), "--profile", "muse1", *self.speed())
+        self.assertEqual(code, 1, out)
+        self.assertEqual(receipt["overall_status"], "INCOMPLETE")
+        detail = receipt["exact_ar_parity"]
+        self.assertIn("C=4 quality group 2 incomplete: /v1/chat/completions: HTTP 503", detail)
+        self.assertIn('task 1 C=1 expected 405: other form or number; last line "1"', detail)
+        self.assertIn('task 2 C=4 expected 833: other form or number; last line "1"', detail)
+
+    def test_quality_requires_acceptance_at_width_not_just_any_round(self):
+        self.change()
+        for deep, profile, mode in (
+            (False, "muse1", "tp1-dflash2-batch4a1"),
+            (True, "deep4-switch", "ds1214-tp4-switch-bdspark4a1"),
+        ):
+            with self.subTest(profile=profile):
+                code, out, receipt = self.run_gate(*self.serve(scenario="quality-narrower-acceptance", deep=deep),
+                                                   "--profile", profile, *self.speed(deep=deep))
+                self.assertEqual(code, 1, out)
+                self.assertIn(f"draft acceptance at speculative batch width 4: {mode}", receipt["exact_ar_parity"])
+
+    def test_normally_stopping_early_fails_even_with_forced_length_parity(self):
+        self.change()
+        code, out, receipt = self.run_gate(*self.serve(scenario="eos-only"), "--profile", "muse1", *self.speed())
+        self.assertEqual(code, 1, out)
+        self.assertIn("default EOS 4/5 equal (up to 64 tokens); matching pairs: 0 stopped naturally, "
+                      "4 reached the cap: prompt 1: first difference",
+                      receipt["exact_ar_parity"])
+
+    def test_short_eos_uses_generated_budget_and_stop_counts(self):
+        self.change()
+        for scenario, expected, detail in (
+            ("eos-short-cap", 1, "3 reached the cap: prompt 2: incomplete comparison: generated 63/64"),
+            ("eos-hidden-cap", 0, "1 stopped naturally, 4 reached the cap"),
+            ("eos-stop-at-cap", 0, "1 stopped naturally, 4 reached the cap"),
+            ("eos-generated-difference", 1, "3 reached the cap: prompt 2: stop or token count differs"),
+        ):
+            with self.subTest(scenario=scenario):
+                code, out, receipt = self.run_gate(*self.serve(scenario=scenario), "--profile", "muse1", *self.speed())
+                self.assertEqual(code, expected, out)
+                self.assertIn(detail, receipt["exact_ar_parity"])
+
+    def test_overlapping_muse_requests_do_not_prove_speculative_batch_width(self):
+        self.change()
+        for scenario, width, mode in (("no-batch", 2, "tp1-dflash2"),
+                                      ("c4-width3", 4, "tp1-dflash2-batch3a3"),
+                                      ("earlier-width4", 4, "tp1-dflash2-batch3a4")):
+            with self.subTest(scenario=scenario):
+                code, out, receipt = self.run_gate(*self.serve(scenario=scenario), "--profile", "muse1", *self.speed())
+                self.assertEqual(code, 1, out)
+                self.assertIn(f"draft acceptance at speculative batch width {width}: {mode}", receipt["exact_ar_parity"])
+
+    def test_deepseek_uses_accepted_width_even_if_the_batch_has_shrunk(self):
+        self.change()
+        for scenario, expected, detail in (
+            ("earlier-width4", 0, "C=4 measured, not required: 4 of 4 texts equal"),
+            ("c4-width3", 1, "draft acceptance at speculative batch width 4: ds1214-tp4-switch-bdspark3a3"),
+        ):
+            with self.subTest(scenario=scenario):
+                code, out, receipt = self.run_gate(*self.serve(scenario=scenario, deep=True),
+                                                   "--profile", "deep4-switch", *self.speed(deep=True))
+                self.assertEqual(code, expected, out)
+                self.assertIn(detail, receipt["exact_ar_parity"])
+
+    def test_deepseek_prefill_token_is_not_an_accepted_batch_draft(self):
+        self.change()
+        code, out, receipt = self.run_gate(*self.serve(scenario="no-batch-accepts", deep=True),
+                                           "--profile", "deep4-switch", *self.speed(deep=True))
+        self.assertEqual(code, 1, out)
+        self.assertIn("batch coverage failed: speculative request did not prove draft acceptance",
+                      receipt["exact_ar_parity"])
+
+    def test_needles_runner_success_does_not_pass_quality(self):
+        self.change()
+        smb = self.tmp / "smb"
+        (smb / ".git").mkdir(parents=True)
+        (smb / "run.py").write_text("print('Needles: 6/12')\n")
+        code, out, receipt = self.run_gate(*self.serve(), "--profile", "muse1", *self.speed(),
+                                           "--sparkmodelbench", "--smb-dir", str(smb),
+                                           "--smb-out", str(self.tmp / "smb-out"), "--smb-lanes", "needles",
+                                           "--smb-metadata", str(self.tmp / "smb-meta.json"))
+        self.assertEqual(code, 0, out)
+        self.assertIn("Needles: 6/12", out)
+        self.assertEqual(receipt["needles"], "measured (no base comparison or quality threshold)")
+
     def test_speed_needs_a_measurement_of_these_builds(self):
         self.change()
-        server = [*self.serve(), "--profile", "muse1"]
-        self.assert_refused("not found", *server, "--speed-file", str(self.tmp / "missing.json"))
-        self.assert_incomplete(["speed: not run"], *server)
+
+        def server():
+            return [*self.serve(), "--profile", "muse1"]
+
+        self.assert_refused("not found", *server(), "--speed-file", str(self.tmp / "missing.json"))
+        self.assert_incomplete(["speed: not run"], *server())
         head = self.git("rev-parse", "HEAD")[:12]
         old = self.speed(head="c" * 40)
-        self.assert_incomplete([f"speed: inconclusive (head was measured at cccccccccccc, this run needs {head})"], *server, *old)
+        self.assert_incomplete([f"speed: inconclusive (head was measured at cccccccccccc, this run needs {head})"], *server(), *old)
         (self.tmp / "speed.json").write_text("{}", encoding="utf-8")
-        self.assert_incomplete(["speed: failed (check stopped with an error, see log)"], *server, *old)
+        self.assert_incomplete(["speed: failed (check stopped with an error, see log)"], *server(), *old)
 
     def test_speed_base_is_the_merge_base(self):
         self.change()
@@ -507,7 +997,7 @@ class TestScript(unittest.TestCase):
             ["cargo: failed (see log)", "contract: failed (13/15)", f"speed: failed ({slow}; limit -2%)"],
             *self.serve(), "--profile", "muse1", *self.speed(slow=0.9),
         )
-        self.assertEqual(receipt["exact_ar_parity"], "passed (5/5 exact AR)")
+        self.assertTrue(receipt["exact_ar_parity"].startswith("passed ("))
 
     def test_contract_suite_without_summary(self):
         self.change("bench/test_engine_contract.py", "")
