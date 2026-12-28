@@ -117,7 +117,7 @@ impl Codec {
 
 #[cfg(test)]
 mod tests {
-    use super::ops::{tests::noise_conv, *};
+    use super::ops::{tests::{noise, noise_conv}, *};
     use super::*;
 
     /// A stream of one convolution, with a real error after its memory has changed.
@@ -135,6 +135,8 @@ mod tests {
                 let at = x.rows(LEAD, t, C) as *mut std::ffi::c_void;
                 gpu.send(at, &to_bytes(&rows, f32::to_ne_bytes))?;
                 Carry::new(streams).swap(&gpu, at, LEAD, t, C * 4)?;
+                // What the convolution does not write stays NaN.
+                gpu.send(y.rows(0, t, C) as *mut _, &to_bytes(&vec![f32::NAN; t * C], f32::to_ne_bytes))?;
                 // A history no buffer has room for is refused.
                 conv.apply(&gpu, at, y.rows(0, t, C) as *mut _, t, if fail { HEAD } else { LEAD }, false)?;
                 gpu.download(y.rows(0, t, C), t * C)
@@ -149,6 +151,21 @@ mod tests {
         };
         let (alone_a, alone_b) = (alone(&a), alone(&b));
         assert_eq!(bits(next(&mut StreamState::default(), &a, false).unwrap()), alone_a, "pieces are the whole");
+        // The convolution of the whole line on the CPU, with the numbers of `noise_conv`. Before the line there is silence.
+        let (w, bias) = (noise(TAPS * C * C, 2), noise(C, 3));
+        for (what, line, got) in [("a", &a, &alone_a), ("b", &b, &alone_b)] {
+            for (at, got) in got.iter().enumerate() {
+                let (t, o) = (at / C, at % C);
+                let mut want = bias[o] as f64;
+                for k in 0..TAPS {
+                    let Some(row) = t.checked_sub((TAPS - 1 - k) * DILATIONS[2]) else { continue };
+                    want += (0..C).map(|i| (w[(k * C + o) * C + i] / (TAPS * C) as f32) as f64 * (line[row][i % 10] as f32 / 1024.0) as f64).sum::<f64>();
+                }
+                let got = f32::from_bits(*got) as f64;
+                assert!((got - want).abs() <= 1e-6, "stream {what}, frame {t}, channel {o}: {got} {want}");
+            }
+        }
+        assert_ne!(alone_a, alone_b, "two lines with the same sound would hide a mix-up");
 
         let (mut st_a, mut st_b, mut got_a, mut got_b) = (StreamState::default(), StreamState::default(), Vec::new(), Vec::new());
         for (i, (pa, pb)) in a.chunks(20).zip(b.chunks(20)).enumerate() {
