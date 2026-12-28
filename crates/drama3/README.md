@@ -116,6 +116,8 @@ target/release/fuego-drama3 drama3-overlap-check --model-dir MODEL_DIR --codec-d
 
 ### Clip codes as SGLang-Omni gives them
 
+The encoder's attention over 512 rows uses 76,800 bytes of static shared memory, more than the documented 48 KB. We checked that it runs with driver 580.196.07; with a driver that refuses it, reading a clip ends with an error.
+
 The clip encoder computes in float32. A second mode rounds to BF16 as SGLang-Omni 4370faa does when it serves. It gave the same codes for 96 of 96 clips we compared, on an earlier, unpublished commit, `e3a1755`. It is off by default, and the normal build and the exact encoder need none of its parts. Its directory holds:
 
 - `libfuego_drama3_bf16.so`, from `scripts/build_bf16_encoder.sh` of the same version of this repository; the program refuses any other,
