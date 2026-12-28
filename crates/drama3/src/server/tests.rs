@@ -785,6 +785,30 @@ fn scenes_are_checked_whole_before_anything_speaks() {
 }
 
 #[test]
+fn a_scene_names_its_first_line_that_does_not_fit() {
+    let (mut cx, resampled) = (context(&Arc::default()), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+    cx.max_seq = 1500;
+    cx.samples = Box::new({ let resampled = resampled.clone(); move |clip| { resampled.fetch_add(1, Ordering::Relaxed); ClipMode::Exact.samples(clip) } });
+    // The frame limits of lines with texts of so many letters. Both voices have the same rows.
+    let limits = |lines: &[(&str, usize)]| {
+        let lines: Vec<_> = lines.iter().map(|(who, letters)| json!({"character": who, "input": "x".repeat(*letters)})).collect();
+        let body = with(a_scene(), json!({"lines": lines})).to_string();
+        request::parse_scene(body.as_bytes(), &cx, |_| Ok(())).map(|(lines, _)| lines.iter().map(|l| l.limit).collect::<Vec<_>>()).map_err(|e| e.message)
+    };
+    // A row for every letter: this many letters leave room for one frame.
+    let most = limits(&[("Brann", 1)]).unwrap()[0];
+    assert_eq!(limits(&[("Oda", most), ("Brann", 1)]), Ok(vec![1, most]));
+    let before = resampled.load(Ordering::Relaxed);
+    // Brann is the first of the characters.
+    for (lines, first) in [(vec![("Brann", 1), ("Oda", most + 1), ("Brann", most + 1)], "lines.1: "), (vec![("Brann", most + 1), ("Oda", most + 1)], "lines.0: ")] {
+        let e = limits(&lines).unwrap_err();
+        assert!(e.starts_with(first) && e.contains("no room for frames"), "{e}");
+    }
+    assert!(limits(&[("Brann", 1), ("Oda", most + 1)]).is_err());
+    assert_eq!(resampled.load(Ordering::Relaxed), before, "a scene that does not fit costs no resampling");
+}
+
+#[test]
 fn a_bad_line_of_a_scene_is_named_and_frees_the_rest() {
     let h = host();
     let scene = |second: &str| with(a_scene(), json!({"lines": [{"character": "Oda", "input": "One"}, {"character": "Oda", "input": second}, {"character": "Oda", "input": "Three"}]}));

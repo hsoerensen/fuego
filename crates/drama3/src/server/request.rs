@@ -264,8 +264,8 @@ impl Texts {
         Ok(prompt.rows.len() - self.spoken.len())
     }
 
-    /// Reads the clips. `fits` gets the number of their frames before the work of resampling them.
-    fn read(self, at: &str, cx: &Context, fits: impl FnOnce(usize) -> Result<(), ApiError>) -> Result<Voice, ApiError> {
+    /// Reads the clips.
+    fn read(self, at: &str, cx: &Context) -> Result<RawVoice, ApiError> {
         let mut hash = cx.voice_hash();
         let mut clips = Vec::new();
         for (i, (r, part)) in self.references.into_iter().zip(self.spoken).enumerate() {
@@ -278,12 +278,21 @@ impl Texts {
             }
             clips.push((clip, part.transcript));
         }
-        fits(clips.iter().map(|(c, _)| (cx.frames)(c)).sum())?;
-        let clips = clips.into_iter().enumerate().map(|(i, (c, transcript))| {
+        Ok(RawVoice { frames: clips.iter().map(|(c, _)| (cx.frames)(c)).sum(), clips, key: hash.finalize().into() })
+    }
+}
+
+/// A voice whose clips were read, with the number of their frames. The work of resampling them comes after the
+/// check that the lines fit.
+struct RawVoice { clips: Vec<(codec::Clip, String)>, frames: usize, key: VoiceKey }
+
+impl RawVoice {
+    fn resample(self, at: &str, cx: &Context) -> Result<Voice, ApiError> {
+        let clips = self.clips.into_iter().enumerate().map(|(i, (c, transcript))| {
             let samples = (cx.samples)(&c).map_err(|e| bad(format!("{at}references.{i}: {e}")))?;
             Ok(Clip { samples, transcript })
         }).collect::<Result<_, ApiError>>()?;
-        Ok(Voice { clips: Arc::new(clips), key: hash.finalize().into() })
+        Ok(Voice { clips: Arc::new(clips), key: self.key })
     }
 }
 
@@ -357,11 +366,10 @@ pub fn parse(body: &[u8], cx: &Context) -> Result<(Line, Delivery), ApiError> {
     // All texts first: they cost nothing, clips do.
     let texts = Texts::check(b.references.map_or_else(Vec::new, |r| r.0), "")?;
     let rows = texts.rows(&b.input.0, &[], cx)?;
-    let mut limit = frame_limit(b.max_new_tokens, rows, cx.max_seq).map_err(bad)?;
-    let voice = texts.read("", cx, |frames| {
-        limit = frame_limit(b.max_new_tokens, rows + frames, cx.max_seq).map_err(bad)?;
-        Ok(())
-    })?;
+    frame_limit(b.max_new_tokens, rows, cx.max_seq).map_err(bad)?;
+    let raw = texts.read("", cx)?;
+    let limit = frame_limit(b.max_new_tokens, rows + raw.frames, cx.max_seq).map_err(bad)?;
+    let voice = raw.resample("", cx)?;
     Ok((Line { text: b.input.0, clips: voice.clips, voice: voice.key, earlier: Vec::new(), params, limit }, delivery))
 }
 
@@ -456,18 +464,19 @@ pub fn parse_scene(body: &[u8], cx: &Context, places: impl FnOnce(usize) -> Resu
         lines.push((who, l.input.0, earlier, sampler(l.seed, b.temperature, b.top_p, b.top_k)?, rows));
     }
     places(lines.len())?;
-    let mut limits = vec![0; lines.len()];
-    let voices = texts.into_iter().enumerate().map(|(who, t)| {
+    let raw = texts.into_iter().enumerate().map(|(who, t)| {
         // The clips of a character without a line are not looked at.
         if lines.iter().all(|l| l.0 != who) {
             return Ok(None);
         }
-        t.read(&format!("characters.{who}."), cx, |frames| {
-            for (i, l) in lines.iter().enumerate().filter(|(_, l)| l.0 == who) {
-                limits[i] = frame_limit(b.max_new_tokens, l.4 + frames, cx.max_seq).map_err(|e| bad(format!("lines.{i}: {e}")))?;
-            }
-            Ok(())
-        }).map(Some)
+        t.read(&format!("characters.{who}."), cx).map(Some)
+    }).collect::<Result<Vec<_>, ApiError>>()?;
+    let limits = lines.iter().enumerate().map(|(i, l)| {
+        let frames = raw[l.0].as_ref().expect("this character has a line").frames;
+        frame_limit(b.max_new_tokens, l.4 + frames, cx.max_seq).map_err(|e| bad(format!("lines.{i}: {e}")))
+    }).collect::<Result<Vec<_>, ApiError>>()?;
+    let voices = raw.into_iter().enumerate().map(|(who, r)| {
+        r.map(|r| r.resample(&format!("characters.{who}."), cx)).transpose()
     }).collect::<Result<Vec<_>, ApiError>>()?;
     let lines = lines.into_iter().zip(limits).map(|((who, text, earlier, params, _), limit)| {
         let voice = voices[who].clone().expect("this character has a line");
