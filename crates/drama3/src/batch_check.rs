@@ -171,6 +171,20 @@ fn step_keeping(
     Ok(())
 }
 
+/// Makes steps until `state` gives the state of a line, as it does not while the line's prompt is being read. Every other
+/// error ends that, and so does a step after which the line has spoken or left: its state would never come.
+fn until_state<T>(on: &mut T, state: impl Fn(&mut T) -> Result<(), BatchError>, step: impl Fn(&mut T) -> Result<bool, String>) -> Result<(), String> {
+    while let Err(why) = state(on) {
+        if !matches!(why, BatchError::Caller(_)) {
+            return Err(why.into());
+        }
+        if step(on)? {
+            return Err(format!("a line spoke or left before its state could be saved: {why}"));
+        }
+    }
+    Ok(())
+}
+
 /// The runner, with joined prompt products if asked for: then every check and every time is one of them.
 fn load(model_dir: &str, max_seq: usize, joined: bool) -> Result<Drama3Runner, String> {
     let joined = joined.then(JoinedPrompts::prepare).transpose()?;
@@ -785,7 +799,10 @@ pub fn run_check(model_dir: &str, request: &str, out: &str, max_seq: usize, join
         ids.push((new, 1000));
         step_keeping(&mut batch, &mut made, &mut ids, Duration::ZERO, &mut kept)?;
         // There is no state to give until the pass is over.
-        while batch.snapshot(new).is_err() { step_keeping(&mut batch, &mut made, &mut ids, Duration::ZERO, &mut kept)? }
+        until_state(&mut (&mut batch, &mut made, &mut ids, &mut kept), |c| c.0.snapshot(new).map(drop), |c| {
+            step_keeping(c.0, c.1, c.2, Duration::ZERO, c.3)?;
+            Ok(c.1.contains_key(&1000))
+        })?;
         good &= !made.contains_key(&1000) && kept.is_empty();
         if bad { batch.spoil_tower(new, 0) }
         while !ids.is_empty() { step_keeping(&mut batch, &mut made, &mut ids, PROMPT_TIME, &mut kept)? }
@@ -866,9 +883,16 @@ pub fn run_check(model_dir: &str, request: &str, out: &str, max_seq: usize, join
 
 /// `drama3-batch-bench --model-dir DIR --request LINES.json --out FILE [--codec-dir DIR]`: time of a step with
 /// 1, 2, 4, 8 and 12 lines, 64 steps each, and of a frame of the one-line engine beside them. With a codec
-/// also the whole list of lines, from text to WAV bytes. Hold the GPU alone.
+/// also the whole list of lines, from text to WAV bytes. Every line needs a clip. Hold the GPU alone.
 pub fn run_bench(model_dir: &str, request: &str, out: &str, max_seq: usize, codec_dir: Option<&str>, joined: bool) -> Result<(), String> {
-    clear_output(Path::new(out), &[inputs_of(model_dir, request, &read_json::<Vec<Request>>(Path::new(request))?), codec_dir.iter().map(PathBuf::from).collect()].concat())?;
+    let requests = read_json::<Vec<Request>>(Path::new(request))?;
+    clear_output(Path::new(out), &[inputs_of(model_dir, request, &requests), codec_dir.iter().map(PathBuf::from).collect()].concat())?;
+    if requests.is_empty() {
+        return Err(format!("{request}: no requests"));
+    }
+    if let Some(i) = requests.iter().position(|r| !r.has_clip()) {
+        return Err(format!("line {i} has no clip; every line needs one"));
+    }
     const STEPS: usize = 64;
     let mut runner = load(model_dir, max_seq, joined)?;
     let mut codec = codec_dir.map(Codec::load).transpose()?;
@@ -901,8 +925,12 @@ pub fn run_bench(model_dir: &str, request: &str, out: &str, max_seq: usize, code
     }
     let mut by_lines = serde_json::Map::new();
     for n in [1, 2, 4, 8, 12] {
-        let (mut seed, mut admits, mut steps) = (0, Vec::new(), Vec::new());
+        let (mut seed, mut admits, mut steps, mut made_steps) = (0, Vec::new(), Vec::new(), 0);
         while steps.len() < STEPS {
+            if made_steps == 100 * STEPS {
+                return Err(format!("{n} lines: only {} of {made_steps} steps gave a frame of every line", steps.len()));
+            }
+            made_steps += 1;
             // A line that ends is replaced, so that every timed step has n lines.
             while batch.speaking().len() < n {
                 let t = Instant::now();
@@ -1190,6 +1218,29 @@ mod tests {
                 assert_eq!(order.iter().collect::<BTreeSet<_>>().len(), MAX_LINES, "{order:?}");
                 assert!(order.len() == MAX_LINES && lines.iter().all(|i| order.contains(i)), "{lines:?} in {order:?}");
             }
+        }
+    }
+
+    #[test]
+    fn a_state_that_never_comes_is_not_waited_for() {
+        let reading = || BatchError::Caller("the line's prompt is being read".into());
+        // Steps until the state is there, what is said until then, the step in which the line leaves, and what comes of it.
+        for (there, why, leaves, want, steps) in [
+            (0, reading(), 9, None, 0), (3, reading(), 9, None, 3), (99, reading(), 2, Some("being read"), 2),
+            (99, BatchError::Capacity("no memory".into()), 9, Some("no memory"), 0), (99, BatchError::Engine("lost".into()), 9, Some("lost"), 0),
+        ] {
+            let mut made = 0;
+            let state = |made: &mut usize| if *made >= there { Ok(()) } else { Err(why.clone()) };
+            let result = until_state(&mut made, state, |made| {
+                *made += 1;
+                assert!(*made < 50, "it goes on for ever");
+                Ok(*made == leaves)
+            });
+            match want {
+                None => assert_eq!(result, Ok(())),
+                Some(want) => assert!(result.as_ref().is_err_and(|e| e.contains(want)), "{result:?}"),
+            }
+            assert_eq!(made, steps, "{want:?}");
         }
     }
 

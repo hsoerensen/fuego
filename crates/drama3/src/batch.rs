@@ -65,6 +65,13 @@ impl std::fmt::Display for BatchError {
 
 impl std::error::Error for BatchError {}
 
+/// Where a row of a cache begins in the caches of a line. One beyond the context would be in another cache or line, or
+/// behind the last.
+fn cache_row(cache: usize, row: usize, max_seq: usize) -> usize {
+    assert!(row < max_seq, "row {row} is beyond a context of {max_seq}");
+    (cache * max_seq + row) * KV_ROW
+}
+
 impl From<BatchError> for String {
     fn from(e: BatchError) -> String {
         e.to_string()
@@ -435,7 +442,7 @@ impl Drama3Batch {
     pub fn spoil_tower(&mut self, id: LineId, row: usize) {
         let (slot, r) = (self.slot_of(id).unwrap(), &self.runner);
         for cache in r.caches() - 2 * TOWER_LAYERS..r.caches() {
-            let rc = unsafe { spark_cuda_memset(at(&self.kv, slot * r.kv.bytes + (cache * r.max_seq + row) * KV_ROW), 0xFF, KV_ROW) };
+            let rc = unsafe { spark_cuda_memset(at(&self.kv, slot * r.kv.bytes + cache_row(cache, row, r.max_seq)), 0xFF, KV_ROW) };
             assert_eq!(rc, 0, "cudaMemset failed: {rc}");
         }
     }
@@ -1400,6 +1407,13 @@ mod tests {
         ] {
             assert!(bad.as_ref().unwrap_err().contains(says), "{bad:?}");
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "row 8 is beyond a context of 8")]
+    fn a_row_beyond_the_context_is_in_no_cache() {
+        assert_eq!([(0, 0), (1, 0), (1, 7)].map(|(cache, row)| cache_row(cache, row, 8) / KV_ROW), [0, 8, 15]);
+        cache_row(1, 8, 8);
     }
 
     #[test]

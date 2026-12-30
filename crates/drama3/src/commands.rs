@@ -5,7 +5,7 @@ use fuego_drama3::{
 };
 use fuego_drama3::codec::{read_wav, wav_pcm16, Clip, ClipEncoder, ClipMode, ClipSamples, Codec, StreamState, FRAME_SAMPLES, MAX_CLIP_BYTES, MAX_FRAMES, SAMPLE_RATE};
 use fuego_drama3::files::read_model_file;
-use fuego_drama3::record::{sha256, sound_record, Heard, Made, Take, VoiceState};
+use fuego_drama3::record::{sha256, sound_record, Heard, Made, Take};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::io::{Read, Write};
@@ -62,6 +62,10 @@ impl Request {
         }
     }
 
+    pub(crate) fn has_clip(&self) -> bool {
+        !self.references.is_empty()
+    }
+
     /// The prompt, and what its references and its earlier takes were read from.
     pub(crate) fn prompt(&self, base: &Path, cfg: &Drama3Config, tokenizer: &Tokenizer) -> Result<(Prompt, Vec<Heard>, Vec<Heard>), String> {
         let [(references, clips), (earlier_takes, takes)] = self.spoken(base)?;
@@ -93,7 +97,7 @@ fn read_spoken(base: &Path, parts: &[SpokenFile], left: &mut usize) -> Result<(V
         }
         let codes = serde_json::from_value(value).map_err(|e| fail(format!("no lists of codes: {e}")))?;
         spoken.push(SpokenPart { transcript: p.text.clone(), codes });
-        heard.push(Heard { text: p.text.clone(), codes: Some(p.codes.clone()), sha256: sha256(&bytes) });
+        heard.push(Heard { text: p.text.clone(), codes: p.codes.clone(), sha256: sha256(&bytes) });
     }
     Ok((spoken, heard))
 }
@@ -296,8 +300,8 @@ pub fn run(model_dir: &str, request: &str, out: &str, max_seq: usize) -> Result<
     let decode_s = t.elapsed().as_secs_f64();
     let finish = if ended { "stop" } else { "length" };
     let take = Take {
-        text: &r.text, references: &references, earlier_takes: &earlier_takes, prompt: &prompt, params: &params, frame_limit: limit, max_seq, clip_codes: None, prompt_products: None,
-        made: Made::alone_or_redone(&r.text, &earlier_takes), voice_state: VoiceState::Fresh, largest_batch: 1, frames: &frames, ended,
+        text: &r.text, references: &references, earlier_takes: &earlier_takes, prompt: &prompt, params: &params, frame_limit: limit, max_seq,
+        made: Made::alone_or_redone(&r.text, &earlier_takes), frames: &frames, ended,
     };
     write(Path::new(out), take.record().to_string().as_bytes())?;
     println!(
@@ -806,8 +810,8 @@ pub fn run_stream_check(codec_dir: &str, input: &str, out: &str, float32: bool) 
 }
 
 /// `drama3-codec-check[-f32] --model-dir CODEC_DIR --request DIR --out DIR`: for every NAME.json with
-/// codes in DIR, two at least, writes NAME.BLOCK.bin (float32) after each block, checks that the samples do not
-/// depend on earlier calls, and measures decoding. Hold the GPU alone for the times.
+/// codes in DIR, two at least, writes NAME.BLOCK.bin (float32) after each block, which has no verdict, checks that the
+/// samples do not depend on earlier calls, and measures decoding. Hold the GPU alone for the times.
 pub fn run_codec_check(codec_dir: &str, input: &str, out: &str, float32: bool) -> Result<(), String> {
     let cases = read_cases(input)?;
     let raw = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
@@ -842,6 +846,8 @@ pub fn run_codec_check(codec_dir: &str, input: &str, out: &str, float32: bool) -
             frames.len(), ms[2], ms[0], ms[4], ms[2] / seconds
         );
     }
+    let left_out = "whether the output of each block and the samples are right, as they are only written for a comparison outside".to_string();
+    println!("{}", last_line(&format!("the samples of {} lines do not depend on earlier calls", cases.len()), &[left_out]));
     Ok(())
 }
 
@@ -964,10 +970,11 @@ pub fn run_encode_check(codec_dir: &str, input: &str, out: &str) -> Result<(), S
     cases.sort_by_key(|(_, s)| s.len());
     let raw = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
     let blocks = Path::new(out).join("blocks");
+    let traced = blocks.is_dir();
     let mut codec = Codec::load(codec_dir)?;
     let mut first = Vec::new();
     for (name, samples) in &cases {
-        codec.trace = blocks.is_dir().then(Default::default);
+        codec.trace = traced.then(Default::default);
         let frames = codec.encode(samples)?;
         for (block, values) in codec.trace.take().unwrap_or_default() {
             write(&blocks.join(format!("{name}.{block}.bin")), &raw(&values))?;
@@ -993,6 +1000,11 @@ pub fn run_encode_check(codec_dir: &str, input: &str, out: &str) -> Result<(), S
             samples.len() as f64 / SAMPLE_RATE as f64, frames.len(), ms[1], ms[0], ms[2]
         );
     }
+    let left_out = [
+        "the codes and the samples, which are only written for a comparison outside",
+        if traced { "the output of each block, which is only written too" } else { "the output of each block, which is written only if the output directory has a directory blocks" },
+    ].map(String::from);
+    println!("{}", last_line(&format!("the codes of {} clips do not depend on earlier calls", cases.len()), &left_out));
     Ok(())
 }
 
@@ -1169,6 +1181,9 @@ mod tests {
         };
         refused("drama3-prompt", run_prompt("none", &no_line, out), "no requests");
         refused("drama3-batch-check", crate::batch_check::run_check("none", &one_line, out, 4096, false), "needs 12 lines");
+        let bench = |request: &str| crate::batch_check::run_bench("none", request, out, 4096, None, false);
+        refused("drama3-batch-bench", bench(&no_line), "no requests");
+        refused("drama3-batch-bench", bench(&dir.file("clip.list", r#"[{"text":"Hi.","references":[{"text":"Hi.","codes":"a.json"}]},{"text":"Hi."}]"#)), "line 1 has no clip");
         refused("drama3-overlap-check", crate::overlap_check::run("none", &one_line, out, 4096, Some("none"), None), "needs 12 lines");
         refused("drama3-encode-as-sglang", run_encode_as_sglang("none", Some("none"), input, out), "0 files NAME.wav");
         for files in ["0 files", "1 files"] {
@@ -1363,7 +1378,7 @@ mod tests {
         let (spoken, heard) = read_spoken(&dir.0, &[part("clip.json"), part("line01.json")], &mut MAX_JSON_BYTES.clone()).unwrap();
         assert_eq!(spoken[0], spoken[1]);
         assert_eq!(spoken[1].codes, vec![vec![1, 2]; 10]);
-        assert_eq!((heard[1].codes.as_deref(), &heard[1].sha256), (Some("line01.json"), &sha256(take.as_bytes())));
+        assert_eq!((heard[1].codes.as_str(), &heard[1].sha256), ("line01.json", &sha256(take.as_bytes())));
         assert!(read_spoken(&dir.0, &[part("other.json")], &mut MAX_JSON_BYTES.clone()).is_err());
     }
 
