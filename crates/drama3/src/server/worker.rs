@@ -9,7 +9,7 @@ use super::ApiError;
 use fuego_drama3::codec::{frame_codes, FRAME_SAMPLES, SAMPLE_RATE};
 use fuego_drama3::{build_prompt, BatchError, Frame, Prompt, SamplerParams, SpokenPart, StepOut, NUM_CODEBOOKS};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
@@ -127,8 +127,9 @@ pub struct Times {
 pub struct Load {
     /// The engine's thread has ended.
     pub stopped: AtomicBool,
-    pub speaking: AtomicUsize,
-    pub waiting: AtomicUsize,
+    /// The lines that speak and those that wait, in the upper and the lower half: a line that goes from one to the other
+    /// is never seen in both, or in none.
+    lines: AtomicU64,
     /// When the engine's thread last came around, in milliseconds after `born`.
     around: AtomicU64,
     /// When the thread that makes sound began what it does now, in the same way; `IDLE` if nothing.
@@ -154,15 +155,20 @@ impl Drop for Busy<'_> {
 
 impl Default for Load {
     fn default() -> Self {
-        Self { stopped: false.into(), speaking: 0.into(), waiting: 0.into(), around: 0.into(), sounding: IDLE.into(), clips: IDLE.into(), born: Instant::now() }
+        Self { stopped: false.into(), lines: 0.into(), around: 0.into(), sounding: IDLE.into(), clips: IDLE.into(), born: Instant::now() }
     }
 }
 
 impl Load {
     fn now(&self, speaking: usize, waiting: usize) {
-        self.speaking.store(speaking, Ordering::Relaxed);
-        self.waiting.store(waiting, Ordering::Relaxed);
+        self.lines.store((speaking as u64) << 32 | waiting as u64, Ordering::Relaxed);
         self.around.store(self.born.elapsed().as_millis() as u64, Ordering::Relaxed);
+    }
+
+    /// How many lines speak and how many wait, both at the same moment.
+    pub fn lines(&self) -> (usize, usize) {
+        let both = self.lines.load(Ordering::Relaxed);
+        ((both >> 32) as usize, both as u32 as usize)
     }
 
     fn busy<'a>(&'a self, since: &'a AtomicU64) -> Busy<'a> {
@@ -182,7 +188,7 @@ impl Load {
     /// if there is nothing to do.
     pub fn since_around(&self) -> Option<Duration> {
         let since = |at: &AtomicU64| self.born.elapsed().saturating_sub(Duration::from_millis(at.load(Ordering::Relaxed)));
-        let engine = (self.speaking.load(Ordering::Relaxed) + self.waiting.load(Ordering::Relaxed) > 0).then(|| since(&self.around));
+        let engine = (self.lines() != (0, 0)).then(|| since(&self.around));
         let beside = |at: &AtomicU64| (at.load(Ordering::Relaxed) != IDLE).then(|| since(at));
         engine.max(beside(&self.sounding)).max(beside(&self.clips))
     }
@@ -751,6 +757,23 @@ fn finish<E: Engine>(engine: &mut E, s: Speaking<E>, work: &mpsc::Sender<Work>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_line_that_begins_to_speak_is_never_counted_twice_or_not_at_all() {
+        let (load, over) = (Load::default(), AtomicBool::new(false));
+        // Two of twelve waiting lines begin to speak, and the last one does.
+        let written = [(0, 12), (2, 10), (0, 1), (1, 0)];
+        load.now(0, 12);
+        let seen = std::thread::scope(|s| {
+            s.spawn(|| while !over.load(Ordering::Relaxed) {
+                written.iter().for_each(|&(speaking, waiting)| load.now(speaking, waiting));
+            });
+            let wrong = (0..2_000_000).map(|_| load.lines()).find(|pair| !written.contains(pair));
+            over.store(true, Ordering::Relaxed);
+            wrong
+        });
+        assert_eq!(seen, None, "nobody wrote this pair");
+    }
 
     #[test]
     fn a_use_keeps_a_voice_from_expiring() {

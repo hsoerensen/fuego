@@ -388,8 +388,7 @@ async fn health(State(server): State<Server>) -> Response {
     if server.load.stopped.load(Ordering::Relaxed) {
         return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"status": "failed", "message": "the engine has stopped; start the server again"}))).into_response();
     }
-    let count = |n: &std::sync::atomic::AtomicUsize| n.load(Ordering::Relaxed);
-    let (speaking, waiting) = (count(&server.load.speaking), count(&server.load.waiting));
+    let (speaking, waiting) = server.load.lines();
     // A step takes well under a second. An engine that hangs shows here.
     let step = server.load.since_around().map(|t| t.as_secs_f64());
     Json(json!({
