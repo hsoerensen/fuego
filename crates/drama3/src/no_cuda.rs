@@ -14,7 +14,7 @@ macro_rules! missing {
 
 // The CUDA runtime and `fuego-kernels`.
 missing! {
-    cudaGetLastError fuego_launch_ds_bf16_linear
+    spark_cuda_init_spin cudaGetLastError fuego_launch_ds_bf16_linear
     spark_cuda_malloc spark_cuda_free spark_cuda_memset spark_cuda_sync spark_cuda_stream_create spark_cuda_stream_sync
     spark_cuda_memcpy_h2d spark_cuda_memcpy_d2h spark_cuda_memcpy_d2d_async
     spark_cuda_graph_begin spark_cuda_graph_end_instantiate spark_cuda_graph_launch spark_cuda_graph_destroy

@@ -1420,6 +1420,22 @@ fn only_names_of_this_machine_are_answered() {
 }
 
 #[test]
+fn mapped_loopback_is_this_machine() {
+    let addr = "[::ffff:127.0.0.1]:8080".parse::<SocketAddr>().unwrap();
+    assert!(is_local(addr.ip()));
+    assert_eq!(listener_start(addr), (format!("http://{addr}"), None));
+    assert!(is_this_machine("[::ffff:127.0.0.1]:8080"));
+}
+
+#[test]
+fn mapped_non_loopback_is_not_this_machine() {
+    let addr = "[::ffff:192.0.2.1]:8080".parse::<SocketAddr>().unwrap();
+    assert!(!is_local(addr.ip()));
+    assert!(listener_start(addr).1.is_some());
+    assert!(!is_this_machine("[::ffff:192.0.2.1]:8080"));
+}
+
+#[test]
 fn it_binds_to_this_machine_unless_told_otherwise() {
     let read = |more: &[&str]| Options::read(&[&["--model-dir", "m", "--codec-dir", "c"], more].concat().iter().map(|s| s.to_string()).collect::<Vec<_>>());
     let usual = read(&[]).unwrap();
@@ -1428,8 +1444,60 @@ fn it_binds_to_this_machine_unless_told_otherwise() {
     assert_eq!(IDLE, Duration::from_secs(30));
     assert_eq!([&[][..], &["--prompt-products", "per-piece"], &["--prompt-products", "joined"]].map(|a| read(a).unwrap().joined), [false, false, true]);
     assert_eq!(read(&["--bind", "0.0.0.0:1", "--voice-minutes", "3"]).map(|o| (o.bind, o.voice_minutes)), Ok(("0.0.0.0:1".into(), 3)));
-    for bad in [&["--slots", "13"][..], &["--slots", "0"], &["--queue", "x"], &["--what", "1"], &["--bind"], &["--prompt-products", "x"]] {
-        assert!(read(bad).is_err());
+    assert_eq!(read(&["--bind", "localhost:8080", "--bind", "[::1]:8081"]).unwrap().bind, "[::1]:8081");
+    let bad: &[&[&str]] = &[
+        &["--slots", "13"], &["--slots", "0"], &["--queue", "x"], &["--what", "1"], &["--bind"],
+        &["--bind", "localhost"], &["--bind", ":8080"], &["--bind", "999.999.999.999:8000"],
+        &["--bind", "[::1]:bad"], &["--model-dir", ""], &["--codec-dir", ""], &["--max-seq", "0"],
+        &["--prompt-products", "x"], &["--queue"], &["--model-dir", "--codec-dir", "c"], &["--unknown"],
+    ];
+    for &bad in bad {
+        assert!(read(bad).is_err(), "{bad:?}");
+    }
+    assert_eq!(read(&["--model-dir", "m", "--codec-dir", "c", "--bind", "localhost:8080"]).unwrap().bind, "localhost:8080");
+    assert_eq!(read(&["--unknown"]).unwrap_err(), "unknown option \"--unknown\"");
+    assert_eq!(read(&["--queue", "--bind"]).unwrap_err(), "missing value for \"--queue\"");
+    assert_eq!(read(&["--model-dir", ""]).unwrap_err(), "invalid value for \"--model-dir\": expected a nonempty value");
+    assert_eq!(read(&["--bind", "localhost"]).unwrap_err(), "invalid value for \"--bind\": expected an IP address or hostname with a numeric port (bracket IPv6)");
+    assert_eq!(read(&["--max-seq", "0"]).unwrap_err(), "invalid value for \"--max-seq\": expected a positive sequence length");
+}
+
+#[test]
+fn help_is_recognized_without_reading_a_value_or_a_directory() {
+    let cases: &[&[&str]] = &[
+        &["--help"], &["-h"], &["help"], &["--unknown", "--help"],
+        &["--model-dir", "--help"], &["--model-dir", "help", "--help"],
+        &["--model-dir", "m", "--codec-dir", "c", "help"],
+    ];
+    for &args in cases {
+        let args = args.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(help_requested(&args), "{args:?}");
+    }
+    let cases: &[&[&str]] = &[
+        &["--model-dir", "help"], &["--model-dir", "m", "--codec-dir", "c"],
+        &["--model-dir", "m", "--codec-dir", "c", "--queue", "help"],
+    ];
+    for &args in cases {
+        let args = args.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(!help_requested(&args), "{args:?}");
+    }
+}
+
+#[test]
+fn listener_logs_loopback_and_warns_without_a_network_address() {
+    let warning = "Warning: no login, no TLS, reachable from the network.";
+    for (address, endpoint, expected) in [
+        ("127.0.0.1:8080", "http://127.0.0.1:8080", None),
+        ("[::1]:8080", "http://[::1]:8080", None),
+        ("[::ffff:127.0.0.1]:8080", "http://[::ffff:127.0.0.1]:8080", None),
+        ("0.0.0.0:8080", "port 8080 on all network interfaces", Some(warning)),
+        ("[::]:8080", "port 8080 on all network interfaces", Some(warning)),
+        ("192.0.2.1:8080", "port 8080 on one network interface (address not logged)", Some(warning)),
+        ("[fd00::1]:8080", "port 8080 on one network interface (address not logged)", Some(warning)),
+        ("[::ffff:192.0.2.1]:8080", "port 8080 on one network interface (address not logged)", Some(warning)),
+    ] {
+        let actual = listener_start(address.parse().unwrap());
+        assert_eq!((actual.0.as_str(), actual.1), (endpoint, expected), "{address}");
     }
 }
 
@@ -1506,7 +1574,7 @@ fn a_voice_has_another_name_in_another_mode_and_the_exact_name_stays() {
 #[test]
 fn a_missing_part_of_the_mode_ends_the_start() {
     let args = ["--model-dir", "m", "--codec-dir", "c", "--bf16-encoder", "/nowhere"].map(String::from);
-    let e = serve(&args).unwrap_err();
+    let e = Options::read(&args).and_then(serve).unwrap_err();
     assert!(e.contains("/nowhere/filters") && e.contains("drama3_bf16_filters.py"), "{e}");
 }
 

@@ -38,6 +38,7 @@ use serde_json::json;
 use sound::{Codes, Decoder};
 use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Arc};
+use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::sync::{mpsc as channel, oneshot, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
@@ -371,12 +372,16 @@ async fn known_host(State(server): State<Server>, request: Request, next: Next) 
     next.run(request).await
 }
 
+fn is_local(ip: std::net::IpAddr) -> bool {
+    ip.to_canonical().is_loopback()
+}
+
 fn is_this_machine(host: &str) -> bool {
     let name = match host.strip_prefix('[') {
         Some(v6) => v6.split(']').next().unwrap(),
         None => host.split(':').next().unwrap(),
     };
-    name.eq_ignore_ascii_case("localhost") || name.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    name.eq_ignore_ascii_case("localhost") || name.parse::<std::net::IpAddr>().is_ok_and(is_local)
 }
 
 async fn health(State(server): State<Server>) -> Response {
@@ -442,11 +447,15 @@ async fn run<E: Engine, C: Clips, D: Decoder>(
     });
     is_ready.await.map_err(|_| "loading the engine ended in a panic")??;
     let at = listener.address().map_err(|e| e.to_string())?;
-    println!("fuego-drama3: listening on http://{at}");
+    let (endpoint, warning) = listener_start(at);
+    println!("fuego-drama3: listening on {endpoint}");
+    if let Some(warning) = warning {
+        eprintln!("{warning}");
+    }
     let all_places = setup.slots + setup.queue;
     let server = Server {
         asks, cx, load: counts, slots: setup.slots, beside_streams: setup.beside_streams, places: Arc::new(Semaphore::new(all_places)), all_places, bodies: connection::room_for_bodies(),
-        parsers: Arc::new(Semaphore::new(PARSERS)), idle: listener.idle(), is_local: at.ip().is_loopback(),
+        parsers: Arc::new(Semaphore::new(PARSERS)), idle: listener.idle(), is_local: is_local(at.ip()),
     };
     axum::serve(listener, router(server).into_make_service_with_connect_info::<Conn>()).await.map_err(|e| e.to_string())
 }
@@ -557,40 +566,127 @@ pub fn joined_products(value: &str) -> Result<bool, String> {
 }
 
 #[derive(Debug)]
-struct Options { model_dir: String, codec_dir: String, bind: String, slots: usize, beside_streams: usize, queue: usize, max_seq: usize, voice_minutes: usize, bf16_encoder: Option<String>, joined: bool }
+pub struct Options { model_dir: String, codec_dir: String, bind: String, slots: usize, beside_streams: usize, queue: usize, max_seq: usize, voice_minutes: usize, bf16_encoder: Option<String>, joined: bool }
+
+fn check_bind(value: &str) -> Result<(), String> {
+    if value.parse::<SocketAddr>().is_ok() {
+        return Ok(());
+    }
+    if let Some((host, port)) = value.rsplit_once(':') {
+        let host = host.strip_suffix('.').unwrap_or(host);
+        let ipv4_like = host.bytes().filter(|&b| b == b'.').count() == 3
+            && host.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+        if !ipv4_like
+            && host.split('.').all(|label| {
+                !label.is_empty()
+                    && label.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
+            })
+            && port.parse::<u16>().is_ok()
+        {
+            return Ok(());
+        }
+    }
+    Err("expected an IP address or hostname with a numeric port (bracket IPv6)".into())
+}
+
+const VALUE_OPTIONS: &[&str] = &[
+    "--model-dir", "--codec-dir", "--bf16-encoder", "--prompt-products", "--bind", "--slots",
+    "--slots-while-streaming", "--queue", "--max-seq", "--voice-minutes",
+];
+
+fn is_value_option(option: &str) -> bool {
+    VALUE_OPTIONS.iter().any(|known| *known == option)
+}
+
+fn unknown_option(option: &str, position: usize) -> String {
+    let name = option.split('=').next().unwrap_or_default();
+    if !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) {
+        format!("unknown option {name:?}")
+    } else {
+        format!("unknown option at argument {position}")
+    }
+}
 
 impl Options {
-    fn read(args: &[String]) -> Result<Self, String> {
+    pub fn read(args: &[String]) -> Result<Self, String> {
         let (mut model_dir, mut codec_dir, mut bf16_encoder, mut joined) = (None, None, None, false);
         let (mut bind, mut slots, mut beside_streams, mut queue, mut max_seq, mut voice_minutes) = ("127.0.0.1:8080".to_string(), MAX_LINES, BESIDE_STREAMS, 24, 4096, VOICE_MINUTES);
-        for pair in args.chunks(2) {
-            let [option, value] = pair else { return Err(format!("{} needs a value", pair[0])) };
-            let number = || value.parse::<usize>().map_err(|_| format!("{option} needs a number"));
+        let mut i = 0;
+        while i < args.len() {
+            let option = &args[i];
+            if !option.starts_with('-') {
+                return Err(format!("unexpected argument {} in serve", i + 2));
+            }
+            if !is_value_option(option) {
+                return Err(unknown_option(option, i + 2));
+            }
+            let value = args.get(i + 1).filter(|value| !value.starts_with("--"))
+                .ok_or_else(|| format!("missing value for {option:?}"))?;
+            if value.is_empty() {
+                return Err(format!("invalid value for {option:?}: expected a nonempty value"));
+            }
+            let number = || value.parse::<usize>().map_err(|_| format!("invalid value for {option:?}: expected an integer in range"));
             match option.as_str() {
                 "--model-dir" => model_dir = Some(value.clone()),
                 "--codec-dir" => codec_dir = Some(value.clone()),
                 "--bf16-encoder" => bf16_encoder = Some(value.clone()),
                 "--prompt-products" => joined = joined_products(value)?,
-                "--bind" => bind = value.clone(),
+                "--bind" => {
+                    check_bind(value).map_err(|e| format!("invalid value for {option:?}: {e}"))?;
+                    bind = value.clone();
+                }
                 "--slots" => slots = number()?,
                 "--slots-while-streaming" => beside_streams = number()?,
                 "--queue" => queue = number()?,
                 "--max-seq" => max_seq = number()?,
                 "--voice-minutes" => voice_minutes = number()?,
-                _ => return Err(format!("unknown option {option}")),
+                _ => unreachable!(),
             }
+            i += 2;
         }
         let (Some(model_dir), Some(codec_dir)) = (model_dir, codec_dir) else { return Err("needs --model-dir and --codec-dir".into()) };
         if !(1..=MAX_LINES).contains(&slots) || !(1..=MAX_LINES).contains(&beside_streams) || queue > 1024 || voice_minutes > 7 * 24 * 60 {
             return Err(format!("--slots and --slots-while-streaming must be 1 to {MAX_LINES}, --queue at most 1024 and --voice-minutes at most a week"));
         }
+        if max_seq == 0 {
+            return Err("invalid value for \"--max-seq\": expected a positive sequence length".into());
+        }
         Ok(Self { model_dir, codec_dir, bind, slots, beside_streams, queue, max_seq, voice_minutes, bf16_encoder, joined })
     }
 }
 
-/// `serve --model-dir DIR --codec-dir DIR [--bind 127.0.0.1:8080] [--slots 12] [--slots-while-streaming 4] [--queue 24] [--max-seq 4096] [--voice-minutes 15] [--bf16-encoder DIR] [--prompt-products per-piece]`
-pub fn serve(args: &[String]) -> Result<(), String> {
-    let Options { model_dir, codec_dir, bind, slots, beside_streams, queue, max_seq, voice_minutes, bf16_encoder, joined } = Options::read(args)?;
+pub fn help_requested(args: &[String]) -> bool {
+    let mut expects_value = false;
+    for arg in args {
+        if matches!(arg.as_str(), "-h" | "--help") || (arg == "help" && !expects_value) {
+            return true;
+        }
+        expects_value = (!expects_value || arg.starts_with("--")) && is_value_option(arg);
+    }
+    false
+}
+
+/// Help for `fuego-drama3 serve`.
+pub fn usage() -> &'static str {
+    "Usage: fuego-drama3 serve --model-dir DIR --codec-dir DIR [OPTIONS]\nOptions:\n  --model-dir DIR                 Model directory (required)\n  --codec-dir DIR                 Codec directory (required)\n  --bind HOST:PORT                HTTP listener address (default: 127.0.0.1:8080)\n  --slots N                       Lines that speak at once, 1 to 12 (default: 12)\n  --slots-while-streaming N       The same while one line streams, 1 to 12 (default: 4)\n  --queue N                       Requests that may wait, at most 1024 (default: 24)\n  --max-seq N                     Rows of one line, prompt and speech (default: 4096)\n  --voice-minutes N               Saved-voice lifetime, at most one week (default: 15)\n  --bf16-encoder DIR              Clip codes as SGLang-Omni gives them (default: the exact ones)\n  --prompt-products per-piece|joined\n                                  Prompt product mode (default: per-piece)\n  -h, --help, help                Show help\n"
+}
+
+fn listener_start(addr: SocketAddr) -> (String, Option<&'static str>) {
+    let loopback = addr.ip().to_canonical().is_loopback();
+    if loopback {
+        return (format!("http://{addr}"), None);
+    }
+    let port = addr.port();
+    let endpoint = if addr.ip().is_unspecified() {
+        format!("port {port} on all network interfaces")
+    } else {
+        format!("port {port} on one network interface (address not logged)")
+    };
+    (endpoint, Some("Warning: no login, no TLS, reachable from the network."))
+}
+
+pub fn serve(options: Options) -> Result<(), String> {
+    let Options { model_dir, codec_dir, bind, slots, beside_streams, queue, max_seq, voice_minutes, bf16_encoder, joined } = options;
     // First, so that a missing part of the mode ends the start at once. Nothing falls back to the exact mode.
     let mode = ClipMode::open(bf16_encoder.as_deref().map(std::path::Path::new))?;
     let clip_codes = (!mode.is_exact()).then(|| mode.name());
