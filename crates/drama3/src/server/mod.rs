@@ -38,9 +38,10 @@ use serde_json::json;
 use sound::{Codes, Decoder};
 use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Arc};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::{mpsc as channel, oneshot, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 use worker::{Ask, Engine, Finished, Job, Load, Reply, Waits};
 
 /// For a client that sends nothing of its request, or takes nothing of its answer.
@@ -423,9 +424,12 @@ async fn run<E: Engine, C: Clips, D: Decoder>(
     let (asks, from) = mpsc::channel();
     let (cx, counts) = (Arc::new(cx), Arc::new(Load::default()));
     let (ready, is_ready) = oneshot::channel();
+    // `Instant` is the system's clock, but a test can hold that of its runtime. Its threads have to be in the runtime.
+    let clock = tokio::runtime::Handle::current();
     std::thread::spawn({
         let (cx, alive) = (cx.clone(), Alive(counts.clone()));
         move || {
+            let _clock = clock.enter();
             let (engine, clips, decoder) = match load(&cx) {
                 Ok(parts) => parts,
                 Err(e) => return drop(ready.send(Err(e))),

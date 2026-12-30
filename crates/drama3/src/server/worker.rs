@@ -11,9 +11,10 @@ use fuego_drama3::{build_prompt, BatchError, Frame, Prompt, SamplerParams, Spoke
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::{oneshot, OwnedSemaphorePermit};
+use tokio::time::Instant;
 
 /// Voices whose state is kept.
 const MAX_VOICES: usize = 16;
@@ -35,11 +36,14 @@ const OVERTAKEN: Duration = Duration::from_secs(3);
 /// next step runs beside it. It takes about 8 ms.
 const FIRST_SOUND: Duration = Duration::from_millis(15);
 
-/// The longest waits of the engine for other work. Tests set them, so that no result depends on the clock.
+/// The longest waits of the engine for other work, and how it waits for a request for some time. Tests set them, so
+/// that no result depends on the system's clock.
 #[derive(Clone, Copy)]
-pub struct Waits { pub gather: Duration, pub overtaken: Duration, pub first_sound: Duration }
+pub struct Waits { pub gather: Duration, pub overtaken: Duration, pub first_sound: Duration, pub ask: AskWithin }
 
-pub const WAITS: Waits = Waits { gather: LONGEST, overtaken: OVERTAKEN, first_sound: FIRST_SOUND };
+pub type AskWithin = fn(&mpsc::Receiver<Ask>, Duration) -> Result<Ask, mpsc::RecvTimeoutError>;
+
+pub const WAITS: Waits = Waits { gather: LONGEST, overtaken: OVERTAKEN, first_sound: FIRST_SOUND, ask: mpsc::Receiver::recv_timeout };
 
 /// The engine, or a stand-in for tests without a GPU.
 pub trait Engine {
@@ -355,13 +359,20 @@ fn take<E: Engine>(
 pub fn run<E: Engine, C: Clips>(
     engine: E, encoder: C, decoder: impl Decoder, cx: &Context, asks: mpsc::Receiver<Ask>, load: &Load, keep: Duration, beside_streams: usize, waits: Waits,
 ) -> Result<(), String> {
+    let clock = &tokio::runtime::Handle::current();
     std::thread::scope(|s| {
         let (work, to_do) = mpsc::channel();
-        let sounds = s.spawn(move || sound::run(decoder, to_do, load));
+        let sounds = s.spawn(move || {
+            let _clock = clock.enter();
+            sound::run(decoder, to_do, load)
+        });
         let queue = &ClipQueue::default();
         let ended = std::thread::scope(|s| {
             let _close = Close(queue);
-            s.spawn(|| queue.run(encoder, load));
+            s.spawn(|| {
+                let _clock = clock.enter();
+                queue.run(encoder, load)
+            });
             speak(engine, queue, cx, asks, load, keep, beside_streams, waits, work)
         });
         // Sound of complete lines is still made.
@@ -387,7 +398,7 @@ fn speak<E: Engine>(
         if idle {
             let look = gather.is_waiting().then_some(LOOK);
             let ask = match expires.into_iter().chain(look).min() {
-                Some(time) => asks.recv_timeout(time),
+                Some(time) => (waits.ask)(&asks, time),
                 None => asks.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
             };
             match ask {

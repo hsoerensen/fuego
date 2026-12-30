@@ -1,19 +1,27 @@
 #!/usr/bin/env python3
 """Checks a running `fuego-drama3 serve` on the real weights. Standard library only.
 
-  check_server.py --url http://127.0.0.1:8080 --revision COMMIT --scene scene.json --clips DIR [--program DIR]
+  check_server.py --url http://127.0.0.1:8080 --revision COMMIT --scene scene.json --clips DIR --program DIR
 
-scene.json: {"characters": {"0": {"wav": NAME, "text": TRANSCRIPT}, ...}, "lines": [["0", TEXT], ...]}, at least two characters.
+scene.json: {"characters": {"0": {"wav": NAME, "text": TRANSCRIPT}, ...}, "lines": [["0", TEXT], ...]}, at least two characters. The first
+12 lines are used.
 --revision is the commit under test, all 40 characters; a server of any other commit is an error before the first check.
---program holds NN.json, the records `drama3` wrote for the lines alone, with seed 100 + NN and codes from `drama3-encode`; the
+--program holds NN.json, the records `drama3` wrote for these lines alone, with seed 100 + NN and codes from `drama3-encode`; the
 server must make the same codes. two.json there is line 00 with the clips of the first two characters, in their order, as one voice.
+
+The last line is ALL PASS only if everything was checked. Without --program the server is compared only with itself. Then, and if a record or
+one of the 12 lines is missing, the last line is INCOMPLETE and names what was left out, and the exit status is 1, as for FAILED.
+Nobody else may use the server meanwhile: some checks count its lines in /health.
 
 Only a scene with "return": "lines" gives the codes of its lines. For the answers of /v1/audio/speech this script compares the
 sound instead: byte for byte for whole lines, up to rounding for streamed ones. Not checked here, because no answer shows it:
 - the codes of streamed lines, and of whole ones that speak together outside a scene: `drama3-batch-check` compares the codes of
   lines alone and together
 - the prompt rows and the settings that the server used: with --program, equal codes stand for them
-- whether a voice was read or was saved: the tests in src/server/tests.rs count that with a stand-in for the engine
+- whether a voice was read or was saved, and so whether a deletion removed it: the tests in src/server/tests.rs count that with a
+  stand-in for the engine
+- which take a redo heard: its answer does not name it, so this script sees only that the line changed
+- the sound against anything outside the server: with --program the codes are compared, not the sound made of them
 """
 import argparse, array, base64, concurrent.futures as cf, http.client, io, json, math, pathlib, re, sys, threading, time, urllib.parse, wave
 
@@ -32,7 +40,8 @@ a.add_argument("--program")
 a = a.parse_args()
 scene = json.loads(pathlib.Path(a.scene).read_text())
 where = urllib.parse.urlparse(a.url).netloc
-bad = 0
+LINES = 12
+bad, left_out = 0, []
 
 
 def check(name, ok, note=""):
@@ -83,14 +92,15 @@ def single(i, seed=None, **more):
     return (status, base64.b64decode(got["audio"]), got["take"]["codes"], got["take"]["input"]) if "take" in got else (status, b"", None, None)
 
 
-def most_at_once(work):
-    """What `work` returns, and the most lines that /health showed speaking meanwhile"""
+def most_at_once(work, *states):
+    """What `work` returns, and the most lines that /health showed in these states together meanwhile"""
     most, over = 0, threading.Event()
 
     def look():
         nonlocal most
         while not over.is_set():
-            most = max(most, health()["speaking"])
+            h = health()
+            most = max(most, sum(h[s] for s in states))
             time.sleep(0.02)
 
     looks = threading.Thread(target=look)
@@ -114,30 +124,45 @@ def distance(x, y):
     return math.sqrt(sum((p - q) ** 2 for p, q in zip(x, y)) / max(1, sum(p * p for p in x)))
 
 
-def until_idle(what):
+def until_idle():
+    """Seconds until no line speaks or waits; endless after 20"""
     t = time.time()
     while (h := health())["speaking"] or h["waiting"]:
         if time.time() - t > 20:
-            return check(what, False, h)
+            return math.inf
         time.sleep(0.05)
-    check(what, True, f"{time.time() - t:.2f} s")
+    return time.time() - t
 
 
-n = min(12, len(scene["lines"]))
+def start_stream(i):
+    """A stream of line i that is left open, and whether it speaks: accepted, and its first frame is here"""
+    c, r = call("POST", "/v1/audio/speech", body(i, stream=True, response_format="pcm"))
+    return c, r, r.status == 200 and len(r.read(4096)) == 4096
+
+
+n = min(LINES, len(scene["lines"]))
+if n < LINES:
+    left_out.append(f"{LINES - n} of {LINES} lines, as the scene has only {n} lines")
 served = health()["engine"]["commit"]
 if served != a.revision:
     sys.exit(f"the server is of commit {served}, not {a.revision}")
 check("health", health()["status"] == "ok", health())
 alone = [speak(body(i)) for i in range(n)]
-check("lines alone", all(x[0] == 200 for x in alone), [x[0] for x in alone])
+check("lines alone", all(x[0] == 200 and x[3] for x in alone), [x[0] for x in alone])
+longest = sorted(range(n), key=lambda i: -len(alone[i][2]))
 records = [single(i) for i in range(n)]
 codes = [r[2] for r in records]
 check("the same lines with their codes: the same sound", all(r[0] == 200 and r[1] == x[2] and r[3] == scene["lines"][i][1] for i, (r, x) in enumerate(zip(records, alone))))
 check("the sound has the length of the codes", all(c and len(pcm(x[2])) == len(c[0]) * 4096 for x, c in zip(alone, codes)))
-if a.program:
+same = {}
+if not a.program:
+    left_out.append("--program, so nothing was compared with codes made outside the server")
+else:
     made = {int(p.stem): json.loads(p.read_text()) for p in pathlib.Path(a.program).glob("[0-9]*.json") if p.stem.isdigit()}
     same = {i: (m["text"], m["seed"], m["codes"]) == (scene["lines"][i][1], 100 + i, codes[i]) for i, m in sorted(made.items()) if i < n}
-    check(f"same codes as the program, {len(same)} lines", bool(same) and all(same.values()), same)
+    check(f"same codes as the program, {len(same)} of {n} lines", bool(same) and all(same.values()), same)
+    if len(same) < n:
+        left_out.append(f"the program's codes of lines {[i for i in range(n) if i not in same]}")
     # Two different clips and transcripts make one voice, so both have to count, each with its own words.
     first, second = [{"data": base64.b64encode((pathlib.Path(a.clips) / c["wav"]).read_bytes()).decode(), "text": c["text"]} for c in list(scene["characters"].values())[:2]]
     by_program = json.loads((pathlib.Path(a.program) / "two.json").read_text())
@@ -145,8 +170,8 @@ if a.program:
         x = single(0, references=references)
         check(f"a voice of two different clips, {name}", x[0] == 200 and x[2] is not None and equal == (x[2] == by_program["codes"]), x[0])
 with cf.ThreadPoolExecutor(n) as pool:
-    together, most = most_at_once(lambda: list(pool.map(lambda i: speak(body(i)), range(n))))
-    streams, most_streams = most_at_once(lambda: list(pool.map(lambda i: speak(body(i, stream=True, response_format="pcm")), range(n))))
+    together, most = most_at_once(lambda: list(pool.map(lambda i: speak(body(i)), range(n))), "speaking")
+    streams, most_streams = most_at_once(lambda: list(pool.map(lambda i: speak(body(i, stream=True, response_format="pcm")), range(n))), "speaking")
 for name, takes, k in (("together", together, most), ("streamed together", streams, most_streams)):
     check(f"{name}: every line is complete, and more than one spoke at once", all(x[0] == 200 and x[3] for x in takes) and k > 1, f"up to {k} seen at once")
 check("together: the sound of each line alone, byte for byte", all(x[2] == y[2] for x, y in zip(together, alone)))
@@ -156,10 +181,17 @@ status, _, text, _ = speak(body(0, max_new_tokens=5))
 check("a cut line is an error", status == 422 and json.loads(text)["error"]["code"] == "cut", status)
 status, _, sound, whole = speak(body(0, max_new_tokens=5, stream=True, response_format="pcm"))
 check("a cut stream breaks off", (status, whole, len(sound)) == (200, False, 5 * 4096), (status, whole, len(sound)))
-c, r = call("POST", "/v1/audio/speech", body(0, stream=True, response_format="pcm"))
-r.read(4096)
+# The same stream twice: how long its line goes on after the first frame, and how soon it ends when the client leaves there.
+c, r, stayed = start_stream(longest[0])
+t = time.time()
+r.read()
+goes_on = time.time() - t
+c.close()
+c, r, left = start_stream(longest[0])
 r.close(); c.close()
-until_idle("a client that leaves frees its slot")
+ended = until_idle()
+check("a client that leaves frees its slot, and its line does not speak to the end", stayed and left and ended < goes_on / 2,
+      f"{ended:.2f} s; with a client that stays the line goes on for {goes_on:.2f} s" if stayed and left else "refused")
 people = [{"name": str(k), "references": body(next(i for i, l in enumerate(scene["lines"]) if str(l[0]) == str(k)))["references"]} for k in scene["characters"]]
 lines = [{"character": str(who), "input": text, "seed": 100 + i} for i, (who, text) in enumerate(scene["lines"][:n])]
 
@@ -185,34 +217,38 @@ check("a redo hears the earlier take: another line than without it", redone[0] =
 def forget(references):
     c, r = call("POST", "/v1/experimental/drama3/voices/delete", {"references": references})
     r.read(); c.close()
-    return r
+    return r.status
 
 
-r = forget(body(0)["references"])
+deleted = forget(body(0)["references"])
 again = speak(body(0))
-check("after its voice was deleted, a line sounds the same", (r.status, again[0]) == (200, 200) and again[2] == alone[0][2], r.status)
+check("after its voice was deleted, a line sounds the same", (deleted, again[0]) == (200, 200) and again[2] == alone[0][2], deleted)
 for streams_beside in (0, 2):
     # Lines that share a voice which has to be read start together.
-    for one in people:
-        forget(one["references"])
-    beside = [call("POST", "/v1/audio/speech", body(i, stream=True, response_format="pcm")) for i in range(streams_beside)]
-    for _, r in beside:
-        r.read(4096)
+    deleted = [forget(one["references"]) for one in people]
+    # The longest lines, which still speak when the scene comes.
+    beside = [start_stream(i) for i in longest[:streams_beside]]
     if beside:
-        for one in people:
-            forget(one["references"])
-    status, got = speak_scene(**{"return": "lines"})
+        deleted += [forget(one["references"]) for one in people]
+    (status, got), most = most_at_once(lambda: speak_scene(**{"return": "lines"}), "speaking", "waiting")
+    check(f"before a scene beside {streams_beside} streams every voice was deleted", all(s == 200 for s in deleted), deleted)
+    if beside:
+        # All of them in the server at one moment: no stream had ended when the last line of the scene came.
+        check("  and the streams spoke when the scene came", all(speaks for *_, speaks in beside) and most >= n + len(beside),
+              f"status {[r.status for _, r, _ in beside]}, up to {most} lines of {n + len(beside)} seen at once")
     made = json.loads(got)["lines"]
     check(f"scene with new voices beside {streams_beside} streams: each line as alone",
           status == 200 and len(made) == n and all(base64.b64decode(x["audio"]) == y[2] and x["take"]["codes"] == z for x, y, z in zip(made, alone, codes)))
-    for c, r in beside:
+    for c, r, _ in beside:
         r.close(); c.close()
 places = 60
 with cf.ThreadPoolExecutor(places) as pool:
     many = list(pool.map(lambda k: speak(body(k % n)), range(places)))
 full = [x for x in many if x[0] == 503]
-check("more requests than places: 503 with Retry-After, the others speak", 0 < len(full) < places and all(x[1]["Retry-After"] for x in full) and all(x[0] in (200, 503) for x in many), f"{len(full)} of {places} refused")
+check("more requests than places: 503 with Retry-After, the others speak to their end", 0 < len(full) < places and all(x[1]["Retry-After"] for x in full) and all(x[0] == 503 or (x[0], x[3]) == (200, True) for x in many), f"{len(full)} of {places} refused")
 check("  and those have the right sound", all(x[2] == alone[k % n][2] for k, x in enumerate(many) if x[0] == 200))
-until_idle("the server is idle again")
-print("FAILED" if bad else "ALL PASS", bad or "")
-sys.exit(bool(bad))
+ended = until_idle()
+check("the server is idle again", ended < math.inf, f"{ended:.2f} s")
+result = f"FAILED {bad}" if bad else "INCOMPLETE" if left_out else "ALL PASS"
+print("; ".join([f"{result}  {n} lines, {len(same)} of them against the program", *(f"left out: {x}" for x in left_out)]))
+sys.exit(bool(bad or left_out))

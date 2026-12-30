@@ -40,10 +40,9 @@ On a DGX Spark with CUDA, from the repository root:
 cargo build --release --locked -p fuego-drama3
 cargo test --locked -p fuego-drama3
 cargo test --locked -p fuego-drama3 -- --ignored --skip clips_get_the_codes_of_sglang --skip server::   # tests that need the GPU
-cargo test --locked -p fuego-drama3 server::tests:: -- --ignored --test-threads=1   # tests that watch the clock, on a quiet machine
 ```
 
-Plain `cargo test`, and so CI, leaves out the tests that need the GPU and 14 tests of the server that watch the clock and can fail on a busy machine. A change to the server needs those 14 in its proof too. A change to this crate needs the `--ignored` run in its proof. With another cuBLASLt than 13.1.1 `the_library_rounds_between_at_known_shapes_only` fails and names the version: the engine still rounds once, but prompts may get other bytes. These tests cover the sampler, the rounding of prompt products, kernels for several lines and parts of the codec; no test here checks the calculation of the model, or the codec as a whole. `clips_get_the_codes_of_sglang` needs clips and the codes SGLang-Omni made of them, which are not in this repository, so the command above leaves it out.
+Plain `cargo test`, and so CI, leaves out only the tests that need the GPU. It has all tests of the server: they wait for events, and where the server goes by the time they move its clock themselves, so a busy machine makes them slower. A test fails for its time only after seconds without progress, at the latest after 60 s for one event. Two of them run in a process of their own, which is why `--skip server::` stands above. A change to this crate needs the `--ignored` run in its proof. With another cuBLASLt than 13.1.1 `the_library_rounds_between_at_known_shapes_only` fails and names the version: the engine still rounds once, but prompts may get other bytes. These tests cover the sampler, the rounding of prompt products, kernels for several lines and parts of the codec; no test here checks the calculation of the model, or the codec as a whole. `clips_get_the_codes_of_sglang` needs clips and the codes SGLang-Omni made of them, which are not in this repository, so the command above leaves it out.
 
 Without CUDA, for Rust types and pure logic only:
 
@@ -112,7 +111,20 @@ target/release/fuego-drama3 drama3-batch-bench --model-dir MODEL_DIR --codec-dir
 target/release/fuego-drama3 drama3-overlap-check --model-dir MODEL_DIR --codec-dir CODEC_DIR --request lines.json --out overlap.json --max-seq 4096
 ```
 
-`lines.json` is a list of `drama3` requests; the check needs at least 12, exactly two voices among them, and 2,049 to 2,560 prompt rows in the first 12 lines. With other numbers some checks fail although nothing is wrong.
+`lines.json` is a list of `drama3` requests. `drama3-batch-check` needs at least 12. Lines are counted from 0. The first 12 must have:
+
+- exactly two voices, and at least four lines, line 3 not counted, with the voice of line 2;
+- 2,049 to 2,560 prompt rows together, and at most 1,199 in line 0, at most 1,024 of them in its reference turn;
+- a clip of at least 59 frames in each line; of several clips the first one counts.
+
+It refuses any other list and names the limit. Some checks also need certain speech: two of the first 12 lines that draw again, a line 7 that ends by itself within 200 frames, a line 4 of at least 10 frames, and one long line. If that is missing, the check fails and says at which point, although nothing may be wrong. Most checks use the first 12 lines. Each later line, however many there are, is made alone too and compared once, in a batch of 12: its frames, its end, and its states after 24 frames and before the last one, as far as it has them.
+
+If nothing is wrong, `drama3-batch-check`, `drama3-overlap-check`, `drama3-parity` and `drama3-stream-check` end with `PASS`, what they compared and what they left out. They always leave something out:
+
+- `drama3-batch-check`: the state after 24 frames of lines that have fewer. It cuts one line after its first frame itself.
+- `drama3-overlap-check`: whether kernels of the engine and the codec ran at the same time. Equal results do not show that.
+- `drama3-parity`: the reference's frames and logits. It writes its own beside them, for a comparison outside.
+- `drama3-stream-check`: the difference between the pieces and the whole of each line. It only writes that to `blocks.json`, without a limit.
 
 ### Clip codes as SGLang-Omni gives them
 
@@ -184,6 +196,6 @@ If the engine or a thread of the codec breaks, every request that needs it gets 
 
 `previous_take` takes codes beyond their codebook too, and the log line counts them.
 
-A change to the server needs `scripts/check_server.py` against the real weights in its proof; the script says how. It compares the sound that comes back, and the codes where an answer has them: only a scene with `"return": "lines"` does. For a streamed line it compares only the sound, up to rounding; `drama3-batch-check` compares the codes of lines together with those alone.
+A change to the server needs `scripts/check_server.py` against the real weights in its proof; the script says how. It compares the sound that comes back, and the codes where an answer has them: only a scene with `"return": "lines"` does. For a streamed line it compares only the sound, up to rounding; `drama3-batch-check` compares the codes of lines together with those alone. The last line of the script has to begin with `ALL PASS`: without `--program`, or if one of the 12 lines or its record is missing, it is `INCOMPLETE`, names what was left out, and the exit status is 1. `python3 -m unittest crates/drama3/scripts/test_check_server.py` tests the script itself against a small stand-in for the server, without a model or a GPU.
 
 `drama3-prompt`, `drama3-parity`, `drama3-bench`, `drama3-codec-check`, `drama3-stream-check` and `drama3-encode-check` are for development; `src/commands.rs` describes their inputs.
