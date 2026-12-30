@@ -1062,6 +1062,14 @@ fn is_open(mut tcp: &TcpStream) -> bool {
     end.is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock)
 }
 
+/// Whether an answer has begun to come, or the connection has ended. Takes nothing of it.
+fn has_answer(tcp: &TcpStream) -> bool {
+    tcp.set_nonblocking(true).unwrap();
+    let has = !tcp.peek(&mut [0]).is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock);
+    tcp.set_nonblocking(false).unwrap();
+    has
+}
+
 #[test]
 fn only_complete_requests_take_places_and_idle_connections_end() {
     let h = host_timed(1, 1, HELD);
@@ -1795,7 +1803,8 @@ fn requests_for_the_memory() {
             let send = || open_at(h.at, path, "application/json", body.as_bytes());
             if clips && !leaves {
                 // All places are taken by lines that keep their clips, because those are held. A client comes when there
-                // is room for its body, so none of them is refused.
+                // is room for its body. It is refused only while a request of the round before still has its place, which
+                // can be a moment longer than its memory, and then asks again.
                 h.hold_clips(true);
                 let at_once = (connection::MAX_BODIES_BYTES / body.len()) as u64;
                 let lines: Vec<_> = std::thread::scope(|scope| {
@@ -1805,7 +1814,14 @@ fn requests_for_the_memory() {
                     }).collect();
                     all.into_iter().map(|t| t.join().unwrap()).collect()
                 });
-                until("all places are taken", || counts(&h) == (0, 36));
+                let lines = std::cell::RefCell::new(lines);
+                until("all places are taken", || {
+                    for one in lines.borrow_mut().iter_mut().filter(|one| has_answer(one)) {
+                        let answered = std::mem::replace(one, send());
+                        assert_eq!(read(answered).status, 503);
+                    }
+                    counts(&h) == (0, 36)
+                });
                 assert_eq!(read(send()).status, 503);
                 drop(lines);
             } else {
