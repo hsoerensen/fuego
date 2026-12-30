@@ -85,6 +85,12 @@ class Answer(http.server.BaseHTTPRequestHandler):
         failed = s.fault == "deletions fail" and s.deleted > 1
         self.send(500 if failed else 200, {})
 
+    def over(self):
+        """The line speaks no longer. This comes before the client can see so, or a check could still find it speaking."""
+        if self.speaks:
+            self.speaks = False
+            self.server.count(speaking=-1)
+
     def line(self, sent):
         s, stream = self.server, sent.get("stream", False)
         beside_scene = stream and s.deleted > 0
@@ -98,20 +104,27 @@ class Answer(http.server.BaseHTTPRequestHandler):
             crowded = s.speaking > LINES
         if full:
             return self.send(503, {}, Retry_After=2)
+        self.speaks = True
         try:
             if (s.fault, True) in (("streams beside the scene are refused", beside_scene), ("the client that leaves is refused", leaves)):
+                self.over()
                 return self.send(503, {}, Retry_After=2)
             _, sound = speech(sent["input"], sent["references"], sent["seed"])
             most = sent.get("max_new_tokens", len(sound))
             if stream:
-                self.stream(sound, most, 0 if beside_scene and s.fault == "streams end before the scene" else 0.025)
+                ends_early = beside_scene and s.fault == "streams end before the scene"
+                if ends_early:
+                    self.over()  # the check goes on after the first piece, and does not wait for the end
+                self.stream(sound, most, 0 if ends_early else 0.025)
             elif most < len(sound):
+                self.over()
                 self.send(422, {"error": {"code": "cut"}})
             else:
                 time.sleep(0.1)
+                self.over()
                 self.send(200, wav(b"".join(sound)), "audio/wav", missing=int(crowded and s.fault == "accepted answers break off"))
         finally:
-            s.count(speaking=-1)
+            self.over()
 
     def stream(self, sound, most, pause):
         self.send_response(200)
@@ -127,6 +140,7 @@ class Answer(http.server.BaseHTTPRequestHandler):
                 gone = True
                 if self.server.fault != "a line speaks on when its client leaves":
                     return
+        self.over()
         if most == len(sound) and not gone:
             self.wfile.write(b"0\r\n\r\n")
 
