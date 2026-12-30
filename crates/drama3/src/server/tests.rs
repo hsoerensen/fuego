@@ -416,9 +416,8 @@ const HELD: Times = Times { waits: Waits { ask: ask_by_the_clock, ..worker::WAIT
 /// wait for them, however slow the machine is, and one that waits wrongly never starts.
 const GATHERS: Times = Times { waits: Waits { gather: FOR_EVER, ..worker::WAITS }, ..USUAL };
 
-/// `recv_timeout` with the time of the server's clock.
-fn ask_by_the_clock(asks: &mpsc::Receiver<Ask>, time: Duration) -> Result<Ask, mpsc::RecvTimeoutError> {
-    let end = Instant::now() + time;
+/// Waits until the server's clock shows the end.
+fn ask_by_the_clock(asks: &mpsc::Receiver<Ask>, end: Instant) -> Result<Ask, mpsc::RecvTimeoutError> {
     loop {
         match asks.recv_timeout(Duration::from_millis(1)) {
             Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < end => {}
@@ -533,6 +532,21 @@ fn read(mut tcp: TcpStream) -> Answer {
 
 fn post(h: &Host, body: serde_json::Value) -> Answer {
     read(open(h.at, "application/json", body.to_string().as_bytes()))
+}
+
+/// Opens a stream that has a place, and reads the head of its answer. The place of the answer before is free only a
+/// moment after that has come, and until then the server refuses the next.
+fn stream(h: &Host, body: &serde_json::Value) -> TcpStream {
+    let t = std::time::Instant::now();
+    loop {
+        let mut tcp = open(h.at, "application/json", body.to_string().as_bytes());
+        let head = read_head(&mut tcp);
+        if head.starts_with("HTTP/1.1 200") {
+            return tcp;
+        }
+        assert!(head.starts_with("HTTP/1.1 503") && t.elapsed() < Duration::from_secs(60), "{head}");
+        std::thread::sleep(Duration::from_millis(2));
+    }
 }
 
 fn health(h: &Host) -> Answer {
@@ -941,7 +955,8 @@ fn a_bad_line_of_a_scene_is_named_and_frees_the_rest() {
     assert_eq!(post_scene(&h, &six).status, 503);
     drop(left);
     until("its lines are gone", || health(&h).json()["speaking"] == 0);
-    assert_eq!(post_scene(&h, &six).status, 200);
+    // Their places are free a moment later.
+    until("there is room for six", || post_scene(&h, &six).status == 200);
     let nine = with(a_scene(), json!({"lines": vec![json!({"character": "Oda", "input": "x"}); 9]}));
     assert_eq!(post_scene(&h, &nine).status, 400, "more than the server has places");
 }
@@ -975,8 +990,7 @@ fn a_stream_that_its_client_stops_reading_does_not_look_complete() {
     let h = host_timed(1, 0, HELD);
     // The second one ends well for the model. Both have more sound than the system keeps.
     for (body, frames) in [(with(streamed("A long big one", 20), json!({"max_new_tokens": 40})), 40), (streamed("A big one", 20), 5)] {
-        let (mut tcp, began) = (open(h.at, "application/json", body.to_string().as_bytes()), h.now());
-        tcp.read_exact(&mut [0; 100]).unwrap();
+        let (mut tcp, began) = (stream(&h, &body), h.now());
         until("it was given up", || {
             h.passes(Duration::from_secs(1));
             post(&h, line("Hello.", 20)).status == 200
@@ -1221,7 +1235,15 @@ fn a_line_that_waits_does_not_bring_a_deleted_voice_back() {
 
 #[test]
 fn a_voice_leaves_when_it_is_not_used() {
-    let h = host_timed(2, 2, HELD);
+    // While this is set, the engine is held back when it is about to wait; true as soon as it is.
+    static HELD_BACK: Mutex<Option<bool>> = Mutex::new(None);
+    fn ask(asks: &mpsc::Receiver<Ask>, end: Instant) -> Result<Ask, mpsc::RecvTimeoutError> {
+        while HELD_BACK.lock().unwrap().as_mut().map(|is_about| *is_about = true).is_some() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        ask_by_the_clock(asks, end)
+    }
+    let h = host_timed(2, 2, Times { waits: Waits { ask, ..HELD.waits }, ..HELD });
     let speaks = || { assert_eq!(post(&h, line("Hello.", 20)).status, 200); h.seen.lock().unwrap().voices };
     assert_eq!(speaks(), 1);
     // Each use counts anew.
@@ -1233,8 +1255,16 @@ fn a_voice_leaves_when_it_is_not_used() {
     }
     h.passes(KEEP);
     // Without a request that would wake the engine.
-    until("its state is gone", || h.seen.lock().unwrap().states.iter().all(|s| s.strong_count() == 0));
+    let is_gone = || h.seen.lock().unwrap().states.iter().all(|s| s.strong_count() == 0);
+    until("its state is gone", is_gone);
+    // The same if the time passes after the engine has seen how long the voice stays, and before it waits.
+    *HELD_BACK.lock().unwrap() = Some(false);
     assert_eq!(speaks(), 2);
+    until("the engine is about to wait", || *HELD_BACK.lock().unwrap() == Some(true));
+    h.passes(KEEP);
+    *HELD_BACK.lock().unwrap() = None;
+    until("its state is gone, although the time passed before the wait", is_gone);
+    assert_eq!(speaks(), 3);
 }
 
 #[test]
@@ -1270,10 +1300,15 @@ fn prompts_get_the_time_that_streams_have_in_advance() {
     let then = || { let seen = h.seen.lock().unwrap(); (from + 1..seen.prompts.len()).find(|&i| seen.prompts[i] < seen.prompts[i - 1]).map_or(Vec::new(), |i| seen.prompts[i..].to_vec()) };
     until("the second has sound", || then().len() >= 4);
     assert_eq!(then()[..4], [1, 2, 3, 4].map(|n| sound(1) * n), "the stream that has least decides");
+    // The engine stands meanwhile, so that they do not get ahead again. The first step after it had its time before.
+    h.let_steps(0);
+    h.until_the_engine_stands();
     h.passes(Duration::from_secs(1));
     let from = steps(&h);
-    h.some_steps();
+    h.let_steps(6);
+    h.until_the_engine_stands();
     assert!(h.seen.lock().unwrap().prompts[from + 1..][..5].iter().all(|t| t.is_zero()), "their players have played all");
+    h.let_all_steps();
 }
 
 #[test]
@@ -1821,7 +1856,8 @@ fn making_sound_does_not_hold_the_engine_up() {
 
 #[test]
 fn reading_a_clip_does_not_hold_the_engine_up() {
-    let h = host_with(3, 4);
+    // A place for each request below: the place of one that has ended is free only a moment later.
+    let h = host_with(3, 6);
     let long = open(h.at, "application/json", line("A long one", 30).to_string().as_bytes());
     until("it speaks", || health(&h).json()["speaking"] == 1);
     h.hold_clips(true);
@@ -2111,10 +2147,21 @@ fn clips_of_clients_that_left_are_not_read() {
     assert_eq!(read(new).spoken(5).0, 50);
     let read = h.seen.lock().unwrap().encoded - before;
     assert!(read <= 2, "{read} clips: its own, and the one that was being read");
-    // Every place is free again: 36 of them.
     until("nobody waits", || health(&h).json()["waiting"] == 0 && health(&h).json()["speaking"] == 0);
-    let all: Vec<_> = (0..36).map(|_| open(h.at, "application/json", line("Hello.", 50).to_string().as_bytes())).collect();
-    all.into_iter().for_each(|a| assert_eq!(read_status(a), 200));
+    // Every place is free again, some only a moment later: 36 lines wait at the same time.
+    h.hold_clips(true);
+    let all = std::cell::RefCell::new(Vec::new());
+    until("all 36 places are taken", || {
+        let one = open(h.at, "application/json", line("Hello.", 51).to_string().as_bytes());
+        let waits = || health(&h).json()["waiting"] == all.borrow().len() + 1;
+        until("it waits or was refused", || waits() || !is_open(&one));
+        if waits() {
+            all.borrow_mut().push(one);
+        }
+        all.borrow().len() == 36
+    });
+    h.hold_clips(false);
+    all.into_inner().into_iter().for_each(|a| assert_eq!(read_status(a), 200));
 }
 
 fn read_status(tcp: TcpStream) -> u16 {

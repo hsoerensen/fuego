@@ -39,11 +39,16 @@ const FIRST_SOUND: Duration = Duration::from_millis(15);
 /// The longest waits of the engine for other work, and how it waits for a request for some time. Tests set them, so
 /// that no result depends on the system's clock.
 #[derive(Clone, Copy)]
-pub struct Waits { pub gather: Duration, pub overtaken: Duration, pub first_sound: Duration, pub ask: AskWithin }
+pub struct Waits { pub gather: Duration, pub overtaken: Duration, pub first_sound: Duration, pub ask: AskUntil }
 
-pub type AskWithin = fn(&mpsc::Receiver<Ask>, Duration) -> Result<Ask, mpsc::RecvTimeoutError>;
+/// Waits until an end, not for a remaining time: that would count from a later reading of the clock.
+pub type AskUntil = fn(&mpsc::Receiver<Ask>, Instant) -> Result<Ask, mpsc::RecvTimeoutError>;
 
-pub const WAITS: Waits = Waits { gather: LONGEST, overtaken: OVERTAKEN, first_sound: FIRST_SOUND, ask: mpsc::Receiver::recv_timeout };
+fn ask_until(asks: &mpsc::Receiver<Ask>, end: Instant) -> Result<Ask, mpsc::RecvTimeoutError> {
+    asks.recv_timeout(end.saturating_duration_since(Instant::now()))
+}
+
+pub const WAITS: Waits = Waits { gather: LONGEST, overtaken: OVERTAKEN, first_sound: FIRST_SOUND, ask: ask_until };
 
 /// The engine, or a stand-in for tests without a GPU.
 pub trait Engine {
@@ -201,11 +206,11 @@ struct Voices<V>(VecDeque<Voice<V>>);
 
 impl<V> Voices<V> {
     /// Drops what was not used for `keep`, and says when to look again.
-    fn expire(&mut self, keep: Duration) -> Option<Duration> {
+    fn expire(&mut self, keep: Duration) -> Option<Instant> {
         while self.0.back().is_some_and(|v| v.used.elapsed() >= keep) {
             self.0.pop_back();
         }
-        self.0.back().map(|v| keep.saturating_sub(v.used.elapsed()))
+        self.0.back().map(|v| v.used + keep)
     }
 
     fn delete(&mut self, key: &VoiceKey) {
@@ -403,8 +408,8 @@ fn speak<E: Engine>(
         let expires = voices.expire(keep);
         if idle {
             let look = gather.is_waiting().then_some(LOOK);
-            let ask = match expires.into_iter().chain(look).min() {
-                Some(time) => (waits.ask)(&asks, time),
+            let ask = match expires.into_iter().chain(look.map(|time| Instant::now() + time)).min() {
+                Some(end) => (waits.ask)(&asks, end),
                 None => asks.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
             };
             match ask {
