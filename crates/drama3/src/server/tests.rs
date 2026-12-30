@@ -896,7 +896,7 @@ fn scenes_are_checked_whole_before_anything_speaks() {
 }
 
 #[test]
-fn a_scene_names_its_first_line_that_does_not_fit() {
+fn a_scene_names_the_first_line_too_long_by_its_text_and_then_the_first_with_its_clips() {
     let (mut cx, resampled) = (context(&Arc::default()), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
     cx.max_seq = 1500;
     cx.samples = Box::new({ let resampled = resampled.clone(); move |clip| { resampled.fetch_add(1, Ordering::Relaxed); ClipMode::Exact.samples(clip) } });
@@ -915,6 +915,9 @@ fn a_scene_names_its_first_line_that_does_not_fit() {
         let e = limits(&lines).unwrap_err();
         assert!(e.starts_with(first) && e.contains("no room for frames"), "{e}");
     }
+    // Line 0 is too long only with its clip, and line 1 by its text alone.
+    let e = limits(&[("Oda", most + 1), ("Brann", cx.max_seq)]).unwrap_err();
+    assert!(e.starts_with("lines.1: ") && e.contains("no room for frames"), "{e}");
     assert!(limits(&[("Brann", 1), ("Oda", most + 1)]).is_err());
     assert_eq!(resampled.load(Ordering::Relaxed), before, "a scene that does not fit costs no resampling");
 }
@@ -1645,6 +1648,11 @@ thread_local! {
     static HERE: std::cell::Cell<(isize, isize)> = const { std::cell::Cell::new((0, 0)) };
 }
 
+thread_local! {
+    /// The room for bodies, and what of it was free when this thread last gave the memory of a body back.
+    static ROOM: std::cell::Cell<(*const Semaphore, Option<usize>)> = const { std::cell::Cell::new((std::ptr::null(), None)) };
+}
+
 fn count_here(bytes: isize) {
     HERE.with(|here| {
         let (held, most) = here.get();
@@ -1678,6 +1686,10 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
     unsafe fn dealloc(&self, p: *mut u8, l: std::alloc::Layout) {
         HELD_BYTES.fetch_sub(l.size(), Ordering::Relaxed);
         count_here(-(l.size() as isize));
+        let room = ROOM.get().0;
+        if l.size() >= connection::BODY_UNIT && !room.is_null() {
+            ROOM.set((room, Some((*room).available_permits())));
+        }
         std::alloc::System.dealloc(p, l)
     }
 }
@@ -2340,9 +2352,38 @@ async fn a_body_takes_no_more_memory_than_it_is_counted_with() {
     let unit = connection::BODY_UNIT;
     let pieces = [unit - 100, 200, unit - 150].map(|n| Ok::<_, std::io::Error>(vec![b' '; n]));
     let request = Request::builder().header("content-type", "application/json").body(Body::from_stream(tokio_stream::iter(pieces))).unwrap();
-    let (body, counted) = connection::read_body(request, &connection::room_for_bodies(), IDLE).await.unwrap();
+    let connection::Received { bytes: body, room: counted } = connection::read_body(request, &connection::room_for_bodies(), IDLE).await.unwrap();
     assert_eq!(body.len(), 2 * unit - 50);
     assert!(body.capacity() <= counted.num_permits() * unit, "{} bytes counted as {} MiB", body.capacity(), counted.num_permits());
+}
+
+#[tokio::test]
+async fn the_room_of_a_body_is_free_only_after_its_memory() {
+    let all = connection::room_for_bodies().available_permits();
+    // A body of three units, in pieces that are smaller than one.
+    let request = |breaks_off: bool| {
+        let pieces = [Some(700_000), Some(700_000), Some(700_000)].into_iter().chain(breaks_off.then_some(None))
+            .map(|n| n.map(|n| vec![b' '; n]).ok_or(std::io::Error::other("gone")));
+        Request::builder().header("content-type", "application/json").body(Body::from_stream(tokio_stream::iter(pieces.collect::<Vec<_>>()))).unwrap()
+    };
+    for what in ["an error", "a refusal for room", "a refusal of the caller", "a request that is cancelled"] {
+        let (mut server, _engine) = server_alone(if what == "a refusal of the caller" { 0 } else { 1 });
+        let mut most = all;
+        if what == "a refusal for room" {
+            most = 2;
+            server.bodies = Arc::new(Semaphore::new(most));
+        }
+        if what == "a request that is cancelled" {
+            server.parsers = Arc::new(Semaphore::new(0));
+        }
+        ROOM.set((Arc::as_ptr(&server.bodies), None));
+        let answer = tokio::time::timeout(Duration::from_millis(200), super::read(&server, request(what == "an error"), |_, _, _| Ok(()))).await;
+        let free = ROOM.replace((std::ptr::null(), None)).1;
+        let status = answer.ok().map(|a| a.err().map(|e| e.status.as_u16()));
+        assert_eq!(status, match what { "an error" => Some(Some(400)), "a request that is cancelled" => None, _ => Some(Some(503)) }, "{what}");
+        assert!(free.is_some_and(|free| free < most), "{what}: {free:?} of {most} units were free when the memory was given back");
+        assert_eq!(server.bodies.available_permits(), most, "{what}");
+    }
 }
 
 #[test]

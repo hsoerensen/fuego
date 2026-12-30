@@ -416,6 +416,8 @@ pub enum Cutting {
 }
 
 /// Every line is a request of its own to the engine, so that no line takes the voice of another character.
+/// The lines are checked twice: all without the clips of their characters, and then, in order again, with them.
+/// So a line that is too long without its clips is named even if one before it does not fit with them.
 /// `places` is asked for the number of lines before any clip is read: clips are what a line needs memory for.
 pub fn parse_scene(body: &[u8], cx: &Context, places: impl FnOnce(usize) -> Result<(), ApiError>) -> Result<(Vec<Line>, Cutting), ApiError> {
     let b: SceneBody = json(body)?;

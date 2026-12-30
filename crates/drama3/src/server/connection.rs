@@ -45,7 +45,9 @@ pub struct Conn(Arc<Mutex<Now>>);
 struct Now {
     /// Since when it has had no request; None while it has one.
     since: Option<Instant>,
-    /// Of answers that hyper has taken to their end, but may not have written yet.
+    /// Whether hyper may hold something of an answer that it has not written yet.
+    unwritten: bool,
+    /// Of answers that hyper has given up while it did.
     places: Vec<Place>,
 }
 
@@ -103,7 +105,7 @@ impl Listener for Connections {
                 Ok((tcp, from)) => {
                     // Small pieces of sound must not wait for more.
                     let _ = tcp.set_nodelay(true);
-                    let conn = Conn(Arc::new(Mutex::new(Now { since: Some(Instant::now()), places: Vec::new() })));
+                    let conn = Conn(Arc::new(Mutex::new(Now { since: Some(Instant::now()), unwritten: false, places: Vec::new() })));
                     let timer = || Box::pin(sleep(self.idle));
                     return (Io { tcp, conn, idle: self.idle, to_read: timer(), to_write: timer(), stuck: None, _one: one }, from);
                 }
@@ -181,10 +183,13 @@ impl AsyncWrite for Io {
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> {
         let flushed = Pin::new(&mut self.tcp).poll_flush(cx);
-        // hyper comes here only when it has nothing left to write itself. What it holds of an answer whose end it has
-        // not taken yet is not among these places.
+        // hyper comes here only when it has nothing left to write itself. The places of an answer that it has not given
+        // up yet are not among these: it may take more of it. It can also give one up only after this, without another
+        // write; see `Busy`.
         if flushed.is_ready() {
-            self.conn.0.lock().unwrap().places.clear();
+            let mut now = self.conn.0.lock().unwrap();
+            now.unwritten = false;
+            now.places.clear();
         }
         flushed
     }
@@ -194,25 +199,33 @@ impl AsyncWrite for Io {
     }
 }
 
-/// A connection with a request, until hyper has taken its answer or given it up.
+/// A connection with a request, until hyper has taken its answer or given it up. Then the places are free, or if hyper
+/// has something left to write, when that is done.
 struct Busy { conn: Conn, places: Vec<Place> }
 
 impl Drop for Busy {
     fn drop(&mut self) {
         let mut now = self.conn.0.lock().unwrap();
         now.since = Some(Instant::now());
-        now.places.append(&mut self.places);
+        if now.unwritten {
+            now.places.append(&mut self.places);
+        }
     }
 }
 
-/// Passes on `from` and keeps `_with` for as long.
-struct With<S, T> { from: S, _with: T }
+/// The body of an answer, with its connection.
+struct Answer { from: BodyDataStream, busy: Busy }
 
-impl<S: Stream + Unpin, T: Unpin> Stream for With<S, T> {
-    type Item = S::Item;
+impl Stream for Answer {
+    type Item = Result<Bytes, axum::Error>;
 
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<Option<S::Item>> {
-        Pin::new(&mut self.from).poll_next(cx)
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<Option<Self::Item>> {
+        let next = Pin::new(&mut self.from).poll_next(cx);
+        // hyper writes something for the end of a stream too.
+        if next.is_ready() {
+            self.busy.conn.0.lock().unwrap().unwritten = true;
+        }
+        next
     }
 }
 
@@ -228,7 +241,13 @@ pub async fn in_use(ConnectInfo(conn): ConnectInfo<Conn>, request: Request, next
     if let Some(n) = response.body().size_hint().exact() {
         response.headers_mut().entry(header::CONTENT_LENGTH).or_insert(n.into());
     }
-    response.map(|body| Body::from_stream(With { from: body.into_data_stream(), _with: busy }))
+    handed_over(busy, response)
+}
+
+/// hyper writes the head of what this returns, before anything else.
+fn handed_over(busy: Busy, response: Response) -> Response {
+    busy.conn.0.lock().unwrap().unwritten = true;
+    response.map(|body| Body::from_stream(Answer { from: body.into_data_stream(), busy }))
 }
 
 /// The body of an answer that is complete: `parts` in pieces.
@@ -304,10 +323,13 @@ async fn next_piece(from: &mut BodyDataStream, idle: Duration, end: Instant) -> 
     (Instant::now() < end).then_some(piece)
 }
 
+/// A body and the room that it takes. The memory goes first: the fields are dropped in this order.
+pub struct Received { pub bytes: Vec<u8>, pub room: OwnedSemaphorePermit }
+
 /// Reads a JSON body, and takes room for it as it comes, so that a client that only announces one takes none.
 /// What is refused before its end is still read and thrown away: a client that is sending would otherwise see a
 /// broken connection and not the reason.
-pub async fn read_body(request: Request, room: &Arc<Semaphore>, idle: Duration) -> Result<(Vec<u8>, OwnedSemaphorePermit), ApiError> {
+pub async fn read_body(request: Request, room: &Arc<Semaphore>, idle: Duration) -> Result<Received, ApiError> {
     let end = Instant::now() + idle * WHOLE_BODY;
     let kind = request.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
     // Also keeps web pages from sending requests: a browser asks before it sends this type to another site.
@@ -321,29 +343,28 @@ pub async fn read_body(request: Request, room: &Arc<Semaphore>, idle: Duration) 
         too_large()
     } else {
         // A stated length is no reason to take memory.
-        let mut body = Vec::new();
-        let mut taken = room.clone().try_acquire_many_owned(0).expect("never closed");
+        let mut body = Received { bytes: Vec::new(), room: room.clone().try_acquire_many_owned(0).expect("never closed") };
         let slow = || ApiError::new(StatusCode::REQUEST_TIMEOUT, "invalid_request", "the request took too long to arrive");
         loop {
             let piece = match next_piece(&mut from, idle, end).await {
                 Some(Some(piece)) => piece.map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "invalid_request", "the body broke off"))?,
-                Some(None) => return Ok((body, taken)),
+                Some(None) => return Ok(body),
                 None => return Err(slow()),
             };
-            let bytes = body.len() + piece.len();
+            let bytes = body.bytes.len() + piece.len();
             if bytes > MAX_BODY_BYTES {
                 break too_large();
             }
-            let more = bytes.div_ceil(BODY_UNIT) - taken.num_permits();
+            let more = bytes.div_ceil(BODY_UNIT) - body.room.num_permits();
             match room.clone().try_acquire_many_owned(more as u32) {
-                Ok(more) => taken.merge(more),
+                Ok(more) => body.room.merge(more),
                 Err(_) => break ApiError::busy("too many requests are on their way; try again later"),
             }
-            if body.capacity() < bytes {
+            if body.bytes.capacity() < bytes {
                 // Whole units, so that the body never has more memory than it has taken room for.
-                body.reserve_exact(bytes.next_multiple_of(BODY_UNIT) - body.len());
+                body.bytes.reserve_exact(bytes.next_multiple_of(BODY_UNIT) - body.bytes.len());
             }
-            body.extend_from_slice(&piece);
+            body.bytes.extend_from_slice(&piece);
         }
     };
     tokio::spawn(async move {
@@ -356,4 +377,66 @@ pub async fn read_body(request: Request, room: &Arc<Semaphore>, idle: Duration) 
         }
     });
     Err(refused)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::poll_fn;
+
+    /// A connection, its client, and an answer in `pieces` that has the only place.
+    async fn answering(pieces: Vec<Vec<u8>>) -> (Io, TcpStream, BodyDataStream, Arc<Semaphore>) {
+        let mut listener = Connections::bind("127.0.0.1:0", Duration::from_secs(30)).await.unwrap();
+        let client = TcpStream::connect(listener.address().unwrap()).await.unwrap();
+        let (io, _) = listener.accept().await;
+        let all = Arc::new(Semaphore::new(1));
+        let busy = Busy { conn: io.conn.clone(), places: vec![Arc::new(all.clone().try_acquire_owned().unwrap())] };
+        let body = handed_over(busy, Response::new(whole(pieces).0)).into_body().into_data_stream();
+        (io, client, body, all)
+    }
+
+    async fn flush(io: &mut Io) {
+        poll_fn(|cx| Pin::new(&mut *io).poll_flush(cx)).await.unwrap();
+    }
+
+    /// If the last piece fills the socket, hyper waits until all is written before it gives the body up.
+    #[tokio::test]
+    async fn a_place_is_free_at_once_when_all_was_written_before_the_body_is_given_up() {
+        let (mut io, _client, mut body, places) = answering(vec![vec![1; 100]]).await;
+        assert_eq!(body.next().await.unwrap().unwrap().len(), 100);
+        flush(&mut io).await;
+        assert_eq!(places.available_permits(), 0, "hyper has the body and may take more of it");
+        drop(body);
+        assert_eq!(places.available_permits(), 1, "a request that is there already is refused, though the answer before it is written");
+    }
+
+    #[tokio::test]
+    async fn a_place_is_not_free_before_what_hyper_took_is_written() {
+        // What hyper takes after the last time that all was written: the head, a piece, or the end, for which it writes
+        // the last chunk of a stream.
+        for (what, written, taken) in [("the head", 0, 0), ("a piece", 0, 1), ("the second piece", 1, 1), ("the end", 1, 2)] {
+            let (mut io, _client, mut body, places) = answering(vec![vec![1; 100], vec![2; 100]][..written.max(taken).min(2)].to_vec()).await;
+            for _ in 0..written {
+                assert!(body.next().await.is_some());
+                flush(&mut io).await;
+            }
+            for _ in 0..taken {
+                let _ = body.next().await;
+            }
+            drop(body);
+            assert_eq!(places.available_permits(), 0, "{what}");
+            flush(&mut io).await;
+            assert_eq!(places.available_permits(), 1, "{what}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_ends_gives_its_place_back() {
+        let (io, _client, mut body, places) = answering(vec![vec![1; 100]]).await;
+        assert!(body.next().await.is_some());
+        drop(body);
+        assert_eq!(places.available_permits(), 0);
+        drop(io);
+        assert_eq!(places.available_permits(), 1);
+    }
 }

@@ -218,14 +218,14 @@ impl Server {
 async fn read<T: Send + 'static>(
     server: &Server, request: Request, parse: impl FnOnce(&[u8], &Context, &mut Places) -> Result<T, ApiError> + Send + 'static,
 ) -> Result<(T, Places), ApiError> {
-    let (body, room) = connection::read_body(request, &server.bodies, server.idle).await?;
+    let body = connection::read_body(request, &server.bodies, server.idle).await?;
     let mut places = Places::first(server)?;
     let turn = server.parsers.clone().acquire_owned().await.expect("never closed");
     let cx = server.cx.clone();
     tokio::task::spawn_blocking(move || {
-        let _until_read = (room, turn);
-        let parsed = parse(&body, &cx, &mut places);
-        drop(body);
+        let (_turn, mut body) = (turn, body);
+        let parsed = parse(&body.bytes, &cx, &mut places);
+        body.bytes = Vec::new();
         parsed.map(|p| (p, places))
     }).await.map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", "the request could not be read"))?
 }

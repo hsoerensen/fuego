@@ -175,7 +175,7 @@ Any other field is refused, and so are paths and URLs. `model`, `voice`, `speed`
 }
 ```
 
-- Up to 16 characters and 32 lines, and no more lines than the server has places (`--slots` and `--queue` together). Each line is made by itself with its character's clips, and lines are made together. `temperature`, `top_p`, `top_k` and `max_new_tokens` apply to all lines.
+- Up to 16 characters and 32 lines, and no more lines than the server has places (`--slots` and `--queue` together). Each line is made by itself with its character's clips, and lines are made together. `temperature`, `top_p`, `top_k` and `max_new_tokens` apply to all lines. If lines do not fit the model's context, the error names one: the first that is too long even without its character's clips, or if there is none, the first that is too long with them.
 - `return`: `file` (default) is one WAV with `pause_ms` of silence between lines (default 300, at most 10000); a line that is cut or fails fails the scene, and the message names it. `lines` is JSON, one entry per line in order: `audio` (WAV in base64), `seed` and `take`, or `error`.
 - **Redo:** send the character and the one line, with the `take` of the earlier answer as `previous_take`. The new take hears the earlier one, which keeps it close; `"fresh": true` leaves it out, for a different performance. The server keeps no takes.
 
