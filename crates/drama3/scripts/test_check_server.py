@@ -20,6 +20,8 @@ SCENE = {
 }
 ONE_STREAM = "streams speak one at a time, and other lines count a little longer than they speak"
 
+LATE_LOOK = "the look at /health that shows the scene beside the streams is answered after the scene"
+
 
 def references(*who):
     return [{"data": base64.b64encode(CLIPS[k][0]).decode(), "text": CLIPS[k][1]} for k in who]
@@ -48,7 +50,7 @@ class StandIn(http.server.ThreadingHTTPServer):
         self.fault, self.lock, self.one = fault, threading.Lock(), threading.Lock()
         self.speaking = self.waiting = self.deleted = 0
         self.was_cut, self.after_cut, self.streamed = False, 0, False
-        self.lines_shown, self.streams_shown, self.scene_shown, self.refused = (threading.Event() for _ in range(4))
+        self.lines_shown, self.streams_shown, self.scene_shown, self.scene_answered, self.refused = (threading.Event() for _ in range(5))
 
     def handle_error(self, *_):
         pass  # clients that leave are part of the check
@@ -78,10 +80,17 @@ class Answer(http.server.BaseHTTPRequestHandler):
         s = self.server
         with s.lock:
             shown = {s.lines_shown: s.speaking > 1, s.streams_shown: s.speaking > 1 and s.streamed, s.scene_shown: s.speaking > 1 and s.waiting > 1}
-            self.send(200, {"status": "ok", "engine": {"commit": COMMIT}, "speaking": s.speaking, "waiting": s.waiting})
+            answer = {"status": "ok", "engine": {"commit": COMMIT}, "speaking": s.speaking, "waiting": s.waiting}
+        late = s.fault == LATE_LOOK and shown[s.scene_shown] and not s.scene_shown.is_set()
+        if not late:
+            self.send(200, answer)
         for event, is_shown in shown.items():
             if is_shown:
                 event.set()
+        if late:
+            s.scene_answered.wait(LIMIT)
+            time.sleep(0.5)  # the script has the answer of the scene long before this one
+            self.send(200, answer)
 
     def do_POST(self):
         sent = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -145,7 +154,7 @@ class Answer(http.server.BaseHTTPRequestHandler):
                 self.send(422, {"error": {"code": "cut"}})
             else:
                 # After the last deletion come the requests that are more than the places.
-                if s.deleted > 5:
+                if s.deleted > 5 or s.scene_shown.is_set():
                     s.refused.wait(LIMIT)
                 elif together:
                     s.lines_shown.wait(LIMIT)
@@ -192,7 +201,10 @@ class Answer(http.server.BaseHTTPRequestHandler):
             heard = None if line.get("fresh") else line.get("previous_take")
             made.append((line["input"], *speech(line["input"], voices[line["character"]], line["seed"], heard)))
         if sent.get("return") == "lines":
-            return self.send(200, {"lines": [{"audio": base64.b64encode(wav(b"".join(sound))).decode(), "take": {"input": text, "codes": codes}} for text, codes, sound in made]})
+            self.send(200, {"lines": [{"audio": base64.b64encode(wav(b"".join(sound))).decode(), "take": {"input": text, "codes": codes}} for text, codes, sound in made]})
+            if beside_streams:
+                self.server.scene_answered.set()
+            return
         self.send(200, wav(bytes(44100 * sent["pause_ms"] // 1000 * 2).join(b"".join(sound) for _, _, sound in made)), "audio/wav")
 
 
@@ -282,6 +294,21 @@ class CheckServer(unittest.TestCase):
             self.assertEqual((status, last.split()[0]), (1, "FAILED"), (failed, last))
             self.assertIn("the checks came to their end", failed[-1])
             self.assertIn(error, last.split("left out: what comes after ")[1])
+
+    def test_inputs_that_are_there_but_empty_are_a_failure(self):
+        for file, content, error in (("program/two.json", "{}", "KeyError: 'codes'"), ("program/two.json", "null", "TypeError"),
+                                     ("program/03.json", "{}", "KeyError: 'text'"), ("scene.json", "{}", "KeyError: 'lines'")):
+            with self.subTest(file=file, content=content):
+                before = (self.dir / file).read_text()
+                (self.dir / file).write_text(content)
+                status, failed, last = self.run_script()
+                (self.dir / file).write_text(before)
+                self.assertEqual((status, len(failed), last.split()[0]), (1, 1, "FAILED"), (failed, last))
+                self.assertIn(error, last)
+
+    def test_the_last_look_at_the_lines_counts_too(self):
+        status, failed, last = self.run_script(LATE_LOOK)
+        self.assertEqual((status, failed), (0, []), last)
 
     def test_lines_that_have_ended_are_not_counted_with_the_next(self):
         self.assert_fails(ONE_STREAM, "streamed together")

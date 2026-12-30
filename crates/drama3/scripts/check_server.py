@@ -39,10 +39,9 @@ for name in ("--url", "--scene", "--clips"):
 a.add_argument("--revision", required=True, type=revision)
 a.add_argument("--program")
 a = a.parse_args()
-scene = json.loads(pathlib.Path(a.scene).read_text())
 where = urllib.parse.urlparse(a.url).netloc
 LINES = 12
-n = min(LINES, len(scene["lines"]))
+n = 0
 bad, left_out, same = 0, [], {}
 
 
@@ -66,6 +65,8 @@ def broke_off(kind, error, trace):
 
 
 sys.excepthook = broke_off
+scene = json.loads(pathlib.Path(a.scene).read_text())
+n = min(LINES, len(scene["lines"]))
 
 
 def reference(who):
@@ -127,10 +128,11 @@ def most_at_once(work, *states):
     looks = threading.Thread(target=look)
     looks.start()
     try:
-        return work(), most
+        done = work()
     finally:
         over.set()
         looks.join()
+    return done, most  # after the last look, which may have been the one that saw the most
 
 
 def pcm(wav):
@@ -179,7 +181,7 @@ longest = sorted(range(n), key=lambda i: -len(alone[i][2]))
 records = [single(i) for i in range(n)]
 codes = [r[2] for r in records]
 check("the same lines with their codes: the same sound", all(r[0] == 200 and r[1] == x[2] and r[3] == scene["lines"][i][1] for i, (r, x) in enumerate(zip(records, alone))))
-check("the sound has the length of the codes", all(c and len(pcm(x[2])) == len(c[0]) * 4096 for x, c in zip(alone, codes)))
+check("the sound has the length of the codes", all(c and c[0] and len(pcm(x[2])) == len(c[0]) * 4096 for x, c in zip(alone, codes)))
 if not a.program:
     left_out.append("--program, so nothing was compared with codes made outside the server")
 else:
@@ -194,18 +196,19 @@ else:
     absent = [what for what, there in (("a second character", len(voices) == 2), ("two.json in --program", two.exists())) if not there]
     if absent:
         left_out.append(f"a voice of two different clips, without {' and '.join(absent)}")
-    by_program = {} if absent else json.loads(two.read_text())
-    for name, references, equal in (("as the program", voices, True), ("in the other order: not that", voices[::-1], False)) if by_program else ():
+    by_program = None if absent else json.loads(two.read_text())
+    for name, references, equal in (("as the program", voices, True), ("in the other order: not that", voices[::-1], False)) if not absent else ():
         x = single(0, references=references)
         check(f"a voice of two different clips, {name}", x[0] == 200 and x[2] is not None and equal == (x[2] == by_program["codes"]), x[0])
 # A line may still count for a moment after its answer, so the server has to be idle before lines are counted that speak at once.
 with cf.ThreadPoolExecutor(n) as pool:
-    until_idle()
+    idle = until_idle()
     together, most = most_at_once(lambda: list(pool.map(lambda i: speak(body(i)), range(n))), "speaking")
-    until_idle()
+    idle_again = until_idle()
     streams, most_streams = most_at_once(lambda: list(pool.map(lambda i: speak(body(i, stream=True, response_format="pcm")), range(n))), "speaking")
-for name, takes, k in (("together", together, most), ("streamed together", streams, most_streams)):
-    check(f"{name}: every line is complete, and more than one spoke at once", all(x[0] == 200 and x[3] for x in takes) and k > 1, f"up to {k} seen at once")
+for name, before, takes, k in (("together", idle, together, most), ("streamed together", idle_again, streams, most_streams)):
+    check(f"{name}: every line is complete, and more than one spoke at once", before < math.inf and all(x[0] == 200 and x[3] for x in takes) and k > 1,
+          f"up to {k} seen at once{'' if before < math.inf else ', but the server was not idle before'}")
 check("together: the sound of each line alone, byte for byte", all(x[2] == y[2] for x, y in zip(together, alone)))
 far = [distance(pcm(x[2]), y[2]) if len(pcm(x[2])) == len(y[2]) else 9 for x, y in zip(alone, streams)]
 check("streamed: the sound of the whole line", max(far) < 0.01, f"largest difference {max(far):.1e}")
