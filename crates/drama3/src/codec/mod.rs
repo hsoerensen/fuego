@@ -11,6 +11,7 @@ mod stream;
 pub use audio_in::{read_wav, Clip, MAX_CLIP_BYTES, MAX_CLIP_SECONDS};
 pub use bf16::SglangSamples;
 pub use clips::{ClipCodes, ClipEncoder, ClipMode, ClipSamples};
+pub use decoder::WINDOW as DECODER_WINDOW;
 pub use ops::MAX_STREAMS;
 pub use stream::StreamState;
 

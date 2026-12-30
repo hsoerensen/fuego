@@ -3,7 +3,7 @@
 use fuego_drama3::{
     build_prompt, Drama3Config, Drama3Runner, Frame, Prompt, SamplerParams, Sampled, SpokenPart, CODEBOOK_SIZE, NUM_CODEBOOKS,
 };
-use fuego_drama3::codec::{read_wav, wav_pcm16, Clip, ClipEncoder, ClipMode, ClipSamples, Codec, StreamState, FRAME_SAMPLES, MAX_CLIP_BYTES, MAX_FRAMES, SAMPLE_RATE};
+use fuego_drama3::codec::{read_wav, wav_pcm16, Clip, ClipEncoder, ClipMode, ClipSamples, Codec, StreamState, DECODER_WINDOW, FRAME_SAMPLES, MAX_CLIP_BYTES, MAX_FRAMES, SAMPLE_RATE};
 use fuego_drama3::files::read_model_file;
 use fuego_drama3::record::{sha256, sound_record, Heard, Made, Take};
 use serde::Deserialize;
@@ -609,23 +609,52 @@ fn all_near(differences: &[f64]) -> bool {
     !differences.is_empty() && differences.iter().all(|&d| d < MAX_TOGETHER_DIFFERENCE)
 }
 
+/// The last block that is float32 in both programs, and the most that pieces may differ from the whole there. The
+/// rounding grows with the length of a line.
+const LAST_FLOAT32_BLOCK: (&str, f64) = ("upsample.1", 1e-5);
+/// The same for the sound, whose convolutions round in FP16: twice the largest of 540 measured sounds.
+const MAX_SOUND_DIFFERENCE: f64 = 0.0068;
+/// -50 dB. A sound with a lower RMS counts as this loud, so that rounding in near silence is not a large difference.
+const LEAST_SOUND_RMS: f64 = 0.0031622776601683794;
+
+/// RMS of the difference over the RMS of the whole. NaN if the sounds are empty or not equally long.
+fn sound_difference(whole: &[f32], pieces: &[f32]) -> f64 {
+    if whole.len() != pieces.len() {
+        return f64::NAN;
+    }
+    let rms = |squares: f64| (squares / whole.len() as f64).sqrt();
+    let error = rms(whole.iter().zip(pieces).map(|(&w, &p)| (w as f64 - p as f64).powi(2)).sum());
+    error / rms(whole.iter().map(|&w| (w as f64).powi(2)).sum()).max(LEAST_SOUND_RMS)
+}
+
+/// What of a line in pieces is not within its limit. `blocks` has the difference of each block; a missing one, or one
+/// that is not a number, is not within.
+fn over_limits(line: &str, blocks: &serde_json::Map<String, Value>, sound: f64) -> Vec<String> {
+    let (block, most) = LAST_FLOAT32_BLOCK;
+    [(block, blocks.get(block).and_then(Value::as_f64), most), ("the sound", Some(sound), MAX_SOUND_DIFFERENCE)].into_iter()
+        .filter(|&(_, difference, most)| !difference.is_some_and(|d| d <= most))
+        .map(|(what, difference, most)| format!("{line}: {what} differs from the whole by {:.1e}, limit {most:e}", difference.unwrap_or(f64::NAN)))
+        .collect()
+}
+
 /// `drama3-stream-check[-f32] --model-dir CODEC_DIR --request DIR --out DIR`: decodes every NAME.json with
 /// codes in DIR as a whole and in pieces. Writes the samples (NAME.whole.bin and NAME.PIECES.bin,
-/// float32) and per block the relative RMS of the joined pieces against the whole (blocks.json), which has no limit. Then
-/// checks that streams do not touch each other, and measures. Hold the GPU alone for the times; with
-/// STREAM_ALONE set, the longest part of a whole line has to be shorter than a frame.
+/// float32) and per block the relative RMS of the joined pieces against the whole (blocks.json). Checks that
+/// `upsample.1` and the sound are within their limits for every line and all PIECES, and that streams do not touch
+/// each other, and measures. Hold the GPU alone for the times; with STREAM_ALONE set, the longest part of a whole
+/// line has to be shorter than a frame.
 pub fn run_stream_check(codec_dir: &str, input: &str, out: &str, float32: bool) -> Result<(), String> {
     clear_output(&Path::new(out).join("blocks.json"), &[Path::new(input).join("blocks.json")])?;
     const PIECES: [(&str, &[usize]); 5] = [("1", &[1]), ("4", &[4]), ("5", &[5]), ("17", &[17]), ("mixed", &[3, 1, 130, 17, 2, 64, 5])];
     let cases = read_cases(input)?;
     let raw = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
     let mut codec = if float32 { Codec::load_float32(codec_dir)? } else { Codec::load(codec_dir)? };
-    let mut blocks = serde_json::Map::new();
+    let (mut blocks, mut over, mut largest) = (serde_json::Map::new(), Vec::new(), 0.0f64);
     for (name, frames) in &cases {
         codec.trace = Some(Default::default());
-        let samples = codec.decode(frames)?;
+        let sound = codec.decode(frames)?;
         let whole = codec.trace.take().unwrap();
-        write(&Path::new(out).join(format!("{name}.whole.bin")), &raw(&samples))?;
+        write(&Path::new(out).join(format!("{name}.whole.bin")), &raw(&sound))?;
         for (label, sizes) in PIECES {
             codec.trace = Some(Default::default());
             let samples = joined(&mut codec, frames, sizes)?;
@@ -638,13 +667,16 @@ pub fn run_stream_check(codec_dir: &str, input: &str, out: &str, float32: bool) 
                 let (error, size) = v.iter().zip(w).fold((0.0, 0.0), |(e, s), (&v, &w)| (e + square(v - w), s + square(w)));
                 errors.insert(block.clone(), json!((error / size).sqrt()));
             }
-            blocks.insert(format!("{name}.{label}"), errors.into());
+            let (line, difference) = (format!("{name}.{label}"), sound_difference(&sound, &samples));
+            over.extend(over_limits(&line, &errors, difference));
+            largest = largest.max(difference);
+            blocks.insert(line, errors.into());
         }
     }
     write(&Path::new(out).join("blocks.json"), json!(blocks).to_string().as_bytes())?;
 
     let [.., (_, second), (_, first)] = &cases[..] else { unreachable!("read_cases gives two at least") };
-    let (timed, compared) = (std::env::var_os("STREAM_ALONE").is_some(), format!("streams of the two longest of {} lines", cases.len()));
+    let (timed, compared) = (std::env::var_os("STREAM_ALONE").is_some(), format!("{} lines in pieces and whole, streams of the two longest", cases.len()));
     let (mixed, fives): (&[usize], &[usize]) = (PIECES[4].1, PIECES[2].1);
     let alone = [joined(&mut codec, first, mixed)?, joined(&mut codec, second, fives)?];
     let mut failed = Vec::new();
@@ -654,6 +686,11 @@ pub fn run_stream_check(codec_dir: &str, input: &str, out: &str, float32: bool) 
             failed.push(what.to_string());
         }
     };
+    println!("largest difference of the sound in pieces from the whole: {largest:.1e}");
+    for what in &over {
+        verdict(what, false);
+    }
+    verdict(&format!("every line in pieces of {} is within the limits of the whole", PIECES.map(|p| p.0).join(", ")), over.is_empty());
     let (mut a, mut b) = (pieces(first, mixed), pieces(second, fives));
     let (mut streams, mut samples) = ([codec.stream(), codec.stream()], [Vec::new(), Vec::new()]);
     loop {
@@ -801,7 +838,10 @@ pub fn run_stream_check(codec_dir: &str, input: &str, out: &str, float32: bool) 
     if !failed.is_empty() {
         return Err(failed.join("; "));
     }
-    let mut left_out = vec!["the pieces against the whole of each line, which are only written to blocks.json".to_string()];
+    let mut left_out = vec!["the blocks other than upsample.1, which are only written to blocks.json".to_string()];
+    if first.len() < DECODER_WINDOW {
+        left_out.push(format!("the end of the attention window, which needs a line of {DECODER_WINDOW} frames"));
+    }
     if !timed {
         left_out.push("whether a stream waits less than a frame for a whole line, which needs STREAM_ALONE and the GPU alone".into());
     }
@@ -1167,6 +1207,39 @@ mod tests {
         let not_near: [&[f64]; 4] = [&[], &[f64::NAN], &[1e-3, f64::NAN], &[1e-3, 1e-2]];
         for differences in not_near {
             assert!(!all_near(differences), "{differences:?}");
+        }
+    }
+
+    #[test]
+    fn a_line_in_pieces_has_a_limit_for_the_block_and_one_for_the_sound() {
+        let blocks = |d: f64| json!({"upsample.1": d, "decoder.4": 1.0}).as_object().unwrap().clone();
+        let over = |block: f64, whole: &[f32], pieces: &[f32]| over_limits("a.4", &blocks(block), sound_difference(whole, pieces));
+        let loud = [0.5f32, -0.5, 0.5, -0.5];
+        assert!(over(9e-6, &loud, &loud.map(|x| x * 1.0066)).is_empty());
+        for (over, what) in [(over(1.1e-5, &loud, &loud), "a.4: upsample.1 "), (over(9e-6, &loud, &loud.map(|x| x * 1.007)), "a.4: the sound ")] {
+            assert!(over.len() == 1 && over[0].starts_with(what), "{over:?}");
+        }
+        assert_eq!(over(1.1e-5, &loud, &loud.map(|x| x * 1.007)).len(), 2);
+        // Below -50 dB (3.2e-3) the difference counts against that level.
+        let quiet = [1e-3f32, -1e-3];
+        assert!(over(0.0, &quiet, &quiet.map(|x| x * 1.02)).is_empty() && over(0.0, &[0.0; 2], &[2.1e-5; 2]).is_empty());
+        assert_eq!(over(0.0, &quiet, &quiet.map(|x| x * 1.022)).len(), 1);
+    }
+
+    #[test]
+    fn pieces_without_a_number_are_not_within_the_limits() {
+        let sound = [0.5f32, -0.5];
+        for blocks in [json!({}), json!({"upsample.1": f64::NAN}), json!({"upsample.1": f64::INFINITY})] {
+            let over = over_limits("a.4", blocks.as_object().unwrap(), 0.0);
+            assert!(over.len() == 1 && over[0].starts_with("a.4: upsample.1 "), "{blocks}: {over:?}");
+        }
+        let bad: [(&[f32], &[f32]); 7] = [
+            (&sound, &[0.5, f32::NAN]), (&[0.5, f32::NAN], &sound), (&sound, &[0.5, f32::INFINITY]), (&[0.5, f32::INFINITY], &sound), (&sound, &sound[..1]), (&sound[..1], &sound), (&[], &[]),
+        ];
+        let blocks = json!({"upsample.1": 0.0});
+        for (whole, pieces) in bad {
+            let over = over_limits("a.4", blocks.as_object().unwrap(), sound_difference(whole, pieces));
+            assert!(over.len() == 1 && over[0].starts_with("a.4: the sound "), "{whole:?} {pieces:?}: {over:?}");
         }
     }
 
