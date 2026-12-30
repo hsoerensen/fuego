@@ -260,7 +260,7 @@ pub struct Drama3Batch {
     broken: bool,
 }
 
-fn clear(ptr: *mut c_void, bytes: usize) {
+pub(super) fn clear(ptr: *mut c_void, bytes: usize) {
     let rc = unsafe { spark_cuda_memset(ptr, 0, bytes) };
     assert_eq!(rc, 0, "cudaMemset failed: {rc}");
 }
@@ -1254,7 +1254,7 @@ mod tests {
         let mut next = random();
         let e = made_up(&mut next);
         let rows = rows_of(100, H, &mut next);
-        let s = Scratch::new();
+        let s = Scratch::new().unwrap();
         let (fault, zeros) = (DeviceBuf::alloc_zeroed(4), DeviceBuf::alloc_zeroed(PASS_ROWS * H * 2));
         let run = |rows_now: &[(usize, bool)]| {
             let n = rows_now.len();
@@ -1298,7 +1298,7 @@ mod tests {
     fn a_dense_product_does_not_mix_lines() {
         let mut next = random();
         let m = EXPERTS + 2 * EXPERT_I + 1;
-        let w = Row::new(&rows_of(1, m * H, &mut next)[0], H);
+        let w = Row::new(&rows_of(1, m * H, &mut next)[0], H).unwrap();
         let rows = rows_of(MAX_LINES, H, &mut next);
         let x = DeviceBuf::alloc(MAX_LINES * H * 2);
         let y = [DeviceBuf::alloc(MAX_LINES * m * 4), DeviceBuf::alloc(MAX_LINES * EXPERTS * 4), DeviceBuf::alloc(MAX_LINES * 4)];
@@ -1349,7 +1349,7 @@ mod tests {
         if let Err(e) = JoinedPrompts::prepare() { panic!("{e}") }
         let (x, y) = (DeviceBuf::alloc(PASS_ROWS * TOWER_I * 2), DeviceBuf::alloc(PASS_ROWS * PROJ * 2));
         for (m, k, _) in JOINED_PRODUCTS {
-            let w = device(&rows_of(1, m * k, &mut next)[0]);
+            let w = device(&rows_of(1, m * k, &mut next)[0]).unwrap();
             let rows = rows_of(300, k, &mut next);
             // Row `i` of a pass is row `pick(i)` of those.
             let run = |n: usize, pick: &dyn Fn(usize) -> usize| {
@@ -1380,7 +1380,7 @@ mod tests {
         if let Err(e) = JoinedPrompts::prepare() { panic!("{e}") }
         for (m, k, _) in JOINED_PRODUCTS {
             let (x, y) = (DeviceBuf::alloc(PASS_ROWS * k * 2), DeviceBuf::alloc(PASS_ROWS * m * 2));
-            let w = device(&rows_of(1, m * k, &mut next)[0]);
+            let w = device(&rows_of(1, m * k, &mut next)[0]).unwrap();
             upload(x.ptr, &rows_of(PASS_ROWS, k, &mut next).concat());
             let run = |n: usize| {
                 let rc = unsafe { fuego_d3_join_product(w.ptr, x.ptr, y.ptr, m as i32, k as i32, n as i32, std::ptr::null_mut()) };

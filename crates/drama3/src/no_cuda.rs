@@ -27,7 +27,7 @@ missing! {
     fuego_launch_d3_concat fuego_launch_d3_conv fuego_launch_d3_gdn fuego_launch_d3_gated_norm
     fuego_launch_d3_qk_norm_rope fuego_launch_d3_attention
     fuego_launch_d3_experts fuego_launch_d3_expert_sum fuego_launch_d3_experts_row fuego_launch_d3_row
-    fuego_launch_d3_sample
+    fuego_launch_d3_sample fuego_d3_stream_close
 }
 
 // drama3_codec.cu and drama3_encoder.cu
