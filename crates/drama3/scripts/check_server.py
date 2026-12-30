@@ -10,7 +10,8 @@ scene.json: {"characters": {"0": {"wav": NAME, "text": TRANSCRIPT}, ...}, "lines
 server must make the same codes. two.json there is line 00 with the clips of the first two characters, in their order, as one voice.
 
 The last line is ALL PASS only if everything was checked. Without --program the server is compared only with itself. Then, and if a record or
-one of the 12 lines is missing, the last line is INCOMPLETE and names what was left out, and the exit status is 1, as for FAILED.
+one of the 12 lines is missing, the last line is INCOMPLETE and names what was left out, and the exit status is 1, as for FAILED. An
+error that ends the checks early is a failure too, and the last line names it.
 Nobody else may use the server meanwhile: some checks count its lines in /health.
 
 Only a scene with "return": "lines" gives the codes of its lines. For the answers of /v1/audio/speech this script compares the
@@ -23,7 +24,7 @@ sound instead: byte for byte for whole lines, up to rounding for streamed ones. 
 - which take a redo heard: its answer does not name it, so this script sees only that the line changed
 - the sound against anything outside the server: with --program the codes are compared, not the sound made of them
 """
-import argparse, array, base64, concurrent.futures as cf, http.client, io, json, math, pathlib, re, sys, threading, time, urllib.parse, wave
+import argparse, array, base64, concurrent.futures as cf, http.client, io, json, math, pathlib, re, sys, threading, time, traceback, urllib.parse, wave
 
 
 def revision(text):
@@ -41,7 +42,8 @@ a = a.parse_args()
 scene = json.loads(pathlib.Path(a.scene).read_text())
 where = urllib.parse.urlparse(a.url).netloc
 LINES = 12
-bad, left_out = 0, []
+n = min(LINES, len(scene["lines"]))
+bad, left_out, same = 0, [], {}
 
 
 def check(name, ok, note=""):
@@ -50,11 +52,30 @@ def check(name, ok, note=""):
     print(f"{'PASS' if ok else 'FAIL'}  {name}{'  ' + str(note) if note != '' else ''}", flush=True)
 
 
+def summary():
+    result = f"FAILED {bad}" if bad else "INCOMPLETE" if left_out else "ALL PASS"
+    print("; ".join([f"{result}  {n} lines, {len(same)} of them against the program", *(f"left out: {x}" for x in left_out)]), flush=True)
+
+
+def broke_off(kind, error, trace):
+    """Python calls this for an error that nothing caught, and then exits with 1."""
+    traceback.print_exception(kind, error, trace)
+    check("the checks came to their end", False, f"{kind.__name__}: {error}")
+    left_out.append(f"what comes after {kind.__name__}: {error}")
+    summary()
+
+
+sys.excepthook = broke_off
+
+
+def reference(who):
+    c = scene["characters"][str(who)]
+    return {"data": base64.b64encode((pathlib.Path(a.clips) / c["wav"]).read_bytes()).decode(), "text": c["text"]}
+
+
 def body(i, **more):
     who, text = scene["lines"][i]
-    c = scene["characters"][str(who)]
-    data = base64.b64encode((pathlib.Path(a.clips) / c["wav"]).read_bytes()).decode()
-    return {"input": text, "references": [{"data": data, "text": c["text"]}], "seed": 100 + i, **more}
+    return {"input": text, "references": [reference(who)], "seed": 100 + i, **more}
 
 
 def call(method, path, sent=None):
@@ -140,9 +161,14 @@ def start_stream(i):
     return c, r, r.status == 200 and len(r.read(4096)) == 4096
 
 
-n = min(LINES, len(scene["lines"]))
 if n < LINES:
     left_out.append(f"{LINES - n} of {LINES} lines, as the scene has only {n} lines")
+if not n:
+    summary()
+    sys.exit(1)
+silent = [k for k in scene["characters"] if all(str(who) != k for who, _ in scene["lines"][:n])]
+if silent:
+    left_out.append(f"the voices of characters {silent}, which have no line")
 served = health()["engine"]["commit"]
 if served != a.revision:
     sys.exit(f"the server is of commit {served}, not {a.revision}")
@@ -154,7 +180,6 @@ records = [single(i) for i in range(n)]
 codes = [r[2] for r in records]
 check("the same lines with their codes: the same sound", all(r[0] == 200 and r[1] == x[2] and r[3] == scene["lines"][i][1] for i, (r, x) in enumerate(zip(records, alone))))
 check("the sound has the length of the codes", all(c and len(pcm(x[2])) == len(c[0]) * 4096 for x, c in zip(alone, codes)))
-same = {}
 if not a.program:
     left_out.append("--program, so nothing was compared with codes made outside the server")
 else:
@@ -164,13 +189,20 @@ else:
     if len(same) < n:
         left_out.append(f"the program's codes of lines {[i for i in range(n) if i not in same]}")
     # Two different clips and transcripts make one voice, so both have to count, each with its own words.
-    first, second = [{"data": base64.b64encode((pathlib.Path(a.clips) / c["wav"]).read_bytes()).decode(), "text": c["text"]} for c in list(scene["characters"].values())[:2]]
-    by_program = json.loads((pathlib.Path(a.program) / "two.json").read_text())
-    for name, references, equal in (("as the program", [first, second], True), ("in the other order: not that", [second, first], False)):
+    two = pathlib.Path(a.program) / "two.json"
+    voices = [reference(k) for k in list(scene["characters"])[:2]]
+    absent = [what for what, there in (("a second character", len(voices) == 2), ("two.json in --program", two.exists())) if not there]
+    if absent:
+        left_out.append(f"a voice of two different clips, without {' and '.join(absent)}")
+    by_program = {} if absent else json.loads(two.read_text())
+    for name, references, equal in (("as the program", voices, True), ("in the other order: not that", voices[::-1], False)) if by_program else ():
         x = single(0, references=references)
         check(f"a voice of two different clips, {name}", x[0] == 200 and x[2] is not None and equal == (x[2] == by_program["codes"]), x[0])
+# A line may still count for a moment after its answer, so the server has to be idle before lines are counted that speak at once.
 with cf.ThreadPoolExecutor(n) as pool:
+    until_idle()
     together, most = most_at_once(lambda: list(pool.map(lambda i: speak(body(i)), range(n))), "speaking")
+    until_idle()
     streams, most_streams = most_at_once(lambda: list(pool.map(lambda i: speak(body(i, stream=True, response_format="pcm")), range(n))), "speaking")
 for name, takes, k in (("together", together, most), ("streamed together", streams, most_streams)):
     check(f"{name}: every line is complete, and more than one spoke at once", all(x[0] == 200 and x[3] for x in takes) and k > 1, f"up to {k} seen at once")
@@ -192,7 +224,7 @@ r.close(); c.close()
 ended = until_idle()
 check("a client that leaves frees its slot, and its line does not speak to the end", stayed and left and ended < goes_on / 2,
       f"{ended:.2f} s; with a client that stays the line goes on for {goes_on:.2f} s" if stayed and left else "refused")
-people = [{"name": str(k), "references": body(next(i for i, l in enumerate(scene["lines"]) if str(l[0]) == str(k)))["references"]} for k in scene["characters"]]
+people = [{"name": str(k), "references": [reference(k)]} for k in scene["characters"]]
 lines = [{"character": str(who), "input": text, "seed": 100 + i} for i, (who, text) in enumerate(scene["lines"][:n])]
 
 
@@ -233,7 +265,8 @@ for streams_beside in (0, 2):
     (status, got), most = most_at_once(lambda: speak_scene(**{"return": "lines"}), "speaking", "waiting")
     check(f"before a scene beside {streams_beside} streams every voice was deleted", all(s == 200 for s in deleted), deleted)
     if beside:
-        # All of them in the server at one moment: no stream had ended when the last line of the scene came.
+        # All of them in the server at one moment: no stream had ended when the last line of the scene came. No earlier line
+        # can be among them: the engine takes the deletions above, and by then it no longer counts what it has finished.
         check("  and the streams spoke when the scene came", all(speaks for *_, speaks in beside) and most >= n + len(beside),
               f"status {[r.status for _, r, _ in beside]}, up to {most} lines of {n + len(beside)} seen at once")
     made = json.loads(got)["lines"]
@@ -249,6 +282,5 @@ check("more requests than places: 503 with Retry-After, the others speak to thei
 check("  and those have the right sound", all(x[2] == alone[k % n][2] for k, x in enumerate(many) if x[0] == 200))
 ended = until_idle()
 check("the server is idle again", ended < math.inf, f"{ended:.2f} s")
-result = f"FAILED {bad}" if bad else "INCOMPLETE" if left_out else "ALL PASS"
-print("; ".join([f"{result}  {n} lines, {len(same)} of them against the program", *(f"left out: {x}" for x in left_out)]))
+summary()
 sys.exit(bool(bad or left_out))

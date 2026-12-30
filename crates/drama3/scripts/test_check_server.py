@@ -9,12 +9,16 @@ import base64, hashlib, http.server, io, json, pathlib, subprocess, sys, tempfil
 SCRIPT = pathlib.Path(__file__).with_name("check_server.py")
 COMMIT = "a" * 40
 LINES, PLACES, FRAME = 12, 14, 4096
+# The stand-in goes on when /health or an answer has shown what a check looks for, however slow the machine is. This many seconds
+# are the most that it waits.
+LIMIT = 30
 CLIPS = {"0": (b"first clip", "First words."), "1": (b"second clip", "Second words.")}
 # A word is a frame. Lines 1 and 2 are long enough to still speak when the scene comes.
 SCENE = {
     "characters": {k: {"wav": f"{k}.wav", "text": text} for k, (_, text) in CLIPS.items()},
     "lines": [[str(i % 2), " ".join([f"{i}"] * (24 if i in (1, 2) else 6 + i % 3))] for i in range(LINES)],
 }
+ONE_STREAM = "streams speak one at a time, and other lines count a little longer than they speak"
 
 
 def references(*who):
@@ -41,9 +45,10 @@ class StandIn(http.server.ThreadingHTTPServer):
 
     def __init__(self, fault):
         super().__init__(("127.0.0.1", 0), Answer)
-        self.fault, self.lock = fault, threading.Lock()
+        self.fault, self.lock, self.one = fault, threading.Lock(), threading.Lock()
         self.speaking = self.waiting = self.deleted = 0
-        self.was_cut, self.after_cut = False, 0
+        self.was_cut, self.after_cut, self.streamed = False, 0, False
+        self.lines_shown, self.streams_shown, self.scene_shown, self.refused = (threading.Event() for _ in range(4))
 
     def handle_error(self, *_):
         pass  # clients that leave are part of the check
@@ -72,10 +77,18 @@ class Answer(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         s = self.server
         with s.lock:
+            shown = {s.lines_shown: s.speaking > 1, s.streams_shown: s.speaking > 1 and s.streamed, s.scene_shown: s.speaking > 1 and s.waiting > 1}
             self.send(200, {"status": "ok", "engine": {"commit": COMMIT}, "speaking": s.speaking, "waiting": s.waiting})
+        for event, is_shown in shown.items():
+            if is_shown:
+                event.set()
 
     def do_POST(self):
         sent = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        s = self.server
+        if s.fault == ONE_STREAM and sent.get("stream") and not (s.was_cut or s.deleted or "max_new_tokens" in sent):
+            with s.one:
+                return self.line(sent)
         {"/v1/audio/speech": self.line, "/v1/experimental/drama3/scenes": self.scene, "/v1/experimental/drama3/voices/delete": self.delete}[self.path](sent)
 
     def delete(self, _):
@@ -85,54 +98,73 @@ class Answer(http.server.BaseHTTPRequestHandler):
         failed = s.fault == "deletions fail" and s.deleted > 1
         self.send(500 if failed else 200, {})
 
-    def over(self):
+    def over(self, later=0):
         """The line speaks no longer. This comes before the client can see so, or a check could still find it speaking."""
         if self.speaks:
             self.speaks = False
-            self.server.count(speaking=-1)
+            if later:
+                threading.Timer(later, self.server.count, kwargs={"speaking": -1}).start()
+            else:
+                self.server.count(speaking=-1)
 
     def line(self, sent):
         s, stream = self.server, sent.get("stream", False)
         beside_scene = stream and s.deleted > 0
-        s.after_cut += stream and s.was_cut and not s.deleted
+        measured = stream and s.was_cut and not s.deleted
+        s.after_cut += measured
         # The same stream comes twice, and its client stays the first time.
         leaves = stream and not s.deleted and s.after_cut == 2
+        s.streamed |= stream
         s.was_cut |= stream and "max_new_tokens" in sent
         with s.lock:
             full = s.speaking >= PLACES
             s.speaking += not full
-            crowded = s.speaking > LINES
+            crowded, together = s.speaking > LINES, s.speaking > 1
         if full:
+            s.refused.set()
             return self.send(503, {}, Retry_After=2)
         self.speaks = True
         try:
             if (s.fault, True) in (("streams beside the scene are refused", beside_scene), ("the client that leaves is refused", leaves)):
                 self.over()
                 return self.send(503, {}, Retry_After=2)
+            if s.fault == "a line fails":
+                self.over()
+                return self.send(500, {})
             _, sound = speech(sent["input"], sent["references"], sent["seed"])
             most = sent.get("max_new_tokens", len(sound))
             if stream:
                 ends_early = beside_scene and s.fault == "streams end before the scene"
                 if ends_early:
                     self.over()  # the check goes on after the first piece, and does not wait for the end
-                self.stream(sound, most, 0 if ends_early else 0.025)
+                # How long a line goes on is measured with two of them, so these take four seconds.
+                shown = None if ends_early else s.scene_shown if beside_scene else s.streams_shown if together else None
+                self.stream(sound, most, 0 if ends_early else 0.17 if measured else 0.025, shown)
             elif most < len(sound):
                 self.over()
                 self.send(422, {"error": {"code": "cut"}})
             else:
+                # After the last deletion come the requests that are more than the places.
+                if s.deleted > 5:
+                    s.refused.wait(LIMIT)
+                elif together:
+                    s.lines_shown.wait(LIMIT)
                 time.sleep(0.1)
-                self.over()
+                self.over(later=0.2 if together and s.fault == ONE_STREAM else 0)
                 self.send(200, wav(b"".join(sound)), "audio/wav", missing=int(crowded and s.fault == "accepted answers break off"))
         finally:
             self.over()
 
-    def stream(self, sound, most, pause):
+    def stream(self, sound, most, pause, shown):
+        """Goes on after the first piece when `shown` is set."""
         self.send_response(200)
         self.send_header("Transfer-Encoding", "chunked")
         self.end_headers()
         self.close_connection = True
         gone = False
         for t, frame in enumerate(sound[:most]):
+            if t == 1 and shown:
+                shown.wait(LIMIT)
             time.sleep(pause if t else 0)
             try:
                 gone or self.wfile.write(b"%x\r\n%s\r\n" % (len(frame), frame))
@@ -146,8 +178,14 @@ class Answer(http.server.BaseHTTPRequestHandler):
 
     def scene(self, sent):
         voices = {c["name"]: c["references"] for c in sent["characters"]}
+        if self.server.fault == "a scene fails" and len(sent["lines"]) > 1:
+            return self.send(500, {})
+        beside_streams = self.server.speaking > 1
         self.server.count(waiting=len(sent["lines"]))
-        time.sleep(0.15 if len(sent["lines"]) > 1 else 0)
+        if beside_streams:
+            self.server.scene_shown.wait(LIMIT)
+        else:
+            time.sleep(0.15 if len(sent["lines"]) > 1 else 0)
         self.server.count(waiting=-len(sent["lines"]))
         made = []
         for line in sent["lines"]:
@@ -219,6 +257,34 @@ class CheckServer(unittest.TestCase):
     def test_a_short_scene_is_named(self):
         self.write({**SCENE, "lines": SCENE["lines"][:4]})
         self.assert_incomplete("only 4 lines")
+
+    def test_a_scene_without_lines_is_named(self):
+        self.write({**SCENE, "lines": []})
+        self.assert_incomplete("12 of 12 lines")
+
+    def test_a_missing_record_of_two_clips_is_named(self):
+        (self.program / "two.json").unlink()
+        self.assert_incomplete("two.json")
+
+    def test_a_single_character_is_named(self):
+        self.write({"characters": {"0": SCENE["characters"]["0"]}, "lines": [["0", text] for _, text in SCENE["lines"]]})
+        for i, (_, text) in enumerate(SCENE["lines"]):
+            self.record(f"{i:02}", text, 100 + i, "0")
+        self.assert_incomplete("without a second character")
+
+    def test_a_character_without_a_line_is_named(self):
+        self.write({**SCENE, "characters": {**SCENE["characters"], "2": SCENE["characters"]["0"]}})
+        self.assert_incomplete("characters ['2'], which have no line")
+
+    def test_answers_that_end_the_checks_early_are_a_failure_with_a_last_line(self):
+        for fault, error in (("a line fails", "Error"), ("a scene fails", "KeyError: 'lines'")):
+            status, failed, last = self.run_script(fault)
+            self.assertEqual((status, last.split()[0]), (1, "FAILED"), (failed, last))
+            self.assertIn("the checks came to their end", failed[-1])
+            self.assertIn(error, last.split("left out: what comes after ")[1])
+
+    def test_lines_that_have_ended_are_not_counted_with_the_next(self):
+        self.assert_fails(ONE_STREAM, "streamed together")
 
     def test_streams_beside_a_scene_have_to_speak(self):
         self.assert_fails("streams beside the scene are refused", "the streams spoke")
