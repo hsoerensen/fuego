@@ -30,7 +30,10 @@ SPEAKS_ON_LATE_HEALTH = f"{SPEAKS_ON}, and {LATE_HEALTH}"
 LATE = 1
 LATE_SOUND = "the last sound of the client that stays comes late"
 SPEAKS_ON_LATE_SOUND = f"{SPEAKS_ON}, and {LATE_SOUND}"
-SPEAK_ON = (SPEAKS_ON, SPEAKS_ON_SHORT, SPEAKS_ON_LATE_HEALTH, SPEAKS_ON_LATE_SOUND)
+# As in the server, a line that ends by itself gives its last frame one step before its end, and one that reaches its limit gives both in one
+# step. Here the server sees that the client left only when every frame is made: between the two steps, if there are two.
+SEEN_AFTER_THE_LAST_FRAME = f"{SPEAKS_ON}, until its last frame"
+SPEAK_ON = (SPEAKS_ON, SPEAKS_ON_SHORT, SPEAKS_ON_LATE_HEALTH, SPEAKS_ON_LATE_SOUND, SEEN_AFTER_THE_LAST_FRAME)
 NOT_COUNTED, COUNTED_TWICE, COUNTED_LATE = "a line that left is not counted", "a line that left counts twice", "a line that left counts only after the server was idle"
 STAYS_COUNTED = "a line whose client stays counts as left"
 NO_FIELD, NO_NUMBER = "/health has no `left`", "`left` in /health is no number"
@@ -216,7 +219,8 @@ class Answer(http.server.BaseHTTPRequestHandler):
                 gone or self.wfile.write(b"%x\r\n%s\r\n" % (len(frame), frame))
             except OSError:
                 return self.over(left=1)
-        self.over(left=int(self.stays and fault == STAYS_COUNTED))
+        dropped = self.leaves and fault == SEEN_AFTER_THE_LAST_FRAME and most == len(sound)
+        self.over(left=int(dropped or (self.stays and fault == STAYS_COUNTED)))
         if self.leaves:
             self.server.line_over.set()
         if most == len(sound) and not gone:
@@ -402,6 +406,15 @@ class CheckServer(unittest.TestCase):
         for fault in (SPEAKS_ON_SHORT, SPEAKS_ON_LATE_HEALTH, SPEAKS_ON_LATE_SOUND):
             self.assert_leaving_fails(fault, "`left` went from 0 to 0 with a client that leaves, not up by one")
 
+    def test_a_line_that_made_every_frame_is_not_one_that_ended_early(self):
+        self.assert_leaving_fails(SEEN_AFTER_THE_LAST_FRAME, "`left` went from 0 to 0 with a client that leaves, not up by one")
+
+    def test_a_line_too_short_for_a_limit_is_a_failure_with_a_reason(self):
+        self.write({**SCENE, "lines": [[who, " ".join([f"{i}"] * 3)] for i, (who, _) in enumerate(SCENE["lines"])]})
+        status, failed, last = self.run_script()
+        self.assertEqual((status, last.split()[0]), (1, "FAILED"), (failed, last))
+        self.assertIn("a client that leaves ends its line early  the longest line has 3 frames, too short for a limit below its length", failed)
+
     def test_a_right_server_may_answer_late(self):
         for fault in (LATE_HEALTH, LATE_SOUND):
             with self.subTest(fault=fault):
@@ -419,8 +432,8 @@ class CheckServer(unittest.TestCase):
         for fault in (NO_FIELD, NO_NUMBER):
             self.assert_leaving_fails(fault, "/health has no number `left`")
 
-    def test_the_client_that_stays_has_to_get_the_whole_sound(self):
-        self.assert_leaving_fails(STAYS_CUT, "the client that stays did not get the whole sound")
+    def test_the_client_that_stays_has_to_get_every_frame_up_to_the_limit(self):
+        self.assert_leaving_fails(STAYS_CUT, "the client that stays did not get 22 frames and then a stream that breaks off")
 
     def test_accepted_answers_have_to_come_to_their_end(self):
         self.assert_fails("accepted answers break off", "more requests than places")

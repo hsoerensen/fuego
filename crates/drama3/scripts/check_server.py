@@ -4,7 +4,8 @@
   check_server.py --url http://127.0.0.1:8080 --revision COMMIT --scene scene.json --clips DIR --program DIR
 
 scene.json: {"characters": {"0": {"wav": NAME, "text": TRANSCRIPT}, ...}, "lines": [["0", TEXT], ...]}, at least two characters. The first
-12 lines are used. The longest of them still has to speak when the server sees that its client left after the first piece.
+12 lines are used. The longest of them needs 4 frames or more, and two frames before its end it still has to speak when the
+server sees that its client left after the first piece.
 --revision is the commit under test, all 40 characters; a server of any other commit is an error before the first check.
 --program holds NN.json, the records `drama3` wrote for these lines alone, with seed 100 + NN and codes from `drama3-encode`; the
 server must make the same codes. two.json there is line 00 with the clips of the first two characters, in their order, as one voice.
@@ -163,9 +164,9 @@ def until_idle():
     return idle_with_left()[0]
 
 
-def start_stream(i):
+def start_stream(i, **more):
     """A stream of line i that is left open, and whether it speaks: accepted, and its first frame is here"""
-    c, r = call("POST", "/v1/audio/speech", body(i, stream=True, response_format="pcm"))
+    c, r = call("POST", "/v1/audio/speech", body(i, stream=True, response_format="pcm", **more))
     return c, r, r.status == 200 and len(r.read(4096)) == 4096
 
 
@@ -233,24 +234,30 @@ def rest_of(r):
 
 
 # The same stream twice, first for a client that stays and then for one that leaves after the first piece. No time counts here: the server
-# says how many lines it dropped because nobody waited for them.
-length = len(pcm(alone[longest[0]][2]))
-idle, before = idle_with_left()
-c, r, stayed = start_stream(longest[0])
-whole = rest_of(r) == (length - 4096, True)
-c.close()
-idle_again, between = idle_with_left()
-c, r, left = start_stream(longest[0])
-r.close(); c.close()
-# A line that speaks on may take this long to its end.
-ended, after = idle_with_left(300)
-counted = None not in (before, between, after)
-wrong = [what for what, so in (
-    ("refused", not (stayed and left)), ("the client that stays did not get the whole sound", stayed and not whole),
-    ("the server did not become idle", math.inf in (idle, idle_again, ended)), ("/health has no number `left`", not counted),
-    (f"`left` went from {before} to {between} with a client that stays", counted and between != before),
-    (f"`left` went from {between} to {after} with a client that leaves, not up by one", counted and after != between + 1)) if so]
-check("a client that leaves ends its line early", not wrong, "; ".join(wrong) or f"`left` {before}, {between}, {after}")
+# says how many lines it dropped because nobody waited for them. A line that ends by itself gives its last frame one step before its end,
+# and could be dropped between the two, with every frame made. One that reaches its limit gives both in one step. So both streams have a
+# limit below the length of the line, and `left` goes up only if at least one frame was not made.
+frames = len(pcm(alone[longest[0]][2])) // 4096
+limit = frames - 2
+if limit < 2:
+    check("a client that leaves ends its line early", False, f"the longest line has {frames} frames, too short for a limit below its length")
+else:
+    idle, before = idle_with_left()
+    c, r, stayed = start_stream(longest[0], max_new_tokens=limit)
+    cut = rest_of(r) == ((limit - 1) * 4096, False)
+    c.close()
+    idle_again, between = idle_with_left()
+    c, r, left = start_stream(longest[0], max_new_tokens=limit)
+    r.close(); c.close()
+    # A line that speaks on may take this long to its limit.
+    ended, after = idle_with_left(300)
+    counted = None not in (before, between, after)
+    wrong = [what for what, so in (
+        ("refused", not (stayed and left)), (f"the client that stays did not get {limit} frames and then a stream that breaks off", stayed and not cut),
+        ("the server did not become idle", math.inf in (idle, idle_again, ended)), ("/health has no number `left`", not counted),
+        (f"`left` went from {before} to {between} with a client that stays", counted and between != before),
+        (f"`left` went from {between} to {after} with a client that leaves, not up by one", counted and after != between + 1)) if so]
+    check("a client that leaves ends its line early", not wrong, "; ".join(wrong) or f"limit {limit} of {frames} frames; `left` {before}, {between}, {after}")
 people = [{"name": str(k), "references": [reference(k)]} for k in scene["characters"]]
 lines = [{"character": str(who), "input": text, "seed": 100 + i} for i, (who, text) in enumerate(scene["lines"][:n])]
 
