@@ -306,6 +306,11 @@ class CheckServer(unittest.TestCase):
                 self.assertEqual((status, len(failed), last.split()[0]), (1, 1, "FAILED"), (failed, last))
                 self.assertIn(error, last)
 
+    def test_a_line_without_codes_and_sound_is_a_failure(self):
+        self.write({**SCENE, "lines": [["1", " "] if i == 3 else line for i, line in enumerate(SCENE["lines"])]})
+        self.record("03", " ", 103, "1")
+        self.assert_fails(None, "the sound has the length of the codes")
+
     def test_the_last_look_at_the_lines_counts_too(self):
         status, failed, last = self.run_script(LATE_LOOK)
         self.assertEqual((status, failed), (0, []), last)
