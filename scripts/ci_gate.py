@@ -29,9 +29,11 @@ GATE_FILES = {
     "scripts/ci_spark.sh",
     "scripts/ci_gate.py",
     "scripts/spark_speed.py",
+    "scripts/spark_parity.py",
     "scripts/test_ci_gate.py",
     "bench/ds1214_head_to_head.py",
     "bench/sse_reader.py",
+    "bench/stage3.py",
     "bench/test_engine_contract.py",
     "bench/results/validate.py",
     "bench/results/test_validate.py",
@@ -55,6 +57,23 @@ LIVE_GATES = ("contract", "parity", "speed")
 
 class GateError(Exception):
     """The run cannot start or continue: bad arguments, base ref or server."""
+
+
+def check_generation(finish, generated, budget, *, visible, rounds, has_text):
+    """Validate the budget and cross-check visible output against generated work."""
+    if (finish not in ("stop", "length") or type(generated) is not int or not 0 <= generated <= budget
+            or (finish == "length" and generated != budget)):
+        raise GateError(f"incomplete comparison: generated {generated}/{budget} tokens with finish_reason={finish!r}")
+    if type(visible) is not int or not int(has_text) <= visible <= generated:
+        raise GateError(f"inconsistent completion: visible count {visible!r}, generated {generated}, text present {has_text}")
+    if generated == 0 and (rounds != 0 or finish != "stop"):
+        raise GateError(f"inconsistent completion: zero generated tokens with {rounds} rounds and finish_reason={finish!r}")
+
+
+def check_reply(reply, budget):
+    timings = reply["timings"]
+    check_generation(reply["finish_reason"], timings["completion_tokens"], budget,
+                     visible=reply["completion_tokens"], rounds=timings["rounds"], has_text=bool(reply["_text"]))
 
 
 def classify(files):
@@ -287,7 +306,8 @@ def verdict(required, gates, served, dirty):
         missing.append(f"{'/'.join(LIVE_GATES)}: not run against {target}")
     elif target:
         needed += LIVE_GATES
-    needed += [g for g, (status, _) in gates.items() if status != "passed" and g not in needed]
+    needed += [g for g, (status, _) in gates.items()
+               if (g, status) != ("needles", "measured") and status != "passed" and g not in needed]
     missing = [p for p in map(problem, needed) if p] + missing
     if dirty:
         missing.append(f"clean commit: {dirty} uncommitted files")
@@ -339,6 +359,7 @@ def report(a):
         "exact_ar_parity": show("parity"),
         "decode_speed_check": show("speed"),
         "sparkmodelbench": show("sparkmodelbench"),
+        "needles": show("needles"),
     }
     custom_drop = a.max_drop_pct != DEFAULT_MAX_DROP_PCT
     if custom_drop:
@@ -365,6 +386,7 @@ def report(a):
     print(f"- Exact AR Parity: `{show('parity')}`")
     print(f"- Decode Speed Check: `{show('speed')}`" + (f" (non-default `--max-drop-pct {a.max_drop_pct:g}`)" if custom_drop else ""))
     print(f"- SparkModelBench Protocol 4: `{show('sparkmodelbench')}`")
+    print(f"- SparkModelBench Needles quality: `{show('needles')}`")
     print(f"- Receipt: `{a.out}` (sha256 prefix `{digest}`)")
     print("========================================")
 

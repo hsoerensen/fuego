@@ -5,7 +5,7 @@
 //! - OpenAI function `tools` prompt injection + `tool_calls` response parsing
 
 use crate::saguaro::SaguaroClient;
-use crate::{send_batch_ctrl, send_ctrl_target, tp_prefill_batch_chunks, tp_prefill_slot_with_dflash, TpCtrl};
+use crate::{muse_prefill_chunk, send_batch_ctrl, send_ctrl_target, tp_prefill_batch_chunks, tp_prefill_slot_with_dflash, TpCtrl};
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -449,6 +449,17 @@ pub enum StreamItem {
     Done(GenerateOut),
 }
 
+/// `accepted` counts text before EOS, not EOS itself. Match plain decoding: never look past the budget.
+pub(crate) fn speculative_finish_reason(remaining: usize, accepted: usize, hit_stop: bool) -> Option<&'static str> {
+    if accepted >= remaining {
+        Some("length")
+    } else if hit_stop {
+        Some("stop")
+    } else {
+        None
+    }
+}
+
 pub struct GenerateJob {
     pub prompt_ids: Vec<u32>,
     pub max_tokens: usize,
@@ -478,6 +489,30 @@ impl GenerateJob {
             || self.prompt_logprobs_tx.as_ref().is_some_and(|tx| tx.is_closed())
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RoundAction {
+    Continue,
+    Finish,
+    Cancel,
+}
+
+fn round_action(abandoned: bool, finish_reason: Option<&str>) -> RoundAction {
+    if abandoned {
+        RoundAction::Cancel
+    } else if finish_reason.is_some() {
+        RoundAction::Finish
+    } else {
+        RoundAction::Continue
+    }
+}
+pub(crate) fn request_abandoned(
+    stream_tx: &Option<tokio::sync::mpsc::UnboundedSender<StreamItem>>,
+    reply_tx: &Option<tokio::sync::oneshot::Sender<GenerateOut>>,
+) -> bool {
+    stream_tx.as_ref().is_some_and(|tx| tx.is_closed())
+        || reply_tx.as_ref().is_some_and(|tx| tx.is_closed())
+}
+
 
 struct MuseSampleRng {
     state: u64,
@@ -508,6 +543,8 @@ impl MuseSampleRng {
         ((self.next_u64() >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
     }
 }
+
+const DRAFT_HISTORY_TOKENS: usize = 2048;
 
 /// Number of leading `prompt` tokens whose KV in slot 0 can be reused. `cached` are the tokens that KV holds
 /// and `high_water` is the longest sequence written there since the last prefill from position 0.
@@ -621,6 +658,24 @@ impl EngineWorker {
         }
     }
 
+    fn emit_speculative_round(
+        matched: &[u32], next: u32, ignore_eos: bool, max_tokens: usize,
+        out: &mut Vec<u32>, stream_tx: &Option<tokio::sync::mpsc::UnboundedSender<StreamItem>>,
+    ) -> Option<&'static str> {
+        let start = out.len();
+        let remaining = max_tokens - start;
+        let mut hit_stop = false;
+        for tk in matched.iter().copied().chain(std::iter::once(next)).take(remaining) {
+            if Self::is_stop(tk, ignore_eos) {
+                hit_stop = true;
+                break;
+            }
+            out.push(tk);
+            Self::emit_tok(stream_tx, tk);
+        }
+        speculative_finish_reason(remaining, out.len() - start, hit_stop)
+    }
+
     fn sample_nucleus_tp(&mut self, t: usize, temperature: f32, top_p: f32) -> Vec<Vec<(u32, f64)>> {
         if self.target.tp_size >= 2 {
             let mut c = TpCtrl::new(6, t as u32, 0, 0);
@@ -639,7 +694,7 @@ impl EngineWorker {
             return (lps, EOS_EOT, 0.0);
         }
         lps.push(None);
-        let chunk_sz = self.target.max_t.min(2048);
+        let chunk_sz = muse_prefill_chunk(self.target.max_t);
         let is_tp = self.target.tp_size >= 2;
         let mut off = 0usize;
         let mut first_tok = EOS_EOT;
@@ -680,10 +735,14 @@ impl EngineWorker {
         ignore_eos: bool,
         cache_salt: &Option<String>,
         stream_tx: &Option<tokio::sync::mpsc::UnboundedSender<StreamItem>>,
-    ) -> GenerateOut {
+        reply_tx: &Option<tokio::sync::oneshot::Sender<GenerateOut>>,
+    ) -> Option<GenerateOut> {
         let prompt_len = prompt_ids.len().min(self.target.max_seq.saturating_sub(max_tokens + 32));
         let prompt = &prompt_ids[..prompt_len];
         let is_tp = self.target.tp_size >= 2;
+        if request_abandoned(stream_tx, reply_tx) {
+            return None;
+        }
         let is_sampled = temperature > 1e-4;
         let eff_top_p = if top_p.is_finite() { top_p.clamp(1e-4, 1.0) } else { 1.0 };
         let mut rng = if let Some(s) = seed {
@@ -736,19 +795,40 @@ impl EngineWorker {
                         let probs = self.sample_nucleus_tp(1, temperature, eff_top_p);
                         cur = muse_sample_from_probs(&probs[0], &mut rng);
                     }
-                    if Self::is_stop(cur, ignore_eos) {
-                        finish_reason = "stop".to_string();
-                        break;
+                    let round_end = if Self::is_stop(cur, ignore_eos) {
+                        Some("stop")
+                    } else {
+                        out.push(cur);
+                        Self::emit_tok(stream_tx, cur);
+                        None
+                    };
+                    match round_action(
+                        request_abandoned(stream_tx, reply_tx),
+                        round_end,
+                    ) {
+                        RoundAction::Cancel => {
+                            self.cached_tokens.clear();
+                            return None;
+                        }
+                        RoundAction::Finish => {
+                            finish_reason = round_end.unwrap().to_string();
+                            break;
+                        }
+                        RoundAction::Continue => {}
                     }
-                    out.push(cur);
-                    Self::emit_tok(stream_tx, cur);
                 }
+            }
+            if stream_tx.as_ref().is_some_and(|tx| tx.is_closed())
+                || reply_tx.as_ref().is_some_and(|tx| tx.is_closed())
+            {
+                self.cached_tokens.clear();
+                return None;
             }
             // Invalidate cache after AR (drafter KV wasn't updated) so next spec turn refreshes cleanly
             self.cached_tokens.clear();
             let decode_ms = td0.elapsed().as_secs_f64() * 1000.0;
             let tps = if decode_ms > 0.0 { out.len() as f64 / (decode_ms / 1000.0) } else { 0.0 };
-            return GenerateOut {
+            return Some(GenerateOut {
                 timings: Timings {
                     prompt_tokens: prompt.len(),
                     cached_prefix_tokens: reuse_len,
@@ -766,7 +846,7 @@ impl EngineWorker {
                 },
                 token_ids: out,
                 finish_reason,
-            };
+            });
         }
 
         // 2. Exact full-vocabulary lossless speculative rejection sampling (TP1, TP2, TP3, TP4; temperature > 0)
@@ -779,7 +859,7 @@ impl EngineWorker {
                 drafter.ctx_len = reuse_len;
             }
             let _greedy_first = tp_prefill_slot_with_dflash(
-                &mut self.target, 0, suffix, reuse_len, 2048,
+                &mut self.target, 0, suffix, reuse_len, DRAFT_HISTORY_TOKENS,
                 Some(|d_feats: *const std::ffi::c_void, t: usize, kv_off: usize, st: fuego_kernels::CudaStream| {
                     drafter.ingest_context(d_feats, t, t, kv_off, st);
                 }),
@@ -796,6 +876,7 @@ impl EngineWorker {
             let mut total_acc = 0usize;
             let mut draft_ms = 0.0f64;
             let mut verify_ms = 0.0f64;
+            let mut cancelled = false;
 
             if Self::is_stop(first_tok, ignore_eos) {
                 finish_reason = "stop".to_string();
@@ -857,40 +938,34 @@ impl EngineWorker {
                         committed_seq.push(blk[i]);
                     }
 
-                    let mut stopped = false;
-                    for i in 1..=n_match {
-                        if Self::is_stop(blk[i], ignore_eos) {
-                            finish_reason = "stop".to_string();
-                            stopped = true;
-                            break;
-                        }
-                        if out.len() < max_tokens {
-                            out.push(blk[i]);
-                            Self::emit_tok(stream_tx, blk[i]);
-                        }
-                    }
-                    if !stopped {
-                        if Self::is_stop(next_tok, ignore_eos) {
-                            finish_reason = "stop".to_string();
-                            stopped = true;
-                        } else if out.len() < max_tokens {
-                            out.push(next_tok);
-                            Self::emit_tok(stream_tx, next_tok);
-                        }
-                    }
+                    let end = Self::emit_speculative_round(&blk[1..n_commit], next_tok, ignore_eos, max_tokens, &mut out, stream_tx);
                     cur_tok = next_tok;
                     kv_len += n_commit;
                     rounds += 1;
                     total_acc += n_commit;
-                    if stopped {
-                        break;
+                    match round_action(
+                        request_abandoned(stream_tx, reply_tx),
+                        end,
+                    ) {
+                        RoundAction::Cancel => {
+                            cancelled = true;
+                            break;
+                        }
+                        RoundAction::Finish => {
+                            finish_reason = end.unwrap().to_string();
+                            break;
+                        }
+                        RoundAction::Continue => {}
                     }
                 }
             }
             self.set_cached_sequence(committed_seq, reuse_len, cache_salt.clone());
+            if cancelled {
+                return None;
+            }
             let decode_ms = td0.elapsed().as_secs_f64() * 1000.0;
             let tps = if decode_ms > 0.0 { out.len() as f64 / (decode_ms / 1000.0) } else { 0.0 };
-            return GenerateOut {
+            return Some(GenerateOut {
                 timings: Timings {
                     prompt_tokens: prompt.len(),
                     cached_prefix_tokens: reuse_len,
@@ -908,7 +983,7 @@ impl EngineWorker {
                 },
                 token_ids: out,
                 finish_reason,
-            };
+            });
         }
 
         // 3. Dedicated 3-Tier Early Layer-49 Dual-Drafter Saguaro path (TP2 + saguaro-worker + local fallback!)
@@ -921,7 +996,7 @@ impl EngineWorker {
                 drafter.ctx_len = reuse_len;
             }
             let first_tok = tp_prefill_slot_with_dflash(
-                &mut self.target, 0, suffix, reuse_len, 2048,
+                &mut self.target, 0, suffix, reuse_len, DRAFT_HISTORY_TOKENS,
                 Some(|d_feats: *const std::ffi::c_void, t: usize, kv_off: usize, st: fuego_kernels::CudaStream| {
                     drafter.ingest_context(d_feats, t, t, kv_off, st);
                 }),
@@ -937,6 +1012,7 @@ impl EngineWorker {
             let mut total_acc = 0usize;
             let mut draft_ms = 0.0f64;
             let mut verify_ms = 0.0f64;
+            let mut cancelled = false;
 
             if Self::is_stop(first_tok, ignore_eos) {
                 finish_reason = "stop".to_string();
@@ -1010,33 +1086,26 @@ impl EngineWorker {
                         committed_seq.push(blk[i]);
                     }
 
-                    let mut stopped = false;
-                    for i in 1..=n_match {
-                        if Self::is_stop(blk[i], ignore_eos) {
-                            finish_reason = "stop".to_string();
-                            stopped = true;
+                    let next_tok = target_preds[n_match];
+                    let end = Self::emit_speculative_round(&blk[1..n_commit], next_tok, ignore_eos, max_tokens, &mut out, stream_tx);
+                    match round_action(
+                        request_abandoned(stream_tx, reply_tx),
+                        end,
+                    ) {
+                        RoundAction::Cancel => {
+                            cancelled = true;
                             break;
                         }
-                        if out.len() < max_tokens {
-                            out.push(blk[i]);
-                            Self::emit_tok(stream_tx, blk[i]);
+                        RoundAction::Finish => {
+                            finish_reason = end.unwrap().to_string();
                         }
-                    }
-                    let next_tok = target_preds[n_match];
-                    if !stopped {
-                        if Self::is_stop(next_tok, ignore_eos) {
-                            finish_reason = "stop".to_string();
-                            stopped = true;
-                        } else if out.len() < max_tokens {
-                            out.push(next_tok);
-                            Self::emit_tok(stream_tx, next_tok);
-                        }
+                        RoundAction::Continue => {}
                     }
 
                     kv_len += n_commit;
                     total_acc += n_commit;
 
-                    if !stopped && out.len() < max_tokens && kv_len + 16 < self.target.max_seq {
+                    if end.is_none() && kv_len + 16 < self.target.max_seq {
                         let td1 = Instant::now();
                         let next_blk = if let Some(hit_blk) = self.saguaro.as_mut().unwrap().try_take_hit(kv_len, next_tok, rounds) {
                             hit_blk
@@ -1059,17 +1128,20 @@ impl EngineWorker {
                         blk = next_blk;
                         rounds += 1;
                     } else {
-                        self.saguaro.as_mut().unwrap().finish_sequence();
                         rounds += 1;
                         break;
                     }
                 }
+                self.saguaro.as_mut().unwrap().finish_sequence();
             }
             self.set_cached_sequence(committed_seq, reuse_len, cache_salt.clone());
+            if cancelled {
+                return None;
+            }
             let decode_ms = td0.elapsed().as_secs_f64() * 1000.0;
             let sag = self.saguaro.as_ref().unwrap();
             let tps = if decode_ms > 0.0 { out.len() as f64 / (decode_ms / 1000.0) } else { 0.0 };
-            return GenerateOut {
+            return Some(GenerateOut {
                 timings: Timings {
                     prompt_tokens: prompt.len(),
                     cached_prefix_tokens: reuse_len,
@@ -1087,7 +1159,7 @@ impl EngineWorker {
                 },
                 token_ids: out,
                 finish_reason,
-            };
+            });
         }
 
         // 4. Local DFlash2 greedy speculative decoding (TP1, TP2, TP3, or TP4, with full multi-turn prefix KV cache reuse!)
@@ -1099,7 +1171,7 @@ impl EngineWorker {
             drafter.ctx_len = reuse_len;
         }
         let first_tok = tp_prefill_slot_with_dflash(
-            &mut self.target, 0, suffix, reuse_len, 2048,
+            &mut self.target, 0, suffix, reuse_len, DRAFT_HISTORY_TOKENS,
             Some(|d_feats: *const std::ffi::c_void, t: usize, kv_off: usize, st: fuego_kernels::CudaStream| {
                 drafter.ingest_context(d_feats, t, t, kv_off, st);
             }),
@@ -1114,6 +1186,7 @@ impl EngineWorker {
         let mut total_acc = 0usize;
         let mut draft_ms = 0.0f64;
         let mut verify_ms = 0.0f64;
+        let mut cancelled = false;
 
         if Self::is_stop(first_tok, ignore_eos) {
             finish_reason = "stop".to_string();
@@ -1160,41 +1233,41 @@ impl EngineWorker {
                     committed_seq.push(blk[i]);
                 }
 
-                let mut stopped = false;
-                for i in 1..=n_match {
-                    if Self::is_stop(blk[i], ignore_eos) {
-                        finish_reason = "stop".to_string();
-                        stopped = true;
-                        break;
-                    }
-                    if out.len() < max_tokens {
-                        out.push(blk[i]);
-                        Self::emit_tok(stream_tx, blk[i]);
-                    }
-                }
                 let next_tok = target_preds[n_match];
-                if !stopped {
-                    if Self::is_stop(next_tok, ignore_eos) {
-                        finish_reason = "stop".to_string();
-                        stopped = true;
-                    } else if out.len() < max_tokens {
-                        out.push(next_tok);
-                        Self::emit_tok(stream_tx, next_tok);
-                    }
-                }
+                let end = Self::emit_speculative_round(&blk[1..n_commit], next_tok, ignore_eos, max_tokens, &mut out, stream_tx);
                 cur_tok = next_tok;
                 kv_len += n_commit;
                 rounds += 1;
                 total_acc += n_commit;
-                if stopped {
-                    break;
+                match round_action(
+                    stream_tx.as_ref().is_some_and(|tx| tx.is_closed())
+                        || reply_tx.as_ref().is_some_and(|tx| tx.is_closed()),
+                    end,
+                ) {
+                    RoundAction::Cancel => {
+                        cancelled = true;
+                        break;
+                    }
+                    RoundAction::Finish => {
+                        finish_reason = end.unwrap().to_string();
+                        break;
+                    }
+                    RoundAction::Continue => {}
                 }
             }
         }
         self.set_cached_sequence(committed_seq, reuse_len, cache_salt.clone());
+        if cancelled {
+            return None;
+        }
+        if stream_tx.as_ref().is_some_and(|tx| tx.is_closed())
+            || reply_tx.as_ref().is_some_and(|tx| tx.is_closed())
+        {
+            return None;
+        }
         let decode_ms = td0.elapsed().as_secs_f64() * 1000.0;
         let tps = if decode_ms > 0.0 { out.len() as f64 / (decode_ms / 1000.0) } else { 0.0 };
-        GenerateOut {
+        Some(GenerateOut {
             timings: Timings {
                 prompt_tokens: prompt.len(),
                 cached_prefix_tokens: reuse_len,
@@ -1212,7 +1285,7 @@ impl EngineWorker {
             },
             token_ids: out,
             finish_reason,
-        }
+        })
     }
 }
 
@@ -1224,6 +1297,7 @@ struct AppState {
     has_saguaro: bool,
     max_seq: usize,
     vocab_size: usize,
+    prefill_chunk_tokens: usize,
 }
 
 /// An explicit `reasoning_effort` wins over the `thinking`/`enable_thinking` template switches.
@@ -1499,7 +1573,8 @@ fn format_muse_chat(
         }
     }
     if effort == "0" && !has_tools {
-        s.push_str("<|start|>assistant to=user<|message|>");
+        // Close an empty reasoning message before starting the visible reply.
+        s.push_str("<|start|>assistant to=self<|message|><|eom|><|start|>assistant to=user<|message|>");
     } else {
         s.push_str("<|start|>assistant");
     }
@@ -2012,6 +2087,8 @@ async fn handle_health(State(st): State<AppState>) -> Json<serde_json::Value> {
         "default_reasoning_effort": MUSE_DEFAULT_REASONING_EFFORT,
         "supported_reasoning_efforts": MUSE_SUPPORTED_REASONING_EFFORTS,
         "saguaro": st.has_saguaro,
+        "prefill_chunk_tokens": st.prefill_chunk_tokens,
+        "draft_history_tokens": DRAFT_HISTORY_TOKENS,
         "features": ["sse_stream", "prefix_kv_cache", "tool_calls", "nvfp4_global_kv", "swa_ring_64k", "specsched_batching", "reasoning_telemetry"]
     }))
 }
@@ -2489,6 +2566,8 @@ struct ActiveSeq {
     decode_start: Instant,
     rounds: usize,
     total_acc: usize,
+    peak_spec_batch_width: usize,
+    peak_accept_width: usize,
     draft_ms: f64,
     verify_ms: f64,
     waited_steps: usize,
@@ -2499,7 +2578,32 @@ struct ActiveSeq {
 }
 
 impl ActiveSeq {
-    fn finish(mut self, mode: &str) {
+    fn is_abandoned(&self) -> bool {
+        self.stream_tx.as_ref().is_some_and(|tx| tx.is_closed())
+            || self.reply_tx.as_ref().is_some_and(|tx| tx.is_closed())
+    }
+
+    fn apply_speculative_round(&mut self, matched: &[u32], next: u32, max_seq: usize) {
+        let end = EngineWorker::emit_speculative_round(
+            matched, next, self.ignore_eos, self.max_tokens, &mut self.out_ids, &self.stream_tx,
+        );
+        let n_commit = matched.len() + 1;
+        self.cur_tok = next;
+        self.kv_len += n_commit;
+        self.rounds += 1;
+        self.total_acc += n_commit;
+        if let Some(reason) = end {
+            self.finish_reason = reason.to_string();
+        }
+        self.done = end.is_some() || self.kv_len + 16 >= max_seq;
+    }
+
+    fn finish(mut self, tp_size: usize, path: &str) {
+        let mode = if self.peak_spec_batch_width > 1 {
+            format!("tp{tp_size}-dflash2-batch{}a{}", self.peak_spec_batch_width, self.peak_accept_width)
+        } else {
+            format!("tp{tp_size}-{path}")
+        };
         let decode_ms = self.decode_start.elapsed().as_secs_f64() * 1000.0;
         let tps = if decode_ms > 0.0 {
             self.out_ids.len() as f64 / (decode_ms / 1000.0)
@@ -2524,7 +2628,7 @@ impl ActiveSeq {
                 verify_ms_avg: if self.rounds > 0 { self.verify_ms / self.rounds as f64 } else { 0.0 },
                 saguaro_hits: 0,
                 saguaro_misses: 0,
-                mode: mode.to_string(),
+                mode,
             },
             token_ids: std::mem::take(&mut self.out_ids),
             finish_reason: self.finish_reason,
@@ -2535,6 +2639,59 @@ impl ActiveSeq {
             let _ = rtx.send(out);
         }
     }
+}
+
+struct MuseReuse {
+    sequence: Vec<u32>,
+    cached_prefix: usize,
+    cache_salt: Option<String>,
+}
+
+struct MuseCleanup {
+    removed: usize,
+    slot0_reuse: Option<MuseReuse>,
+}
+
+fn cleanup_abandoned_muse(active: &mut Vec<ActiveSeq>, slot_busy: &mut [bool]) -> MuseCleanup {
+    let mut cleanup = MuseCleanup { removed: 0, slot0_reuse: None };
+    let mut i = 0;
+    while i < active.len() {
+        if active[i].is_abandoned() {
+            let seq = active.remove(i);
+            let slot_id = seq.slot_id;
+            if slot_id == 0 && seq.committed_seq.len() == seq.kv_len {
+                cleanup.slot0_reuse = Some(MuseReuse {
+                    sequence: seq.committed_seq,
+                    cached_prefix: seq.cached_prefix,
+                    cache_salt: seq.cache_salt,
+                });
+            }
+            slot_busy[slot_id] = false;
+            cleanup.removed += 1;
+        } else {
+            i += 1;
+        }
+    }
+    cleanup
+}
+
+fn remove_abandoned_prefilling_muse(
+    prefilling: &mut Vec<PrefillingSeq>,
+    slot_busy: &mut [bool],
+) -> usize {
+    let mut removed = 0;
+    let mut i = 0;
+    while i < prefilling.len() {
+        if request_abandoned(&prefilling[i].stream_tx, &prefilling[i].reply_tx)
+        {
+            let p = prefilling.remove(i);
+            slot_busy[p.slot_id] = false;
+            removed += 1;
+        } else {
+            i += 1;
+        }
+    }
+    removed
 }
 
 struct PrefillingSeq {
@@ -2554,12 +2711,7 @@ struct PrefillingSeq {
 
 fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<GenerateJob>) {
     let max_slots = worker.target.n_slots.min(16);
-    // 1024-token chunks keep [1024, 6656] BF16 (13.6 MB) resident inside GB10's 24 MB L2 cache!
-    let chunk_budget: usize = std::env::var("FUEGO_MUSE_PREFILL_CHUNK")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(1024)
-        .clamp(64, worker.target.max_t);
+    let chunk_budget = muse_prefill_chunk(worker.target.max_t);
     let interleave_prefill = std::env::var("FUEGO_MUSE_INTERLEAVE_PREFILL")
         .map(|v| v == "1")
         .unwrap_or(false);
@@ -2583,6 +2735,21 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
 
         // An abandoned exclusive job would otherwise hold up everything behind it for its whole run.
         pending.retain(|job| !job.is_abandoned());
+
+        // Free abandoned slots before admitting this pass's drained jobs. Slot 0's completed
+        // prefix is saved before removal so a same-pass replacement can reuse it.
+        let cleanup = cleanup_abandoned_muse(&mut active, &mut slot_busy);
+        if let Some(reuse) = cleanup.slot0_reuse {
+            worker.set_cached_sequence(reuse.sequence, reuse.cached_prefix, reuse.cache_salt);
+        }
+        let removed_prefilling = remove_abandoned_prefilling_muse(&mut prefilling, &mut slot_busy);
+        if cleanup.removed + removed_prefilling > 0 {
+            eprintln!(
+                "[fuego] cancelled {} Muse request(s) before admission",
+                cleanup.removed + removed_prefilling
+            );
+        }
+
         // Stable, so equal priorities keep their arrival order.
         pending.make_contiguous().sort_by(|a, b| b.priority.cmp(&a.priority));
 
@@ -2599,7 +2766,7 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
                     let _ = lptx.send(res);
                     continue;
                 }
-                let out = worker.generate(
+                if let Some(out) = worker.generate(
                     &job.prompt_ids,
                     job.max_tokens,
                     job.temperature,
@@ -2609,11 +2776,15 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
                     job.ignore_eos,
                     &job.cache_salt,
                     &job.stream_tx,
-                );
-                if let Some(stx) = job.stream_tx {
-                    let _ = stx.send(StreamItem::Done(out));
-                } else if let Some(rtx) = job.reply_tx {
-                    let _ = rtx.send(out);
+                    &job.reply_tx,
+                ) {
+                    if let Some(stx) = job.stream_tx {
+                        let _ = stx.send(StreamItem::Done(out));
+                    } else if let Some(rtx) = job.reply_tx {
+                        let _ = rtx.send(out);
+                    }
+                } else {
+                    eprintln!("[fuego] cancelled Muse request");
                 }
                 continue;
             }
@@ -2681,6 +2852,13 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
         // By default drains admitted prefills before batched decode to minimize burst TTFT (set FUEGO_MUSE_INTERLEAVE_PREFILL=1
         // to interleave 1 decode step per prefill chunk).
         while !prefilling.is_empty() {
+            let removed = remove_abandoned_prefilling_muse(&mut prefilling, &mut slot_busy);
+            if removed > 0 {
+                eprintln!("[fuego] cancelled {removed} Muse request(s) during prefill");
+            }
+            if prefilling.is_empty() {
+                break;
+            }
             let mut budget_left = chunk_budget;
             let mut aligned_plan: Vec<(usize, usize, usize, usize, bool)> = Vec::new();
             let mut tail_plan: Option<(usize, usize, usize, usize, bool)> = None;
@@ -2727,7 +2905,7 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
                     let p = &prefilling[pi];
                     batch_tokens.extend_from_slice(&p.prompt[start_pos..start_pos + len]);
                     segs.push((slot_id, start_pos, len, want_tok));
-                    let df_start = p.prompt.len().saturating_sub(2048);
+                    let df_start = p.prompt.len().saturating_sub(DRAFT_HISTORY_TOKENS);
                     let ov_start = start_pos.max(df_start);
                     let ov_end = start_pos + len;
                     if ov_end > ov_start {
@@ -2764,6 +2942,13 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
                 finished_pis.sort_by(|a, b| b.0.cmp(&a.0));
                 for (pi, first_tok) in finished_pis {
                     let p = prefilling.remove(pi);
+                    let abandoned = p.stream_tx.as_ref().is_some_and(|tx| tx.is_closed())
+                        || p.reply_tx.as_ref().is_some_and(|tx| tx.is_closed());
+                    if abandoned {
+                        slot_busy[p.slot_id] = false;
+                        eprintln!("[fuego] cancelled Muse request after prefill");
+                        continue;
+                    }
                     let prefill_ms = p.prefill_start.elapsed().as_secs_f64() * 1000.0;
                     let prompt_len = p.prompt.len();
                     let mut seq = ActiveSeq {
@@ -2783,6 +2968,8 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
                         decode_start: Instant::now(),
                         rounds: 0,
                         total_acc: 0,
+                        peak_spec_batch_width: 0,
+                        peak_accept_width: 0,
                         draft_ms: 0.0,
                         verify_ms: 0.0,
                         waited_steps: 0,
@@ -2803,7 +2990,7 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
                     }
                     if seq.done {
                         slot_busy[seq.slot_id] = false;
-                        seq.finish(&format!("tp{}-specsched", worker.target.tp_size));
+                        seq.finish(worker.target.tp_size, "specsched");
                     } else {
                         active.push(seq);
                     }
@@ -2866,33 +3053,9 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
             for i in 0..n_commit {
                 seq.committed_seq.push(blk[i]);
             }
-            let mut stopped = false;
-            for i in 1..=n_match {
-                if EngineWorker::is_stop(blk[i], seq.ignore_eos) {
-                    seq.finish_reason = "stop".to_string();
-                    stopped = true;
-                    break;
-                }
-                if seq.out_ids.len() < seq.max_tokens {
-                    seq.out_ids.push(blk[i]);
-                    EngineWorker::emit_tok(&seq.stream_tx, blk[i]);
-                }
-            }
             let next_tok = preds[n_match];
-            if !stopped {
-                if EngineWorker::is_stop(next_tok, seq.ignore_eos) {
-                    seq.finish_reason = "stop".to_string();
-                    stopped = true;
-                } else if seq.out_ids.len() < seq.max_tokens {
-                    seq.out_ids.push(next_tok);
-                    EngineWorker::emit_tok(&seq.stream_tx, next_tok);
-                }
-            }
-            seq.cur_tok = next_tok;
-            seq.kv_len += n_commit;
-            seq.rounds += 1;
-            seq.total_acc += n_commit;
-            if stopped || seq.out_ids.len() >= seq.max_tokens || seq.kv_len + 16 >= worker.target.max_seq {
+            seq.apply_speculative_round(&blk[1..n_commit], next_tok, worker.target.max_seq);
+            if seq.done {
                 let done_seq = active.remove(0);
                 // Batched rounds advance kv_len without recording their tokens. After one, committed_seq no
                 // longer describes the KV and must not be offered for reuse.
@@ -2902,7 +3065,7 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
                     worker.cached_tokens.clear();
                 }
                 slot_busy[0] = false;
-                done_seq.finish(&format!("tp{}-dflash2", worker.target.tp_size));
+                done_seq.finish(worker.target.tp_size, "dflash2");
             }
             continue;
         }
@@ -3005,9 +3168,14 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
                 .decode_batch_greedy(&tok_ids, &pos_ids, &seq_ids, &seq_pfxs, &seq_locs, true);
             let ver_dt = tv0.elapsed().as_secs_f64() * 1000.0;
 
+            let spec_batch_width = u_blocks.iter().filter(|(_, _, blk, _)| blk.len() > 1).count();
             let mut ingest_items: Vec<(usize, usize, usize)> = Vec::with_capacity(total_t);
             for (idx, base, blk, dt) in u_blocks {
                 let seq = &mut active[idx];
+                if blk.len() > 1 {
+                    // Count only peers with drafts in this verified round, not resident slots.
+                    seq.peak_spec_batch_width = seq.peak_spec_batch_width.max(spec_batch_width);
+                }
                 seq.draft_ms += dt;
                 seq.verify_ms += ver_dt;
                 seq.waited_steps = 0;
@@ -3020,39 +3188,14 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
                         break;
                     }
                 }
+                if n_match > 0 {
+                    seq.peak_accept_width = seq.peak_accept_width.max(spec_batch_width);
+                }
                 let n_commit = n_match + 1;
                 for j in 0..n_commit {
                     ingest_items.push((base + j, seq.slot_id, seq.kv_len + j));
                 }
-                let mut stopped = false;
-                for j in 1..=n_match {
-                    if EngineWorker::is_stop(blk[j], seq.ignore_eos) {
-                        seq.finish_reason = "stop".to_string();
-                        stopped = true;
-                        break;
-                    }
-                    if seq.out_ids.len() < seq.max_tokens {
-                        seq.out_ids.push(blk[j]);
-                        EngineWorker::emit_tok(&seq.stream_tx, blk[j]);
-                    }
-                }
-                let next_tok = preds[base + n_match];
-                if !stopped {
-                    if EngineWorker::is_stop(next_tok, seq.ignore_eos) {
-                        seq.finish_reason = "stop".to_string();
-                        stopped = true;
-                    } else if seq.out_ids.len() < seq.max_tokens {
-                        seq.out_ids.push(next_tok);
-                        EngineWorker::emit_tok(&seq.stream_tx, next_tok);
-                    }
-                }
-                seq.cur_tok = next_tok;
-                seq.kv_len += n_commit;
-                seq.rounds += 1;
-                seq.total_acc += n_commit;
-                if stopped || seq.out_ids.len() >= seq.max_tokens || seq.kv_len + 16 >= worker.target.max_seq {
-                    seq.done = true;
-                }
+                seq.apply_speculative_round(&blk[1..n_commit], preds[base + n_match], worker.target.max_seq);
             }
 
             // Ingest all committed tokens into DFlash2 in <=120-item chunks (fits d_logits_bf16 scratch safely)
@@ -3065,13 +3208,12 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
                 );
             }
 
-            let mode_str = format!("tp{}-dflash2-batch", worker.target.tp_size);
             let mut i = 0;
             while i < active.len() {
                 if active[i].done {
                     let done_seq = active.remove(i);
                     slot_busy[done_seq.slot_id] = false;
-                    done_seq.finish(&mode_str);
+                    done_seq.finish(worker.target.tp_size, "dflash2-batch");
                 } else {
                     i += 1;
                 }
@@ -3173,35 +3315,7 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
             for i in 0..n_commit {
                 ingest_items.push((i, sp_slot, seq.kv_len + i));
             }
-            let mut stopped = false;
-            for i in 1..=n_match {
-                if EngineWorker::is_stop(spec_blk[i], seq.ignore_eos) {
-                    seq.finish_reason = "stop".to_string();
-                    stopped = true;
-                    break;
-                }
-                if seq.out_ids.len() < seq.max_tokens {
-                    seq.out_ids.push(spec_blk[i]);
-                    EngineWorker::emit_tok(&seq.stream_tx, spec_blk[i]);
-                }
-            }
-            let next_tok = preds[n_match];
-            if !stopped {
-                if EngineWorker::is_stop(next_tok, seq.ignore_eos) {
-                    seq.finish_reason = "stop".to_string();
-                    stopped = true;
-                } else if seq.out_ids.len() < seq.max_tokens {
-                    seq.out_ids.push(next_tok);
-                    EngineWorker::emit_tok(&seq.stream_tx, next_tok);
-                }
-            }
-            seq.cur_tok = next_tok;
-            seq.kv_len += n_commit;
-            seq.rounds += 1;
-            seq.total_acc += n_commit;
-            if stopped || seq.out_ids.len() >= seq.max_tokens || seq.kv_len + 16 >= worker.target.max_seq {
-                seq.done = true;
-            }
+            seq.apply_speculative_round(&spec_blk[1..n_commit], preds[n_match], worker.target.max_seq);
         }
 
         // 2. Apply piggybacked background sequences (+ queue their 1-token DFlash2 ingest!)
@@ -3239,13 +3353,12 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
         );
 
         // 3. Reap completed sequences & free KV slots immediately
-        let mode_str = format!("tp{}-specsched-batch", worker.target.tp_size);
         let mut i = 0;
         while i < active.len() {
             if active[i].done {
                 let done_seq = active.remove(i);
                 slot_busy[done_seq.slot_id] = false;
-                done_seq.finish(&mode_str);
+                done_seq.finish(worker.target.tp_size, "specsched-batch");
             } else {
                 i += 1;
             }
@@ -3263,6 +3376,7 @@ pub fn run_http_server(
     let has_saguaro = worker.saguaro.is_some();
     let max_seq = worker.target.max_seq;
     let vocab_size = worker.target.cfg.vocab_size;
+    let prefill_chunk_tokens = muse_prefill_chunk(worker.target.max_t);
 
     let (tx, rx) = mpsc::channel::<GenerateJob>();
     std::thread::spawn(move || {
@@ -3276,6 +3390,7 @@ pub fn run_http_server(
         has_saguaro,
         max_seq,
         vocab_size,
+        prefill_chunk_tokens,
     };
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -3293,17 +3408,300 @@ pub fn run_http_server(
             .with_state(state);
 
         let listener = tokio::net::TcpListener::bind(http_bind).await.expect("bind HTTP");
+        let (endpoint, warning) =
+            crate::cli::http_listener_start(listener.local_addr().expect("HTTP listener address"));
         println!(
-            "fuego v0.2 OpenAI server listening on http://{} (TP={}, Saguaro={}, 64k-NVFP4-KV + SpecSched Continuous Batching)",
-            http_bind, tp_size, has_saguaro
+            "fuego v0.2 OpenAI server listening on {endpoint} (TP={tp_size}, Saguaro={has_saguaro}, 64k-NVFP4-KV + SpecSched Continuous Batching)"
         );
+        if let Some(warning) = warning {
+            eprintln!("{warning}");
+        }
         axum::serve(listener, app).await.expect("axum serve");
     });
 }
 
 #[cfg(test)]
+pub(crate) async fn terminal_completion(response: Response, stream: bool) -> serde_json::Value {
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+    if !stream {
+        return serde_json::from_slice(&bytes).unwrap();
+    }
+    let body = std::str::from_utf8(&bytes).unwrap();
+    assert!(body.contains("data: [DONE]"));
+    body.lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter(|data| *data != "[DONE]")
+        .map(|data| serde_json::from_str::<serde_json::Value>(data).unwrap())
+        .find(|event| event["choices"][0]["finish_reason"].is_string())
+        .expect("terminal SSE completion")
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    fn abandoned_muse_seq(slot_id: usize, stream: bool) -> ActiveSeq {
+        let (stream_tx, reply_tx) = if stream {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            drop(rx);
+            (Some(tx), None)
+        } else {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            drop(rx);
+            (None, Some(tx))
+        };
+        ActiveSeq {
+            slot_id,
+            priority: AgentPriority::Normal,
+            use_spec: true,
+            ignore_eos: false,
+            cache_salt: None,
+            prompt_len: 1,
+            cached_prefix: 0,
+            max_tokens: 8,
+            kv_len: 1,
+            cur_tok: 1,
+            out_ids: vec![1],
+            committed_seq: vec![1],
+            prefill_ms: 0.0,
+            decode_start: Instant::now(),
+            rounds: 0,
+            total_acc: 0,
+            peak_spec_batch_width: 0,
+            peak_accept_width: 0,
+            draft_ms: 0.0,
+            verify_ms: 0.0,
+            waited_steps: 0,
+            finish_reason: "length".into(),
+            done: false,
+            stream_tx,
+            reply_tx,
+        }
+    }
+
+    #[test]
+    fn muse_round_action_stops_only_after_a_completed_round() {
+        assert_eq!(round_action(false, None), RoundAction::Continue);
+        assert_eq!(round_action(false, Some("length")), RoundAction::Finish);
+        assert_eq!(round_action(true, None), RoundAction::Cancel);
+        assert_eq!(round_action(true, Some("stop")), RoundAction::Cancel);
+    }
+
+    #[test]
+    fn muse_mixed_batch_keeps_speculation_per_request() {
+        let metas = [0usize, 1, 2, 3].map(|slot_id| ActiveSeqMeta {
+            slot_id,
+            priority: AgentPriority::Normal,
+            remaining_est: 20,
+            tokens_generated: 0,
+            waited_steps: 0,
+            use_spec: slot_id != 1,
+        });
+        let plan = plan_spec_step(&metas, 16);
+        assert!(plan.spec_slot.is_some_and(|slot| slot != 1));
+        assert!(plan.piggyback_slots.contains(&1));
+
+        let all_plain = metas.map(|mut seq| {
+            seq.use_spec = false;
+            seq
+        });
+        let plan = plan_spec_step(&all_plain, 16);
+        assert_eq!(plan.spec_slot, None);
+        assert_eq!(plan.piggyback_slots, vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn muse_abandoned_active_requests_release_their_slots() {
+        for stream in [false, true] {
+            let mut active = vec![abandoned_muse_seq(0, stream)];
+            let mut slot_busy = vec![true];
+            let cleanup = cleanup_abandoned_muse(&mut active, &mut slot_busy);
+            assert_eq!(cleanup.removed, 1);
+            assert!(active.is_empty());
+            assert!(!slot_busy[0]);
+        }
+
+        let mut active = vec![abandoned_muse_seq(0, true), abandoned_muse_seq(1, false)];
+        let mut slot_busy = vec![true, true];
+        let cleanup = cleanup_abandoned_muse(&mut active, &mut slot_busy);
+        assert_eq!(cleanup.removed, 2);
+        assert!(active.is_empty());
+        assert_eq!(slot_busy, [false, false]);
+    }
+
+    #[test]
+    fn muse_cleanup_offers_only_a_complete_slot_zero_prefix() {
+        let mut active = vec![abandoned_muse_seq(0, false)];
+        active[0].cached_prefix = 17;
+        active[0].cache_salt = Some("salt".into());
+        let mut slot_busy = vec![true];
+        let cleanup = cleanup_abandoned_muse(&mut active, &mut slot_busy);
+        let reuse = cleanup.slot0_reuse.expect("completed slot-zero prefix");
+        assert_eq!(reuse.sequence, vec![1]);
+        assert_eq!(reuse.cached_prefix, 17);
+        assert_eq!(reuse.cache_salt.as_deref(), Some("salt"));
+        assert!(active.is_empty());
+        assert!(!slot_busy[0]);
+
+        let mut incomplete = vec![abandoned_muse_seq(0, false)];
+        incomplete[0].committed_seq.pop();
+        let mut slots = vec![true];
+        assert!(cleanup_abandoned_muse(&mut incomplete, &mut slots).slot0_reuse.is_none());
+
+        let mut other_slot = vec![abandoned_muse_seq(1, false)];
+        let mut slots = vec![false, true];
+        assert!(cleanup_abandoned_muse(&mut other_slot, &mut slots).slot0_reuse.is_none());
+    }
+
+    #[test]
+    fn muse_speculative_finish_at_output_limit() {
+        for (verified, expected, text) in [
+            (&[EOS_EOT, 31][..], "stop", &[][..]),
+            (&[30, EOS_EOT], "stop", &[30][..]),
+            (&[30, 31, EOS_EOT], "length", &[30, 31]),
+            (&[30, 31, 32, EOS_EOT], "length", &[30, 31]),
+            (&[30, 31, 32, 33], "length", &[30, 31]),
+        ] {
+            let (&next, matched) = verified.split_last().unwrap();
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut out = vec![29];
+            let finish = EngineWorker::emit_speculative_round(matched, next, false, 3, &mut out, &Some(tx));
+            assert_eq!(finish, Some(expected), "verified {verified:?}");
+            assert_eq!(&out[1..], text);
+            for &tk in text {
+                assert!(matches!(rx.try_recv(), Ok(StreamItem::Token(got)) if got == tk));
+            }
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn muse_speculative_finish_matches_plain_for_all_budgets_and_block_cuts() {
+        let tokens = [30, 31, 32, EOS_EOT, 33, 34];
+        for ignore_eos in [false, true] {
+            for budget in 1..=tokens.len() + 2 {
+                let plain: Vec<u32> = tokens.iter().copied().take(budget)
+                    .take_while(|&tk| ignore_eos || tk != EOS_EOT).collect();
+                let reason = if plain.len() == budget {
+                    Some("length")
+                } else if !ignore_eos {
+                    Some("stop")
+                } else {
+                    None
+                };
+                for width in 1..=tokens.len() {
+                    let mut out = Vec::new();
+                    let actual = tokens.chunks(width).find_map(|block| {
+                        let (&next, matched) = block.split_last().unwrap();
+                        EngineWorker::emit_speculative_round(matched, next, ignore_eos, budget, &mut out, &None)
+                    });
+                    assert_eq!(actual, reason, "budget {budget}, width {width}, ignore_eos {ignore_eos}");
+                    assert_eq!(out, plain);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn muse_speculative_length_reaches_both_http_endpoints() {
+        let model = tokenizers::models::wordlevel::WordLevel::builder()
+            .vocab([("[UNK]".into(), 0), ("answer".into(), 30)].into_iter().collect())
+            .unk_token("[UNK]".into()).build().unwrap();
+        let (job_tx, job_rx) = mpsc::channel::<GenerateJob>();
+        let state = AppState {
+            job_tx, tokenizer: Tokenizer::new(model).into(),
+            tp_size: 1, has_saguaro: false, max_seq: 256, vocab_size: 100, prefill_chunk_tokens: 512,
+        };
+        let worker = std::thread::spawn(move || {
+            for job in job_rx {
+                let mut seq = ActiveSeq {
+                    slot_id: 0, priority: job.priority, use_spec: job.use_spec,
+                    ignore_eos: job.ignore_eos, cache_salt: job.cache_salt, prompt_len: job.prompt_ids.len(),
+                    cached_prefix: 0, max_tokens: job.max_tokens, kv_len: job.prompt_ids.len(),
+                    cur_tok: 30, out_ids: vec![30], committed_seq: job.prompt_ids,
+                    prefill_ms: 0.0, decode_start: Instant::now(), rounds: 0, total_acc: 0,
+                    peak_spec_batch_width: 0, peak_accept_width: 0,
+                    draft_ms: 0.0, verify_ms: 0.0, waited_steps: 0,
+                    finish_reason: "length".into(), done: false,
+                    stream_tx: job.stream_tx, reply_tx: job.reply_tx,
+                };
+                EngineWorker::emit_tok(&seq.stream_tx, 30);
+                seq.apply_speculative_round(&[30, 30], EOS_EOT, 256);
+                assert!(seq.done);
+                seq.finish(1, "test");
+            }
+        });
+        for stream in [false, true] {
+            let chat = serde_json::from_value(serde_json::json!({
+                "messages": [{"role": "user", "content": "test"}], "reasoning_effort": "none",
+                "stream": stream, "max_tokens": 2
+            })).unwrap();
+            let completion = serde_json::from_value(serde_json::json!({
+                "prompt": [30], "stream": stream, "max_tokens": 2
+            })).unwrap();
+            for response in [
+                handle_chat(State(state.clone()), Json(chat)).await,
+                handle_completions(State(state.clone()), Json(completion)).await,
+            ] {
+                let terminal = terminal_completion(response, stream).await;
+                assert_eq!(terminal["choices"][0]["finish_reason"], "length");
+                assert_eq!(terminal["timings"]["completion_tokens"], 2);
+            }
+        }
+        drop(state);
+        worker.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn muse_sse_wire_fixtures() {
+        let model = tokenizers::models::wordlevel::WordLevel::builder()
+            .vocab([("[UNK]".into(), 0), ("answer".into(), 30), ("line".into(), 31)].into_iter().collect())
+            .unk_token("[UNK]".into()).build().unwrap();
+        let (job_tx, job_rx) = mpsc::channel::<GenerateJob>();
+        let state = AppState {
+            job_tx, tokenizer: Tokenizer::new(model).into(),
+            tp_size: 1, has_saguaro: false, max_seq: 256, vocab_size: 100, prefill_chunk_tokens: 512,
+        };
+        let worker = std::thread::spawn(move || {
+            for job in job_rx {
+                let stream = job.stream_tx.unwrap();
+                let token_ids = vec![30, 31];
+                for &id in &token_ids {
+                    stream.send(StreamItem::Token(id)).unwrap();
+                }
+                stream.send(StreamItem::Done(GenerateOut {
+                    token_ids,
+                    finish_reason: "length".into(),
+                    timings: Timings {
+                        prompt_tokens: job.prompt_ids.len(), cached_prefix_tokens: 0, completion_tokens: 2,
+                        prefill_ms: 4.0, decode_ms: 10.0, tok_per_sec: 200.0, rounds: 1,
+                        avg_tok_per_round: 2.0, draft_ms_avg: 1.0, verify_ms_avg: 2.0,
+                        saguaro_hits: 0, saguaro_misses: 0, mode: "tp1-dflash2".into(),
+                    },
+                })).unwrap();
+            }
+        });
+        let chat = serde_json::from_value(serde_json::json!({
+            "messages": [{"role": "user", "content": "test"}], "reasoning_effort": "none",
+            "stream": true, "max_tokens": 2
+        })).unwrap();
+        let completion = serde_json::from_value(serde_json::json!({
+            "prompt": [30], "stream": true, "max_tokens": 2
+        })).unwrap();
+        let chat = handle_chat(State(state.clone()), Json(chat)).await;
+        let raw = handle_completions(State(state.clone()), Json(completion)).await;
+        for (response, fixture) in [
+            (chat, &include_bytes!("../../../scripts/fixtures/muse_chat.sse")[..]),
+            (raw, &include_bytes!("../../../scripts/fixtures/muse_raw.sse")[..]),
+        ] {
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+            assert_eq!(std::str::from_utf8(&bytes).unwrap(), std::str::from_utf8(fixture).unwrap());
+        }
+        drop(state);
+        worker.join().unwrap();
+    }
 
     fn mock_decode(ids: &[u32]) -> String {
         let mut s = String::new();
@@ -3365,12 +3763,18 @@ mod tests {
 
     #[test]
     fn muse_thinking_off_zero_reasoning_and_no_leak() {
-        let toks = vec![30, 31, EOS_EOT];
+        let toks = [30, 31, EOS_EOT];
         let (rsn, vis, vis_n, rsn_n) = parse_all(&toks, true);
         assert!(rsn.is_none());
         assert_eq!(vis, "Final answer!");
         assert_eq!(vis_n, 2);
         assert_eq!(rsn_n, 0);
+
+        let mut stream = MuseChannelParser::new(true, Vec::new());
+        assert_eq!(stream.push_token(toks[0], mock_decode), MuseDelta::Content("Final ".into()));
+        assert_eq!(stream.push_token(toks[1], mock_decode), MuseDelta::Content("answer!".into()));
+        assert_eq!(stream.visible_tokens, vis_n);
+        assert_eq!(stream.reasoning_tokens, rsn_n);
     }
 
     #[test]
@@ -3415,24 +3819,20 @@ mod tests {
     }
 
     #[test]
-    fn muse_chat_template_reasoning_efforts() {
+    fn muse_chat_template_thinking_off_closes_empty_reasoning() {
         let msgs = vec![ChatMessage { role: "user".into(), content: Some("Hi".into()), ..Default::default() }];
         let off = format_muse_chat(&msgs, Some("none"), None);
         assert!(off.contains("Reasoning strength: 0."));
-        assert!(off.ends_with("<|start|>assistant to=user<|message|>"));
+        assert!(
+            off.ends_with("<|eot|><|start|>assistant to=self<|message|><|eom|><|start|>assistant to=user<|message|>"),
+            "unexpected generation suffix: {}",
+            off.rsplit_once("<|eot|>").unwrap().1,
+        );
+    }
 
-        let def = format_muse_chat(&msgs, None, None);
-        assert!(def.contains("Reasoning strength: 32."));
-        assert!(def.ends_with("<|start|>assistant"));
-
-        let low = format_muse_chat(&msgs, Some("low"), None);
-        assert!(low.contains("Reasoning strength: 8."));
-        assert!(low.ends_with("<|start|>assistant"));
-
-        let med = format_muse_chat(&msgs, Some("medium"), None);
-        assert!(med.contains("Reasoning strength: 32."));
-        assert!(med.ends_with("<|start|>assistant"));
-
+    #[test]
+    fn muse_chat_template_other_reasoning_efforts() {
+        let msgs = vec![ChatMessage { role: "user".into(), content: Some("Hi".into()), ..Default::default() }];
         let high = format_muse_chat(&msgs, Some("high"), None);
         assert!(high.contains("Reasoning strength: 256."));
         assert!(high.ends_with("<|start|>assistant"));
@@ -3674,16 +4074,28 @@ Use the appropriate recipient for each message:
 12:00
 </tool_output><|eot|><|start|>assistant to=user<|message|>31 C at noon.<|eot|><|start|>user<|message|>Thanks<|eot|><|start|>assistant"##;
         assert_eq!(prompt(body), expected);
+        let req = chat(body);
+        assert_eq!(
+            format_muse_chat(&req.messages, Some("0"), req.tools.as_deref()),
+            expected.replacen("Reasoning strength: 32.", "Reasoning strength: 0.", 1),
+        );
     }
 
     #[test]
     fn muse_prompt_without_tools_is_unchanged() {
         let body = r#"{"messages": [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "Hi <b> | <x|"},
             {"role": "assistant", "content": "Hello", "reasoning_content": "greet"}, {"role": "user", "content": "Bye"}]}"#;
-        assert_eq!(
-            prompt(body),
-            "<|begin_of_text|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nBe brief.\n\nReasoning strength: 32.\n\nUse the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n- \"user\": final response to the user.\n\n# Valid recipients: \"self\", \"user\".<|eot|><|start|>user<|message|>Hi <b> | <x|<|eot|><|start|>assistant to=user<|message|>Hello<|eot|><|start|>user<|message|>Bye<|eot|><|start|>assistant"
-        );
+        let req = chat(body);
+        let expected = "<|begin_of_text|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nBe brief.\n\nReasoning strength: 32.\n\nUse the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n- \"user\": final response to the user.\n\n# Valid recipients: \"self\", \"user\".<|eot|><|start|>user<|message|>Hi <b> | <x|<|eot|><|start|>assistant to=user<|message|>Hello<|eot|><|start|>user<|message|>Bye<|eot|><|start|>assistant";
+        for effort in [None, Some("medium"), Some("32")] {
+            assert_eq!(format_muse_chat(&req.messages, effort, None), expected);
+        }
+        for effort in ["low", "8"] {
+            assert_eq!(
+                format_muse_chat(&req.messages, Some(effort), None),
+                expected.replacen("Reasoning strength: 32.", "Reasoning strength: 8.", 1),
+            );
+        }
     }
 
     #[test]

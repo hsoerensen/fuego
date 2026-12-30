@@ -21,7 +21,7 @@ Live Quality Score (FIRE) and Speed Score comparisons against frontier cloud mod
 
 | Cluster | Recommended Setup | Notes |
 | --- | --- | --- |
-| **1 Spark** | `Muse-Glimmer-1.5-30B-NVFP4` + DFlash-2 (TP1) | Single-node desktop cluster, 36K verified context, lossless speculative decode |
+| **1 Spark** | `Muse-Glimmer-1.5-30B-NVFP4` + DFlash-2 (TP1) | Single-node desktop cluster, 36K verified context, exact greedy speculative decoding for a request running alone |
 | **2 Sparks** | `Muse-Glimmer-1.5-30B-NVFP4` + DFlash-2 (TP2, 200GbE RoCEv2) | Faster solo replies and higher shared throughput over dual-rail RDMA |
 | **4 Sparks** | `Muse-Glimmer-1.5-30B-NVFP4` + DFlash-2 (TP4, Switch 1-Hop) | Fastest overall Muse setup; `DeepSeek-V4.1-Flash` (FP8+MXFP4 + DSpark) also supported on 4 Sparks |
 | **8 Sparks** | Coming next | Single-switch `TP = 8` lane in development |
@@ -190,6 +190,13 @@ release attestation is not a verified 1214 run.
 
 ### HTTP API
 
+Both servers listen on `127.0.0.1:8080` by default. If you relied on the
+old network-wide default, pass `--http-bind 0.0.0.0:8080` explicitly on the
+HTTP-serving rank, and do so only on a trusted network: Fuego has no login or
+TLS. The startup line reports the actual loopback URL or the bound port and
+network scope without logging a non-loopback address. Run `fuego --help`,
+`fuego serve --help`, or `fuego serve-ds1214 --help` to see the available options.
+
 Both servers expose `/health`, `/v1/models`, `/tokenize`, `/v1/completions`, and `/v1/chat/completions`.
 DeepSeek’s `/health` includes `prefill_chunk_tokens`, the maximum number of prompt tokens processed per prefill chunk.
 DeepSeek’s `/health` and `/v1/models` report `engram: true` when Engram is loaded and `engram: false` when it is off.
@@ -198,6 +205,7 @@ The DeepSeek contract harness expects Engram by default; pass `--no-engram` to t
 - `POST /tokenize` takes `prompt` text and optional `add_special_tokens` (default `true`). On DeepSeek this prepends BOS. The response includes `tokens`, `count`, and `max_model_len`.
 - `POST /v1/completions` accepts text or a nonempty array of vocabulary token IDs as `prompt`. IDs are used exactly as supplied, with no automatic BOS. Empty text, empty arrays, and invalid numeric IDs (negative, fractional, or outside the vocabulary) return HTTP 400. Arrays with nonnumeric elements are rejected during JSON deserialization with HTTP 422.
 - On both generation endpoints, `cache_salt` must match for prefix reuse (omitted matches omitted). Set `ignore_eos: true` to generate `max_tokens` tokens, count them all in usage, and finish with `length`. Prompt logprob scoring still returns at most one generated token.
+- Muse uses the same prefill chunk budget for plain generation, speculative generation, and prompt scoring. `FUEGO_MUSE_PREFILL_CHUNK` defaults to 1024 tokens; the server caps it at 2048 and rounds it down to a multiple of eight after applying the 64-token minimum.
 - In chat, set `chat_template_kwargs.thinking` or `chat_template_kwargs.enable_thinking` to `false` to disable thinking. An explicit `reasoning_effort` wins. DeepSeek defaults to thinking off.
 - Muse accepts `reasoning_effort` strings `none` (`0`), `low` (`8`), `medium` (`32`, default when omitted), `high` (`256`), and `xhigh` (`512`), or a non-negative integer written as a string, such as `"64"`. Unknown names return HTTP 400. These follow the official Muse chat template and use less thinking than earlier builds (`low` 256 → 8, `medium` 512 → 32, `high` 1024 → 256, and the omitted effort defaults to 32 instead of 256).
 
@@ -247,7 +255,7 @@ The live contract suite checks `/health` and `/v1/models` capabilities, thinking
 - **Zero-NCCL dual-rail 200GbE RoCEv2 (`fuego-rdma`):**
   - Direct `libibverbs` UMA RDMA with dual-rail striping, Switch 1-Hop Direct collectives (`TP = 1, 2, 4`), and zero GPU idle spin on worker ranks
 - **Speculative decoding, scheduling, and OpenAI API (`fuego-spec` + `fuego`):**
-  - Lossless DFlash-2 (Muse) and DSpark (DeepSeek) block-diffusion speculative decoding (`EXACT_MATCH_AR=true`). For single-request greedy decoding, DSpark chooses the length of its linear draft by expected throughput and can extend it by copying a matching suffix.
+  - DFlash-2 (Muse) and DSpark (DeepSeek) block-diffusion speculative decoding match autoregressive greedy output for a request running alone. The Spark gate measures concurrent text equality without requiring it and checks answer quality. For single-request greedy decoding, DSpark chooses the length of its linear draft by expected throughput and can extend it by copying a matching suffix. `use_spec=false` accepts no drafts for that request; other requests in the batch keep their drafts.
   - Continuous multi-user batching, multi-turn prefix KV cache reuse, channel-isolated SSE streaming (`reasoning_content` + `completion_tokens_details.reasoning_tokens`), and native tool-call parsing
 
 ## Workspace Layout
