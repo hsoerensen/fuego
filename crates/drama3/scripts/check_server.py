@@ -4,7 +4,7 @@
   check_server.py --url http://127.0.0.1:8080 --revision COMMIT --scene scene.json --clips DIR --program DIR
 
 scene.json: {"characters": {"0": {"wav": NAME, "text": TRANSCRIPT}, ...}, "lines": [["0", TEXT], ...]}, at least two characters. The first
-12 lines are used.
+12 lines are used. The server has to need at least a second for the longest of them, about two seconds of sound.
 --revision is the commit under test, all 40 characters; a server of any other commit is an error before the first check.
 --program holds NN.json, the records `drama3` wrote for these lines alone, with seed 100 + NN and codes from `drama3-encode`; the
 server must make the same codes. two.json there is line 00 with the clips of the first two characters, in their order, as one voice.
@@ -148,14 +148,17 @@ def distance(x, y):
     return math.sqrt(sum((p - q) ** 2 for p, q in zip(x, y)) / max(1, sum(p * p for p in x)))
 
 
-def until_idle():
-    """Seconds until no line speaks or waits; endless after 20"""
-    t = time.time()
+LOOK = 0.05
+
+
+def until_idle(limit=20):
+    """Seconds until no line speaks or waits; endless after `limit`"""
+    t = time.monotonic()
     while (h := health())["speaking"] or h["waiting"]:
-        if time.time() - t > 20:
+        if time.monotonic() - t > limit:
             return math.inf
-        time.sleep(0.05)
-    return time.time() - t
+        time.sleep(LOOK)
+    return time.monotonic() - t
 
 
 def start_stream(i):
@@ -217,17 +220,35 @@ status, _, text, _ = speak(body(0, max_new_tokens=5))
 check("a cut line is an error", status == 422 and json.loads(text)["error"]["code"] == "cut", status)
 status, _, sound, whole = speak(body(0, max_new_tokens=5, stream=True, response_format="pcm"))
 check("a cut stream breaks off", (status, whole, len(sound)) == (200, False, 5 * 4096), (status, whole, len(sound)))
-# The same stream twice: how long its line goes on after the first frame, and how soon it ends when the client leaves there.
+
+
+def rest_of(r):
+    """The bytes that still come, and whether the body came to its end"""
+    try:
+        return len(r.read()), True
+    except http.client.IncompleteRead as e:
+        return len(e.partial), False
+
+
+# The same stream twice. Both times count from the first frame until /health is idle: the sound may come later than that. The client
+# that stays reads on meanwhile, or the server would wait for it. Each starts on an idle server, or an older line would be counted.
+idle = until_idle()
 c, r, stayed = start_stream(longest[0])
-t = time.time()
-r.read()
-goes_on = time.time() - t
+with cf.ThreadPoolExecutor(1) as pool:
+    rest = pool.submit(rest_of, r)
+    goes_on = until_idle(300)
+    whole = rest.result() == (len(pcm(alone[longest[0]][2])) - 4096, True)
 c.close()
+idle_again = until_idle()
 c, r, left = start_stream(longest[0])
 r.close(); c.close()
-ended = until_idle()
-check("a client that leaves ends its line early", stayed and left and ended < goes_on / 2,
-      f"{ended:.2f} s; with a client that stays the line goes on for {goes_on:.2f} s" if stayed and left else "refused")
+ended = until_idle(300)
+# A look at /health can come late by about one LOOK, so a line of a few looks shows nothing.
+wrong = [what for what, so in (("refused", not (stayed and left)), ("the server was not idle before", math.inf in (idle, idle_again)),
+                               ("the client that stays did not get the whole sound", stayed and not whole),
+                               ("the server did not become idle", math.inf in (goes_on, ended)), ("the line is too short to tell", goes_on < 20 * LOOK)) if so]
+check("a client that leaves ends its line early", not wrong and ended < goes_on / 2,
+      "; ".join([f"{ended:.2f} s; with a client that stays the line goes on for {goes_on:.2f} s", *wrong]))
 people = [{"name": str(k), "references": [reference(k)]} for k in scene["characters"]]
 lines = [{"character": str(who), "input": text, "seed": 100 + i} for i, (who, text) in enumerate(scene["lines"][:n])]
 
