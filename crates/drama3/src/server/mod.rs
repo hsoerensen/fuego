@@ -696,17 +696,22 @@ fn not_bound(bind: &str, e: &std::io::Error) -> String {
     format!("--bind, port {port} (address not logged): {e}")
 }
 
+/// Puts the option before an error in what it names.
+fn of(option: &str) -> impl Fn(String) -> String + '_ {
+    move |e| format!("{option}: {e}")
+}
+
 pub fn serve(options: Options) -> Result<(), String> {
     let Options { model_dir, codec_dir, bind, slots, beside_streams, queue, max_seq, voice_minutes, bf16_encoder, joined } = options;
     // First, so that a missing part of the mode ends the start at once. Nothing falls back to the exact mode.
-    let mode = ClipMode::open(bf16_encoder.as_deref().map(std::path::Path::new))?;
+    let mode = ClipMode::open(bf16_encoder.as_deref().map(std::path::Path::new)).map_err(of("--bf16-encoder"))?;
     let clip_codes = (!mode.is_exact()).then(|| mode.name());
     let prompt_products = joined.then_some(JoinedPrompts::NAME);
     // The model takes long to load, and the codec comes after it.
-    codec::is_in(&codec_dir)?;
-    let tokenizer = load_tokenizer(&model_dir)?;
+    codec::is_in(&codec_dir).map_err(of("--codec-dir"))?;
+    let tokenizer = load_tokenizer(&model_dir).map_err(of("--model-dir"))?;
     let cx = Context {
-        semantic_begin: Drama3Config::load(&model_dir)?.semantic_begin, max_seq,
+        semantic_begin: Drama3Config::load(&model_dir).map_err(of("--model-dir"))?.semantic_begin, max_seq,
         encode: Box::new(move |s| Ok(tokenizer.encode(s, true).map_err(|e| format!("tokenize: {e}"))?.get_ids().to_vec())),
         samples: Box::new({ let mode = mode.clone(); move |clip| mode.samples(clip) }),
         frames: Box::new({ let mode = mode.clone(); move |clip| mode.frames(clip) }), clip_codes, prompt_products,

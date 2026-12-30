@@ -327,13 +327,13 @@ class CheckServer(unittest.TestCase):
     def test_every_deletion_has_to_succeed(self):
         status, failed, last = self.run_script("deletions fail")
         self.assertEqual((status, len(failed)), (1, 2), (failed, last))
-        self.assertTrue(all("deleted" in f for f in failed), failed)
+        self.assertTrue(all("deletion" in f for f in failed), failed)
 
     def test_a_client_that_leaves_must_have_been_served(self):
-        self.assert_fails("the client that leaves is refused", "a client that leaves")
+        self.assert_fails("the client that leaves is refused", "a client that leaves ends its line early")
 
     def test_a_line_must_not_speak_on_when_its_client_leaves(self):
-        self.assert_fails("a line speaks on when its client leaves", "a client that leaves")
+        self.assert_fails("a line speaks on when its client leaves", "a client that leaves ends its line early")
 
     def test_accepted_answers_have_to_come_to_their_end(self):
         self.assert_fails("accepted answers break off", "more requests than places")

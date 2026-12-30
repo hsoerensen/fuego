@@ -19,6 +19,7 @@ sound instead: byte for byte for whole lines, up to rounding for streamed ones. 
 - the codes of streamed lines, and of whole ones that speak together outside a scene: `drama3-batch-check` compares the codes of
   lines alone and together
 - the prompt rows and the settings that the server used: with --program, equal codes stand for them
+- whether the place of a client that left is free again: the tests in src/server/tests.rs show that
 - whether a voice was read or was saved, and so whether a deletion removed it: the tests in src/server/tests.rs count that with a
   stand-in for the engine
 - which take a redo heard: its answer does not name it, so this script sees only that the line changed
@@ -225,7 +226,7 @@ c.close()
 c, r, left = start_stream(longest[0])
 r.close(); c.close()
 ended = until_idle()
-check("a client that leaves frees its slot, and its line does not speak to the end", stayed and left and ended < goes_on / 2,
+check("a client that leaves ends its line early", stayed and left and ended < goes_on / 2,
       f"{ended:.2f} s; with a client that stays the line goes on for {goes_on:.2f} s" if stayed and left else "refused")
 people = [{"name": str(k), "references": [reference(k)]} for k in scene["characters"]]
 lines = [{"character": str(who), "input": text, "seed": 100 + i} for i, (who, text) in enumerate(scene["lines"][:n])]
@@ -257,7 +258,7 @@ def forget(references):
 
 deleted = forget(body(0)["references"])
 again = speak(body(0))
-check("after its voice was deleted, a line sounds the same", (deleted, again[0]) == (200, 200) and again[2] == alone[0][2], deleted)
+check("after a deletion of its voice was answered with 200, a line sounds the same", (deleted, again[0]) == (200, 200) and again[2] == alone[0][2], deleted)
 for streams_beside in (0, 2):
     # Lines that share a voice which has to be read start together.
     deleted = [forget(one["references"]) for one in people]
@@ -266,7 +267,7 @@ for streams_beside in (0, 2):
     if beside:
         deleted += [forget(one["references"]) for one in people]
     (status, got), most = most_at_once(lambda: speak_scene(**{"return": "lines"}), "speaking", "waiting")
-    check(f"before a scene beside {streams_beside} streams every voice was deleted", all(s == 200 for s in deleted), deleted)
+    check(f"before a scene beside {streams_beside} streams every deletion was answered with 200", all(s == 200 for s in deleted), deleted)
     if beside:
         # All of them in the server at one moment: no stream had ended when the last line of the scene came. No earlier line
         # can be among them: the engine takes the deletions above, and by then it no longer counts what it has finished.

@@ -1522,7 +1522,7 @@ fn a_known_option_with_an_equals_sign_is_not_called_unknown() {
 fn a_wrong_codec_directory_ends_the_start_before_the_model_is_read() {
     let args = ["--model-dir", "/nowhere/model", "--codec-dir", "/nowhere/codec"].map(String::from);
     let error = super::serve(Options::read(&args).unwrap()).unwrap_err();
-    assert!(error.starts_with("/nowhere/codec/model.safetensors: ") && error.contains("drama3_codec_to_safetensors.py"), "{error}");
+    assert!(error.starts_with("--codec-dir: /nowhere/codec/model.safetensors: ") && error.contains("drama3_codec_to_safetensors.py"), "{error}");
 }
 
 #[test]
@@ -1649,7 +1649,7 @@ fn a_voice_has_another_name_in_another_mode_and_the_exact_name_stays() {
 fn a_missing_part_of_the_mode_ends_the_start() {
     let args = ["--model-dir", "m", "--codec-dir", "c", "--bf16-encoder", "/nowhere"].map(String::from);
     let e = Options::read(&args).and_then(serve).unwrap_err();
-    assert!(e.contains("/nowhere/filters") && e.contains("drama3_bf16_filters.py"), "{e}");
+    assert!(e.starts_with("--bf16-encoder: /nowhere/filters") && e.contains("drama3_bf16_filters.py"), "{e}");
 }
 
 #[test]
