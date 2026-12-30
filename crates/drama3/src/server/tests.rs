@@ -738,6 +738,140 @@ fn a_client_that_leaves_frees_its_slot() {
     assert_eq!(post(&h, line("Hello.", 30)).spoken(5).0, 30);
 }
 
+/// Waits until no line speaks or waits, and gives `left` of the same answer.
+fn left_when_idle(h: &Host) -> u64 {
+    let left = std::cell::Cell::new(0);
+    until("no line speaks or waits", || {
+        let now = health(h).json();
+        left.set(now["left"].as_u64().unwrap());
+        now["speaking"] == 0 && now["waiting"] == 0
+    });
+    left.get()
+}
+
+#[test]
+fn a_line_whose_client_leaves_while_it_speaks_is_counted_once() {
+    let h = host_with(1, 2);
+    let mut long = open(h.at, "application/json", streamed("A long one", 20).to_string().as_bytes());
+    long.read_exact(&mut [0; 200]).unwrap();
+    let waits = open(h.at, "application/json", line("A long one", 20).to_string().as_bytes());
+    until("one speaks and one waits", || counts(&h) == (1, 1));
+    drop(waits);
+    until("the waiting one is gone", || counts(&h) == (1, 0));
+    assert_eq!(health(&h).json()["left"], 0, "it never spoke");
+    drop(long);
+    assert_eq!(left_when_idle(&h), 1);
+    let whole = open(h.at, "application/json", line("A long one", 20).to_string().as_bytes());
+    until("it speaks", || counts(&h) == (1, 0));
+    drop(whole);
+    assert_eq!(left_when_idle(&h), 2);
+    assert_eq!(post(&h, line("Hello.", 20)).status, 200);
+    assert_eq!(left_when_idle(&h), 2, "each one once");
+    until("nothing is left to do", || health(&h).json()["seconds_in_step"].is_null());
+}
+
+#[test]
+fn a_line_whose_client_leaves_while_its_voice_is_read_ahead_is_not_counted_as_left() {
+    let h = host_timed(12, 12, HELD);
+    assert_eq!(post(&h, line("Hello.", 20)).status, 200);
+    // As many streams as may speak. While the clock stands, they have time to spare.
+    let mut streams: Vec<_> = (0..BESIDE_STREAMS).map(|_| open(h.at, "application/json", streamed("A long one", 20).to_string().as_bytes())).collect();
+    streams.iter_mut().for_each(|s| s.read_exact(&mut [0; 200]).unwrap());
+    h.hold_voices(true);
+    let before = h.seen.lock().unwrap().voices;
+    let waits = open(h.at, "application/json", line("Hello.", 30).to_string().as_bytes());
+    until("its voice is being read", || h.seen.lock().unwrap().voices > before);
+    drop(waits);
+    until("it is gone", || counts(&h) == (BESIDE_STREAMS as u64, 0));
+    assert_eq!(health(&h).json()["left"], 0, "it never spoke");
+    drop(streams);
+    assert_eq!(left_when_idle(&h), BESIDE_STREAMS as u64);
+}
+
+#[test]
+fn every_line_of_a_scene_that_speaks_when_its_request_ends_is_counted() {
+    let h = host_timed(2, 4, HELD);
+    let scene = |lines: &[&str]| with(a_scene(), json!({"lines": lines.iter().map(|l| json!({"character": "Oda", "input": l})).collect::<Vec<_>>()}));
+    let left = open_at(h.at, "/v1/experimental/drama3/scenes", "application/json", scene(&["A long one"; 3]).to_string().as_bytes());
+    until("two speak and one waits", || counts(&h) == (2, 1));
+    // The lines of a scene are given up one after another. No step ends meanwhile, or the third could get a place.
+    h.let_steps(0);
+    h.until_the_engine_stands();
+    drop(left);
+    h.has_seen_all();
+    h.let_all_steps();
+    assert_eq!(left_when_idle(&h), 2, "the third never spoke");
+    // The first error ends the other lines, and the client has its answer.
+    assert_eq!(post_scene(&h, &scene(&["A long one", "fault"])).status, 500);
+    assert_eq!(left_when_idle(&h), 3, "the one that failed ended by itself");
+}
+
+#[test]
+fn a_line_that_ends_by_itself_is_not_counted_as_left() {
+    let h = host();
+    for text in ["Hello.", "fault", "bad-code", "mute", "no-start", "wrong", "deaf", "deaf long"] {
+        for body in [line(text, 20), streamed(text, 20)] {
+            if text != "deaf long" || body.get("stream").is_some() {
+                post(&h, body);
+                assert_eq!(left_when_idle(&h), 0, "{text}");
+            }
+        }
+    }
+    for body in [line("A long one", 20), streamed("A long one", 20)] {
+        let cut = post(&h, with(body, json!({"max_new_tokens": 9})));
+        assert!(cut.status == 422 || !cut.whole);
+        assert_eq!(left_when_idle(&h), 0, "cut");
+    }
+}
+
+#[test]
+fn a_line_whose_sound_cannot_be_made_is_not_counted_as_left() {
+    let h = host_timed(4, 4, Times { waits: Waits { first_sound: Duration::ZERO, ..worker::WAITS }, ..USUAL });
+    assert_eq!(post(&h, line("Hello.", 20)).status, 200);
+    // With a saved voice: three steps for the prompt and one frame. While the engine makes the next one, the sound of the
+    // first fails, and the request ends with that error.
+    h.seen.lock().unwrap().hold_streams = true;
+    h.let_steps(4);
+    let fails = open(h.at, "application/json", streamed("deaf long", 20).to_string().as_bytes());
+    h.until_the_engine_stands();
+    h.seen.lock().unwrap().hold_streams = false;
+    assert_eq!(read(fails).status, 500);
+    assert_eq!(counts(&h), (1, 0));
+    h.let_all_steps();
+    assert_eq!(left_when_idle(&h), 0, "its client did not leave");
+}
+
+#[test]
+fn a_line_whose_client_leaves_after_its_last_code_is_not_counted_as_left() {
+    let h = host_timed(4, 4, HELD);
+    assert_eq!(post(&h, line("Hello.", 20)).status, 200);
+    // With a saved voice: three steps for the prompt, five frames, and then the end marker or, at a limit, nothing more.
+    for (steps_before, body) in [(8, line("Hello.", 20)), (7, with(line("A long one", 20), json!({"max_new_tokens": 5})))] {
+        h.let_steps(steps_before);
+        let leaves = open(h.at, "application/json", body.to_string().as_bytes());
+        h.until_the_engine_stands();
+        assert_eq!(counts(&h), (1, 0));
+        // It leaves while the engine makes the step that ends the line.
+        drop(leaves);
+        h.has_seen_all();
+        h.let_all_steps();
+        assert_eq!(left_when_idle(&h), 0, "its codes had come to their end");
+    }
+    // The codes are there, and the sound is still to come.
+    for body in [line("Hello.", 20), streamed("Hello.", 20)] {
+        let hold = |hold| { let mut seen = h.seen.lock().unwrap(); (seen.hold_whole, seen.hold_streams) = (hold, hold); };
+        hold(true);
+        let before = starts(&h).len();
+        let leaves = open(h.at, "application/json", body.to_string().as_bytes());
+        until("only its sound is missing", || starts(&h).len() == before + 1 && counts(&h) == (0, 0));
+        drop(leaves);
+        h.has_seen_all();
+        hold(false);
+        until("nobody makes sound", || health(&h).json()["seconds_in_step"].is_null());
+        assert_eq!(left_when_idle(&h), 0, "only sound was missing");
+    }
+}
+
 /// Review focus 4.
 #[test]
 fn lines_at_once_keep_their_voice_and_words() {

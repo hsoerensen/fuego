@@ -21,11 +21,19 @@ SCENE = {
 ONE_STREAM = "streams speak one at a time, and other lines count a little longer than they speak"
 
 SPEAKS_ON = "a line speaks on when its client leaves"
-# The line has left the counts of /health, and its last piece of sound comes this many seconds later: longer than the line speaks.
-LATE = 8
+# The line is over before the first look at /health.
+SPEAKS_ON_SHORT = f"{SPEAKS_ON}, and is over at once"
+# The answer to a look at /health while the line speaks comes when the line is over.
+LATE_HEALTH = "answers of /health come late"
+SPEAKS_ON_LATE_HEALTH = f"{SPEAKS_ON}, and {LATE_HEALTH}"
+# The line has left the counts of /health, and its last piece of sound comes this many seconds later.
+LATE = 1
 LATE_SOUND = "the last sound of the client that stays comes late"
-SPEAKS_ON_LATE = f"{SPEAKS_ON}, and {LATE_SOUND}"
-SHORT = f"{SPEAKS_ON}, and the line is over at once"
+SPEAKS_ON_LATE_SOUND = f"{SPEAKS_ON}, and {LATE_SOUND}"
+SPEAK_ON = (SPEAKS_ON, SPEAKS_ON_SHORT, SPEAKS_ON_LATE_HEALTH, SPEAKS_ON_LATE_SOUND)
+NOT_COUNTED, COUNTED_TWICE, COUNTED_LATE = "a line that left is not counted", "a line that left counts twice", "a line that left counts only after the server was idle"
+STAYS_COUNTED = "a line whose client stays counts as left"
+NO_FIELD, NO_NUMBER = "/health has no `left`", "`left` in /health is no number"
 STAYS_CUT = "the sound of the client that stays breaks off"
 LATE_LOOK = "the look at /health that shows the scene beside the streams is answered after the scene"
 
@@ -55,17 +63,18 @@ class StandIn(http.server.ThreadingHTTPServer):
     def __init__(self, fault):
         super().__init__(("127.0.0.1", 0), Answer)
         self.fault, self.lock, self.one = fault, threading.Lock(), threading.Lock()
-        self.speaking = self.waiting = self.deleted = 0
+        self.speaking = self.waiting = self.left = self.deleted = 0
         self.was_cut, self.after_cut, self.streamed = False, 0, False
-        self.lines_shown, self.streams_shown, self.scene_shown, self.scene_answered, self.refused = (threading.Event() for _ in range(5))
+        self.lines_shown, self.streams_shown, self.scene_shown, self.scene_answered, self.refused, self.line_over, self.speaking_seen, self.idle_shown = (threading.Event() for _ in range(8))
 
     def handle_error(self, *_):
         pass  # clients that leave are part of the check
 
-    def count(self, speaking=0, waiting=0):
+    def count(self, speaking=0, waiting=0, left=0):
         with self.lock:
             self.speaking += speaking
             self.waiting += waiting
+            self.left += left
 
 
 class Answer(http.server.BaseHTTPRequestHandler):
@@ -87,13 +96,23 @@ class Answer(http.server.BaseHTTPRequestHandler):
         s = self.server
         with s.lock:
             shown = {s.lines_shown: s.speaking > 1, s.streams_shown: s.speaking > 1 and s.streamed, s.scene_shown: s.speaking > 1 and s.waiting > 1}
-            answer = {"status": "ok", "engine": {"commit": COMMIT}, "speaking": s.speaking, "waiting": s.waiting}
+            answer = {"status": "ok", "engine": {"commit": COMMIT}, "speaking": s.speaking, "waiting": s.waiting, "left": s.left}
+            leaving = s.after_cut == 2 and not s.deleted
+        if s.fault == NO_FIELD:
+            del answer["left"]
+        elif s.fault == NO_NUMBER:
+            answer["left"] = str(answer["left"])
+        if leaving and answer["speaking"] and s.fault in (LATE_HEALTH, SPEAKS_ON_LATE_HEALTH):
+            s.speaking_seen.set()
+            s.line_over.wait(LIMIT)
         late = s.fault == LATE_LOOK and shown[s.scene_shown] and not s.scene_shown.is_set()
         if not late:
             self.send(200, answer)
         for event, is_shown in shown.items():
             if is_shown:
                 event.set()
+        if leaving and not answer["speaking"]:
+            s.idle_shown.set()
         if late:
             s.scene_answered.wait(LIMIT)
             time.sleep(0.5)  # the script has the answer of the scene long before this one
@@ -114,14 +133,14 @@ class Answer(http.server.BaseHTTPRequestHandler):
         failed = s.fault == "deletions fail" and s.deleted > 1
         self.send(500 if failed else 200, {})
 
-    def over(self, later=0):
+    def over(self, later=0, left=0):
         """The line speaks no longer. This comes before the client can see so, or a check could still find it speaking."""
         if self.speaks:
             self.speaks = False
             if later:
                 threading.Timer(later, self.server.count, kwargs={"speaking": -1}).start()
             else:
-                self.server.count(speaking=-1)
+                self.server.count(speaking=-1, left=left)
 
     def line(self, sent):
         s, stream = self.server, sent.get("stream", False)
@@ -130,7 +149,7 @@ class Answer(http.server.BaseHTTPRequestHandler):
         s.after_cut += measured
         # The same stream comes twice, and its client stays the first time.
         leaves = stream and not s.deleted and s.after_cut == 2
-        self.stays = measured and s.after_cut == 1
+        self.stays, self.leaves = measured and s.after_cut == 1, leaves
         s.streamed |= stream
         s.was_cut |= stream and "max_new_tokens" in sent
         with s.lock:
@@ -154,9 +173,8 @@ class Answer(http.server.BaseHTTPRequestHandler):
                 ends_early = beside_scene and s.fault == "streams end before the scene"
                 if ends_early:
                     self.over()  # the check goes on after the first piece, and does not wait for the end
-                # How long a line goes on is measured with two of them, so these take four seconds.
                 shown = None if ends_early else s.scene_shown if beside_scene else s.streams_shown if together else None
-                self.stream(sound, most, 0 if ends_early or (measured and s.fault == SHORT) else 0.17 if measured else 0.025, shown)
+                self.stream(sound, most, 0 if ends_early or (leaves and s.fault == SPEAKS_ON_SHORT) else 0.025, shown)
             elif most < len(sound):
                 self.over()
                 self.send(422, {"error": {"code": "cut"}})
@@ -178,26 +196,49 @@ class Answer(http.server.BaseHTTPRequestHandler):
         self.send_header("Transfer-Encoding", "chunked")
         self.end_headers()
         self.close_connection = True
-        gone = False
+        fault, gone = self.server.fault, False
         for t, frame in enumerate(sound[:most]):
             if t == 1 and shown:
                 shown.wait(LIMIT)
+            if t == 1 and self.leaves:
+                self.until_the_client_left()
+                if fault not in SPEAK_ON:
+                    return self.drop()
+                gone = True
             time.sleep(pause if t else 0)
             if self.stays and t == most - 1:
-                if self.server.fault in (LATE_SOUND, SPEAKS_ON_LATE):
+                if fault in (LATE_SOUND, SPEAKS_ON_LATE_SOUND):
                     self.over()
                     time.sleep(LATE)
-                elif self.server.fault == STAYS_CUT:
+                elif fault == STAYS_CUT:
                     return
             try:
                 gone or self.wfile.write(b"%x\r\n%s\r\n" % (len(frame), frame))
             except OSError:
-                gone = True
-                if self.server.fault not in (SPEAKS_ON, SPEAKS_ON_LATE, SHORT):
-                    return
-        self.over()
+                return self.over(left=1)
+        self.over(left=int(self.stays and fault == STAYS_COUNTED))
+        if self.leaves:
+            self.server.line_over.set()
         if most == len(sound) and not gone:
             self.wfile.write(b"0\r\n\r\n")
+
+    def until_the_client_left(self):
+        self.connection.settimeout(LIMIT)
+        try:
+            self.connection.recv(1)  # it sends nothing more, so this ends when it closes the connection
+        except OSError:
+            pass
+        if self.server.fault in (LATE_HEALTH, SPEAKS_ON_LATE_HEALTH):
+            self.server.speaking_seen.wait(LIMIT)
+
+    def drop(self):
+        """The line of a client that left ends early."""
+        s = self.server
+        self.over(left={NOT_COUNTED: 0, COUNTED_LATE: 0, COUNTED_TWICE: 2}.get(s.fault, 1))
+        s.line_over.set()
+        if s.fault == COUNTED_LATE:
+            s.idle_shown.wait(LIMIT)
+            s.count(left=1)
 
     def scene(self, sent):
         voices = {c["name"]: c["references"] for c in sent["characters"]}
@@ -220,10 +261,6 @@ class Answer(http.server.BaseHTTPRequestHandler):
                 self.server.scene_answered.set()
             return
         self.send(200, wav(bytes(44100 * sent["pause_ms"] // 1000 * 2).join(b"".join(sound) for _, _, sound in made)), "audio/wav")
-
-
-# The end of the check of a client that leaves when nothing but its times is wrong
-ONLY_THE_TIMES = r"goes on for [\d.]+ s$"
 
 
 class CheckServer(unittest.TestCase):
@@ -265,7 +302,6 @@ class CheckServer(unittest.TestCase):
         status, failed, last = self.run_script(fault)
         self.assertEqual((status, len(failed), last.split()[0]), (1, 1, "FAILED"), (failed, last))
         self.assertIn(check, failed[0])
-        return failed[0]
 
     def assert_incomplete(self, left_out, **options):
         status, failed, last = self.run_script(**options)
@@ -348,24 +384,43 @@ class CheckServer(unittest.TestCase):
         self.assertEqual((status, len(failed)), (1, 2), (failed, last))
         self.assertTrue(all("deletion" in f for f in failed), failed)
 
+    def assert_leaving_fails(self, fault, reason):
+        """For this reason and no other"""
+        with self.subTest(fault=fault):
+            status, failed, last = self.run_script(fault)
+            self.assertEqual((status, last.split()[0]), (1, "FAILED"), (failed, last))
+            self.assertEqual(len(failed), 1, failed)
+            self.assertRegex(failed[0], f"^a client that leaves ends its line early  {reason}$")
+
     def test_a_client_that_leaves_must_have_been_served(self):
-        self.assert_fails("the client that leaves is refused", "s; refused")
+        self.assert_leaving_fails("the client that leaves is refused", "refused; `left` went from 0 to 0 with a client that leaves, not up by one")
 
     def test_a_line_must_not_speak_on_when_its_client_leaves(self):
-        self.assertRegex(self.assert_fails(SPEAKS_ON, "a client that leaves ends its line early"), ONLY_THE_TIMES)
+        self.assert_leaving_fails(SPEAKS_ON, "`left` went from 0 to 0 with a client that leaves, not up by one")
 
-    def test_late_sound_does_not_hide_a_line_that_speaks_on(self):
-        self.assertRegex(self.assert_fails(SPEAKS_ON_LATE, "a client that leaves ends its line early"), ONLY_THE_TIMES)
+    def test_early_or_late_answers_do_not_hide_a_line_that_speaks_on(self):
+        for fault in (SPEAKS_ON_SHORT, SPEAKS_ON_LATE_HEALTH, SPEAKS_ON_LATE_SOUND):
+            self.assert_leaving_fails(fault, "`left` went from 0 to 0 with a client that leaves, not up by one")
 
-    def test_a_right_server_may_send_its_last_sound_late(self):
-        status, failed, last = self.run_script(LATE_SOUND)
-        self.assertEqual((status, failed, last.split("  ")[0]), (0, [], "ALL PASS"), last)
+    def test_a_right_server_may_answer_late(self):
+        for fault in (LATE_HEALTH, LATE_SOUND):
+            with self.subTest(fault=fault):
+                status, failed, last = self.run_script(fault)
+                self.assertEqual((status, failed, last.split("  ")[0]), (0, [], "ALL PASS"), last)
 
-    def test_a_line_that_is_over_at_once_shows_nothing(self):
-        self.assert_fails(SHORT, "too short to tell")
+    def test_a_line_that_left_counts_once_and_before_the_server_is_idle(self):
+        for fault, after in ((NOT_COUNTED, 0), (COUNTED_LATE, 0), (COUNTED_TWICE, 2)):
+            self.assert_leaving_fails(fault, f"`left` went from 0 to {after} with a client that leaves, not up by one")
+
+    def test_a_line_whose_client_stays_does_not_count_as_left(self):
+        self.assert_leaving_fails(STAYS_COUNTED, "`left` went from 0 to 1 with a client that stays")
+
+    def test_a_server_without_the_number_is_a_failure_with_a_reason(self):
+        for fault in (NO_FIELD, NO_NUMBER):
+            self.assert_leaving_fails(fault, "/health has no number `left`")
 
     def test_the_client_that_stays_has_to_get_the_whole_sound(self):
-        self.assert_fails(STAYS_CUT, "did not get the whole sound")
+        self.assert_leaving_fails(STAYS_CUT, "the client that stays did not get the whole sound")
 
     def test_accepted_answers_have_to_come_to_their_end(self):
         self.assert_fails("accepted answers break off", "more requests than places")

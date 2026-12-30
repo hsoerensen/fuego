@@ -388,13 +388,13 @@ async fn health(State(server): State<Server>) -> Response {
     if server.load.stopped.load(Ordering::Relaxed) {
         return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"status": "failed", "message": "the engine has stopped; start the server again"}))).into_response();
     }
-    let (speaking, waiting) = server.load.lines();
+    let lines = server.load.lines();
     // A step takes well under a second. An engine that hangs shows here.
     let step = server.load.since_around().map(|t| t.as_secs_f64());
     Json(json!({
         "status": "ok", "model": "drama-3", "engine": fuego_drama3::record::engine_with(server.cx.prompt_products), "sample_rate": SAMPLE_RATE,
-        "slots": server.slots, "slots_while_streaming": server.beside_streams, "speaking": speaking, "waiting": waiting, "seconds_in_step": step,
-        "clip_codes": server.cx.clip_codes.unwrap_or(ClipMode::Exact.name()),
+        "slots": server.slots, "slots_while_streaming": server.beside_streams, "speaking": lines.speaking, "waiting": lines.waiting, "left": lines.left,
+        "seconds_in_step": step, "clip_codes": server.cx.clip_codes.unwrap_or(ClipMode::Exact.name()),
     })).into_response()
 }
 

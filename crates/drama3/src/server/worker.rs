@@ -132,8 +132,7 @@ pub struct Times {
 pub struct Load {
     /// The engine's thread has ended.
     pub stopped: AtomicBool,
-    /// The lines that speak and those that wait, in the upper and the lower half: a line that goes from one to the other
-    /// is never seen in both, or in none.
+    /// `Lines` as one number, so that a line that goes from one count to another is never seen in both, or in none.
     lines: AtomicU64,
     /// When the engine's thread last came around, in milliseconds after `born`.
     around: AtomicU64,
@@ -142,6 +141,15 @@ pub struct Load {
     /// The same for the thread that reads clips.
     clips: AtomicU64,
     born: Instant,
+}
+
+/// The lines of the server at one moment.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Lines {
+    pub speaking: usize,
+    pub waiting: usize,
+    /// All that were dropped while they spoke, before their last code, because nobody waited for them any more.
+    pub left: u32,
 }
 
 const IDLE: u64 = u64::MAX;
@@ -165,15 +173,15 @@ impl Default for Load {
 }
 
 impl Load {
-    fn now(&self, speaking: usize, waiting: usize) {
-        self.lines.store((speaking as u64) << 32 | waiting as u64, Ordering::Relaxed);
+    fn now(&self, speaking: usize, waiting: usize, left: u32) {
+        // At most 12 lines speak and 1036 wait.
+        self.lines.store((left as u64) << 32 | (speaking as u64) << 16 | waiting as u64, Ordering::Relaxed);
         self.around.store(self.born.elapsed().as_millis() as u64, Ordering::Relaxed);
     }
 
-    /// How many lines speak and how many wait, both at the same moment.
-    pub fn lines(&self) -> (usize, usize) {
-        let both = self.lines.load(Ordering::Relaxed);
-        ((both >> 32) as usize, both as u32 as usize)
+    pub fn lines(&self) -> Lines {
+        let all = self.lines.load(Ordering::Relaxed);
+        Lines { speaking: (all >> 16) as u16 as usize, waiting: all as u16 as usize, left: (all >> 32) as u32 }
     }
 
     fn busy<'a>(&'a self, since: &'a AtomicU64) -> Busy<'a> {
@@ -193,7 +201,8 @@ impl Load {
     /// if there is nothing to do.
     pub fn since_around(&self) -> Option<Duration> {
         let since = |at: &AtomicU64| self.born.elapsed().saturating_sub(Duration::from_millis(at.load(Ordering::Relaxed)));
-        let engine = (self.lines() != (0, 0)).then(|| since(&self.around));
+        let lines = self.lines();
+        let engine = (lines.speaking + lines.waiting > 0).then(|| since(&self.around));
         let beside = |at: &AtomicU64| (at.load(Ordering::Relaxed) != IDLE).then(|| since(at));
         engine.max(beside(&self.sounding)).max(beside(&self.clips))
     }
@@ -400,11 +409,11 @@ fn speak<E: Engine>(
     let mut speaking: Vec<Speaking<E>> = Vec::new();
     let mut voices = Voices(VecDeque::new());
     let mut reader = ClipReader { queue, took: Duration::from_millis(100), samples: 4 * SAMPLE_RATE as usize };
-    let mut lines = 0;
+    let (mut lines, mut left) = (0, 0u32);
     let mut idle = true;
     let mut gather = Gather::new(waits.gather);
     loop {
-        load.now(speaking.len(), waiting.len());
+        load.now(speaking.len(), waiting.len(), left);
         let expires = voices.expire(keep);
         if idle {
             let look = gather.is_waiting().then_some(LOOK);
@@ -422,16 +431,18 @@ fn speak<E: Engine>(
         asks.try_iter().for_each(|ask| take(ask, &mut waiting, &mut speaking, &mut voices, &mut reader, &mut lines));
         drop_left(&mut engine, queue, &mut waiting);
         speaking.retain(|s| {
-            let left = s.to.is_over();
-            if left {
+            let over = s.to.is_over();
+            if over {
+                // A line that has its last code is not here any more: it went in the same round, through `finish`.
+                left = left.wrapping_add(s.to.has_left().into());
                 engine.drop_line(s.id);
                 // If that thread has ended, the next work for it says so.
                 let _ = work.send(Work::End { line: s.line, to: s.to.clone(), how: Ending::Left });
             }
-            !left
+            !over
         });
         // If the engine hangs in what follows, `/health` shows for how long.
-        load.now(speaking.len(), waiting.len());
+        load.now(speaking.len(), waiting.len(), left);
         let started = start(&mut engine, cx, &mut waiting, &mut speaking, &mut voices, &mut reader, &mut gather, beside_streams, waits.overtaken);
         let nothing_to_step = speaking.is_empty() && waiting.iter().all(|w| w.reading.is_none());
         // Then only a new request or the codes of a clip can change anything.
@@ -451,7 +462,7 @@ fn speak<E: Engine>(
             }
             Ok(())
         });
-        load.now(speaking.len(), waiting.len());
+        load.now(speaking.len(), waiting.len(), left);
         if let Err(e) = stepped {
             for s in speaking {
                 // After the sound that it has.
@@ -764,20 +775,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_line_that_begins_to_speak_is_never_counted_twice_or_not_at_all() {
+    fn a_line_that_goes_from_one_number_to_another_is_never_seen_in_both_or_in_none() {
         let (load, over) = (Load::default(), AtomicBool::new(false));
-        // Two of twelve waiting lines begin to speak, and the last one does.
-        let written = [(0, 12), (2, 10), (0, 1), (1, 0)];
-        load.now(0, 12);
+        // Two of twelve waiting lines begin to speak, the last one does, and its client leaves.
+        let written = [(0, 12, 0), (2, 10, 0), (0, 1, 0), (1, 0, 0), (0, 0, 1)].map(|(speaking, waiting, left)| Lines { speaking, waiting, left });
+        load.now(0, 12, 0);
         let seen = std::thread::scope(|s| {
             s.spawn(|| while !over.load(Ordering::Relaxed) {
-                written.iter().for_each(|&(speaking, waiting)| load.now(speaking, waiting));
+                written.iter().for_each(|l| load.now(l.speaking, l.waiting, l.left));
             });
-            let wrong = (0..2_000_000).map(|_| load.lines()).find(|pair| !written.contains(pair));
+            let wrong = (0..2_000_000).map(|_| load.lines()).find(|lines| !written.contains(lines));
             over.store(true, Ordering::Relaxed);
             wrong
         });
-        assert_eq!(seen, None, "nobody wrote this pair");
+        assert_eq!(seen, None, "nobody wrote these numbers");
     }
 
     #[test]

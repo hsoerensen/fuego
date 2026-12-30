@@ -4,7 +4,7 @@
   check_server.py --url http://127.0.0.1:8080 --revision COMMIT --scene scene.json --clips DIR --program DIR
 
 scene.json: {"characters": {"0": {"wav": NAME, "text": TRANSCRIPT}, ...}, "lines": [["0", TEXT], ...]}, at least two characters. The first
-12 lines are used. The server has to need at least a second for the longest of them, about two seconds of sound.
+12 lines are used. The longest of them still has to speak when the server sees that its client left after the first piece.
 --revision is the commit under test, all 40 characters; a server of any other commit is an error before the first check.
 --program holds NN.json, the records `drama3` wrote for these lines alone, with seed 100 + NN and codes from `drama3-encode`; the
 server must make the same codes. two.json there is line 00 with the clips of the first two characters, in their order, as one voice.
@@ -148,17 +148,19 @@ def distance(x, y):
     return math.sqrt(sum((p - q) ** 2 for p, q in zip(x, y)) / max(1, sum(p * p for p in x)))
 
 
-LOOK = 0.05
-
-
-def until_idle(limit=20):
-    """Seconds until no line speaks or waits; endless after `limit`"""
+def idle_with_left(limit=20):
+    """Seconds until no line speaks or waits, endless after `limit`, and the number `left` of the same answer; None if it has none"""
     t = time.monotonic()
     while (h := health())["speaking"] or h["waiting"]:
         if time.monotonic() - t > limit:
-            return math.inf
-        time.sleep(LOOK)
-    return time.monotonic() - t
+            break
+        time.sleep(0.05)
+    left = h.get("left")
+    return math.inf if h["speaking"] or h["waiting"] else time.monotonic() - t, left if type(left) is int else None
+
+
+def until_idle():
+    return idle_with_left()[0]
 
 
 def start_stream(i):
@@ -230,25 +232,25 @@ def rest_of(r):
         return len(e.partial), False
 
 
-# The same stream twice. Both times count from the first frame until /health is idle: the sound may come later than that. The client
-# that stays reads on meanwhile, or the server would wait for it. Each starts on an idle server, or an older line would be counted.
-idle = until_idle()
+# The same stream twice, first for a client that stays and then for one that leaves after the first piece. No time counts here: the server
+# says how many lines it dropped because nobody waited for them.
+length = len(pcm(alone[longest[0]][2]))
+idle, before = idle_with_left()
 c, r, stayed = start_stream(longest[0])
-with cf.ThreadPoolExecutor(1) as pool:
-    rest = pool.submit(rest_of, r)
-    goes_on = until_idle(300)
-    whole = rest.result() == (len(pcm(alone[longest[0]][2])) - 4096, True)
+whole = rest_of(r) == (length - 4096, True)
 c.close()
-idle_again = until_idle()
+idle_again, between = idle_with_left()
 c, r, left = start_stream(longest[0])
 r.close(); c.close()
-ended = until_idle(300)
-# A look at /health can come late by about one LOOK, so a line of a few looks shows nothing.
-wrong = [what for what, so in (("refused", not (stayed and left)), ("the server was not idle before", math.inf in (idle, idle_again)),
-                               ("the client that stays did not get the whole sound", stayed and not whole),
-                               ("the server did not become idle", math.inf in (goes_on, ended)), ("the line is too short to tell", goes_on < 20 * LOOK)) if so]
-check("a client that leaves ends its line early", not wrong and ended < goes_on / 2,
-      "; ".join([f"{ended:.2f} s; with a client that stays the line goes on for {goes_on:.2f} s", *wrong]))
+# A line that speaks on may take this long to its end.
+ended, after = idle_with_left(300)
+counted = None not in (before, between, after)
+wrong = [what for what, so in (
+    ("refused", not (stayed and left)), ("the client that stays did not get the whole sound", stayed and not whole),
+    ("the server did not become idle", math.inf in (idle, idle_again, ended)), ("/health has no number `left`", not counted),
+    (f"`left` went from {before} to {between} with a client that stays", counted and between != before),
+    (f"`left` went from {between} to {after} with a client that leaves, not up by one", counted and after != between + 1)) if so]
+check("a client that leaves ends its line early", not wrong, "; ".join(wrong) or f"`left` {before}, {between}, {after}")
 people = [{"name": str(k), "references": [reference(k)]} for k in scene["characters"]]
 lines = [{"character": str(who), "input": text, "seed": 100 + i} for i, (who, text) in enumerate(scene["lines"][:n])]
 
