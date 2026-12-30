@@ -376,6 +376,12 @@ impl Host {
     fn has_seen_all(&self) {
         health(self);
     }
+
+    /// Every connection and every line of a scene has a task of its own, which gives up what it holds when it ends, so
+    /// that nobody waits for its lines any more. One task is that of the server.
+    fn until_all_clients_have_left(&self) {
+        until("no connection and no line of a scene is left", || self.runtime.metrics().num_alive_tasks() == 1);
+    }
 }
 
 /// The tokenizer does not get done with a text that has "slow" while `hold_reading` is set.
@@ -798,7 +804,7 @@ fn every_line_of_a_scene_that_speaks_when_its_request_ends_is_counted() {
     h.let_steps(0);
     h.until_the_engine_stands();
     drop(left);
-    h.has_seen_all();
+    h.until_all_clients_have_left();
     h.let_all_steps();
     assert_eq!(left_when_idle(&h), 2, "the third never spoke");
     // The first error ends the other lines, and the client has its answer.
@@ -853,7 +859,7 @@ fn a_line_whose_client_leaves_after_its_last_code_is_not_counted_as_left() {
         assert_eq!(counts(&h), (1, 0));
         // It leaves while the engine makes the step that ends the line.
         drop(leaves);
-        h.has_seen_all();
+        h.until_all_clients_have_left();
         h.let_all_steps();
         assert_eq!(left_when_idle(&h), 0, "its codes had come to their end");
     }
@@ -865,7 +871,7 @@ fn a_line_whose_client_leaves_after_its_last_code_is_not_counted_as_left() {
         let leaves = open(h.at, "application/json", body.to_string().as_bytes());
         until("only its sound is missing", || starts(&h).len() == before + 1 && counts(&h) == (0, 0));
         drop(leaves);
-        h.has_seen_all();
+        h.until_all_clients_have_left();
         hold(false);
         until("nobody makes sound", || health(&h).json()["seconds_in_step"].is_null());
         assert_eq!(left_when_idle(&h), 0, "only sound was missing");
@@ -1794,7 +1800,7 @@ fn few_requests_are_read_at_once_and_keep_their_place_when_the_client_leaves() {
     let all: Vec<_> = (0..12).map(|_| open(h.at, "application/json", slow.as_bytes())).collect();
     until("four are read", || h.seen.lock().unwrap().reading == PARSERS);
     drop(all);
-    h.has_seen_all();
+    h.until_all_clients_have_left();
     // Those that waited to be read have left; the four that are being read still count.
     assert_eq!(h.seen.lock().unwrap().reading, PARSERS);
     h.seen.lock().unwrap().hold_reading = false;
@@ -1806,7 +1812,7 @@ fn few_requests_are_read_at_once_and_keep_their_place_when_the_client_leaves() {
     let left = open(h.at, "application/json", slow.as_bytes());
     until("it is read", || h.seen.lock().unwrap().reading == 1);
     drop(left);
-    h.has_seen_all();
+    h.until_all_clients_have_left();
     assert_eq!(post(&h, line("Hello.", 20)).status, 503);
     h.seen.lock().unwrap().hold_reading = false;
     until("its work has ended", || post(&h, line("Hello.", 20)).status == 200);

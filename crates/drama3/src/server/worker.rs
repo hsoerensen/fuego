@@ -148,7 +148,7 @@ pub struct Load {
 pub struct Lines {
     pub speaking: usize,
     pub waiting: usize,
-    /// All that were dropped while they spoke, before their last code, because nobody waited for them any more.
+    /// All that were dropped while they spoke, before the step that ends them, because nobody waited for them any more.
     pub left: u32,
 }
 
@@ -433,7 +433,7 @@ fn speak<E: Engine>(
         speaking.retain(|s| {
             let over = s.to.is_over();
             if over {
-                // A line that has its last code is not here any more: it went in the same round, through `finish`.
+                // A line whose end is known is not here any more: it went in the same round, through `finish`.
                 left = left.wrapping_add(s.to.has_left().into());
                 engine.drop_line(s.id);
                 // If that thread has ended, the next work for it says so.

@@ -38,6 +38,7 @@ NOT_COUNTED, COUNTED_TWICE, COUNTED_LATE = "a line that left is not counted", "a
 STAYS_COUNTED = "a line whose client stays counts as left"
 NO_FIELD, NO_NUMBER = "/health has no `left`", "`left` in /health is no number"
 STAYS_CUT = "the sound of the client that stays breaks off"
+OTHER_COMMIT = "the server is of another commit"
 LATE_LOOK = "the look at /health that shows the scene beside the streams is answered after the scene"
 
 
@@ -101,6 +102,8 @@ class Answer(http.server.BaseHTTPRequestHandler):
             shown = {s.lines_shown: s.speaking > 1, s.streams_shown: s.speaking > 1 and s.streamed, s.scene_shown: s.speaking > 1 and s.waiting > 1}
             answer = {"status": "ok", "engine": {"commit": COMMIT}, "speaking": s.speaking, "waiting": s.waiting, "left": s.left}
             leaving = s.after_cut == 2 and not s.deleted
+        if s.fault == OTHER_COMMIT:
+            answer["engine"]["commit"] = "b" * 40
         if s.fault == NO_FIELD:
             del answer["left"]
         elif s.fault == NO_NUMBER:
@@ -287,13 +290,13 @@ class CheckServer(unittest.TestCase):
     def record(self, name, text, seed, *who):
         (self.program / f"{name}.json").write_text(json.dumps({"text": text, "seed": seed, "codes": speech(text, references(*who), seed)[0]}))
 
-    def run_script(self, fault=None, program=True):
+    def run_script(self, fault=None, program=True, url=None):
         """Exit status, the names of the checks that failed, and the last line"""
         server = StandIn(fault)
         thread = threading.Thread(target=server.serve_forever)
         thread.start()
         try:
-            command = [sys.executable, SCRIPT, "--url", f"http://127.0.0.1:{server.server_port}", "--revision", COMMIT, "--scene", self.dir / "scene.json", "--clips", self.dir]
+            command = [sys.executable, SCRIPT, "--url", url or f"http://127.0.0.1:{server.server_port}", "--revision", COMMIT, "--scene", self.dir / "scene.json", "--clips", self.dir]
             done = subprocess.run([*command, *(["--program", self.program] if program else [])], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120)
         finally:
             server.shutdown()
@@ -353,6 +356,24 @@ class CheckServer(unittest.TestCase):
             self.assertEqual((status, last.split()[0]), (1, "FAILED"), (failed, last))
             self.assertIn("the checks came to their end", failed[-1])
             self.assertIn(error, last.split("left out: what comes after ")[1])
+
+    def test_a_server_of_another_commit_is_a_failure_with_a_last_line(self):
+        status, failed, last = self.run_script(OTHER_COMMIT)
+        both = f"the server is of commit {'b' * 40}, not {COMMIT}"
+        self.assertEqual((status, failed), (1, [f"the server is of the commit under test  {both}"]), last)
+        self.assertRegex(last, f"^FAILED 1 .*{both}$")
+
+    def test_what_is_missing_before_the_first_check_is_a_failure_with_a_last_line(self):
+        def fails(error, **options):
+            status, failed, last = self.run_script(**options)
+            self.assertEqual((status, len(failed), last.split()[0]), (1, 1, "FAILED"), (failed, last))
+            self.assertIn(error, last.split("left out: what comes after ")[1])
+        # An address that cannot be read, and one where nobody answers.
+        fails("ValueError", url="http://[")
+        fails("Error", url="http://127.0.0.1:0")
+        for file in ("1.wav", "scene.json"):
+            (self.dir / file).unlink()
+            fails(f"FileNotFoundError: [Errno 2] No such file or directory: '{self.dir / file}'")
 
     def test_inputs_that_are_there_but_empty_are_a_failure(self):
         for file, content, error in (("program/two.json", "{}", "KeyError: 'codes'"), ("program/two.json", "null", "TypeError"),

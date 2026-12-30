@@ -6,7 +6,7 @@
 scene.json: {"characters": {"0": {"wav": NAME, "text": TRANSCRIPT}, ...}, "lines": [["0", TEXT], ...]}, at least two characters. The first
 12 lines are used. The longest of them needs 4 frames or more, and two frames before its end it still has to speak when the
 server sees that its client left after the first piece.
---revision is the commit under test, all 40 characters; a server of any other commit is an error before the first check.
+--revision is the commit under test, all 40 characters; a server of any other commit is a failure, and nothing else is checked.
 --program holds NN.json, the records `drama3` wrote for these lines alone, with seed 100 + NN and codes from `drama3-encode`; the
 server must make the same codes. two.json there is line 00 with the clips of the first two characters, in their order, as one voice.
 
@@ -41,7 +41,6 @@ for name in ("--url", "--scene", "--clips"):
 a.add_argument("--revision", required=True, type=revision)
 a.add_argument("--program")
 a = a.parse_args()
-where = urllib.parse.urlparse(a.url).netloc
 LINES = 12
 n = 0
 bad, left_out, same = 0, [], {}
@@ -67,6 +66,7 @@ def broke_off(kind, error, trace):
 
 
 sys.excepthook = broke_off
+where = urllib.parse.urlparse(a.url).netloc
 scene = json.loads(pathlib.Path(a.scene).read_text())
 n = min(LINES, len(scene["lines"]))
 
@@ -180,7 +180,11 @@ if silent:
     left_out.append(f"the voices of characters {silent}, which have no line")
 served = health()["engine"]["commit"]
 if served != a.revision:
-    sys.exit(f"the server is of commit {served}, not {a.revision}")
+    other = f"the server is of commit {served}, not {a.revision}"
+    check("the server is of the commit under test", False, other)
+    left_out.append(f"every other check, as {other}")
+    summary()
+    sys.exit(1)
 check("health", health()["status"] == "ok", health())
 alone = [speak(body(i)) for i in range(n)]
 check("lines alone", all(x[0] == 200 and x[3] for x in alone), [x[0] for x in alone])
