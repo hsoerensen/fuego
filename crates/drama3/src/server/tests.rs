@@ -1466,6 +1466,34 @@ fn it_binds_to_this_machine_unless_told_otherwise() {
 }
 
 #[test]
+fn a_known_option_with_an_equals_sign_is_not_called_unknown() {
+    let read = |option: &str| Options::read(&[option.to_string()]).unwrap_err();
+    for option in ["--queue=5", "--bind=192.0.2.1:8080", "--queue="] {
+        let name = option.split_once('=').unwrap().0;
+        assert_eq!(read(option), format!("{name:?} takes its value as the next argument, without \"=\""));
+    }
+    assert_eq!(read("--what=5"), "unknown option \"--what\"");
+}
+
+#[test]
+fn a_wrong_codec_directory_ends_the_start_before_the_model_is_read() {
+    let args = ["--model-dir", "/nowhere/model", "--codec-dir", "/nowhere/codec"].map(String::from);
+    let error = super::serve(Options::read(&args).unwrap()).unwrap_err();
+    assert!(error.starts_with("/nowhere/codec/model.safetensors: ") && error.contains("drama3_codec_to_safetensors.py"), "{error}");
+}
+
+#[test]
+fn an_address_that_is_not_free_is_named_only_on_this_machine() {
+    let error = std::io::Error::other("in use");
+    for bind in ["127.0.0.1:8080", "[::1]:8080", "[::ffff:127.0.0.1]:8080", "localhost:8080"] {
+        assert_eq!(not_bound(bind, &error), format!("--bind {bind}: in use"));
+    }
+    for bind in ["192.0.2.1:8080", "[fd00::1]:8080", "0.0.0.0:8080", "a-host:8080"] {
+        assert_eq!(not_bound(bind, &error), "--bind, port 8080 (address not logged): in use");
+    }
+}
+
+#[test]
 fn help_is_recognized_without_reading_a_value_or_a_directory() {
     let cases: &[&[&str]] = &[
         &["--help"], &["-h"], &["help"], &["--unknown", "--help"],

@@ -1,7 +1,7 @@
 //! Engine, codec and the encoder of clips at the same time against each alone, on the real weights.
 
 use crate::batch_check::{codes_of, enough_lines, read_lines, without_state};
-use crate::commands::{clear_output, inputs_of, last_line, read_json, write, Request};
+use crate::commands::{by_way_of, clear_output, inputs_of, last_line, read_json, write, Request};
 use fuego_drama3::record::{engine, sha256_file};
 use fuego_drama3::codec::{self, ClipEncoder, ClipMode, SAMPLE_RATE};
 use fuego_drama3::{Codec, Drama3Batch, Drama3Runner, Frame, LineId, Prompt, SamplerParams, Snapshot, StepOut, MAX_LINES, PROMPT_TIME};
@@ -283,6 +283,7 @@ pub fn run(model_dir: &str, request: &str, out: &str, max_seq: usize, codec_dir:
     }
     let mut left_out = vec!["whether kernels of both ran at the same time, which only a trace shows".to_string()];
     left_out.extend(without_state(&absent, STATE_AT));
-    println!("{}", last_line(&format!("equal to each alone: {rounds} rounds with {states} states, {jobs} jobs, {clips_done} clips"), &left_out));
+    let compared = format!("equal to each alone: {rounds} rounds with {states} states, {jobs} jobs, {clips_done} clips");
+    println!("{}", last_line(&by_way_of(compared, bf16_encoder.map(|_| "clips read as SGLang-Omni does")), &left_out));
     Ok(())
 }

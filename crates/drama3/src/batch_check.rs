@@ -1,8 +1,9 @@
 //! Checks and times of several lines at once, on the real weights.
 
-use crate::commands::{base_of, clear_output, generate, inputs_of, last_line, load_tokenizer, read_json, write, Request};
+use crate::commands::{base_of, by_way_of, clear_output, generate, inputs_of, last_line, load_tokenizer, read_json, write, Request};
 use fuego_drama3::{BatchError, Drama3Batch, Drama3Config, Drama3Runner, Frame, JoinedPrompts, LineId, Prompt, SamplerParams, Snapshot, StepOut, MAX_LINES, PROMPT_TIME};
 use fuego_drama3::codec::{wav_pcm16, ClipEncoder, ClipMode, ClipSamples, Codec, FRAME_SAMPLES, SAMPLE_RATE};
+use fuego_drama3::record::engine_with;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -870,14 +871,14 @@ pub fn run_check(model_dir: &str, request: &str, out: &str, max_seq: usize, join
 
     verdict("4. a new batch gives no name of the old one again, and does not know it", names.len() == queue.len() + 1 && !small.drop_line(old));
 
-    write(Path::new(out), json!({"lines": table, "failed": failed}).to_string().as_bytes())?;
+    write(Path::new(out), json!({"engine": engine_with(joined.then_some(JoinedPrompts::NAME)), "lines": table, "failed": failed}).to_string().as_bytes())?;
     if !failed.is_empty() {
         return Err(failed.join("; "));
     }
     // Line 3 is always one of them: the check cuts it after its first frame.
     let absent: Vec<usize> = (0..given).filter(|&i| all.lines[i].states.is_empty()).collect();
     let left_out: Vec<String> = without_state(&absent, STATE_AT).into_iter().collect();
-    println!("{}", last_line(&format!("{given} lines alone and together"), &left_out));
+    println!("{}", last_line(&by_way_of(format!("{given} lines alone and together"), joined.then_some("joined prompt products")), &left_out));
     Ok(())
 }
 

@@ -121,7 +121,7 @@ It refuses any other list and names the limit. Some checks also need certain spe
 
 `drama3-batch-bench` needs at least one line, and a clip in each.
 
-If nothing is wrong, `drama3-batch-check`, `drama3-overlap-check`, `drama3-parity`, `drama3-stream-check`, `drama3-codec-check` and `drama3-encode-check` end with `PASS`, what they compared and what they left out. They always leave something out:
+If nothing is wrong, `drama3-batch-check`, `drama3-overlap-check`, `drama3-parity`, `drama3-stream-check`, `drama3-codec-check` and `drama3-encode-check` end with `PASS`, what they compared and what they left out. They always leave something out. If an optional path was used, such as `--prompt-products joined`, `--bf16-encoder` or a command that ends in `-f32`, that line names it: it says nothing about the usual way.
 
 - `drama3-batch-check`: the state after 24 frames of lines that have fewer. It cuts one line after its first frame itself.
 - `drama3-overlap-check`: whether kernels of the engine and the codec ran at the same time. Equal results do not show that.

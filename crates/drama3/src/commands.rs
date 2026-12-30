@@ -261,6 +261,16 @@ pub(crate) fn last_line(compared: &str, left_out: &[String]) -> String {
     format!("PASS  {compared}; left out: {}", left_out.join("; "))
 }
 
+/// `compared`, and the optional path that was used for it: it says nothing about the usual one.
+pub(crate) fn by_way_of(compared: String, optional: Option<&str>) -> String {
+    match optional {
+        Some(path) => format!("{compared}, with {path}, which is optional: this does not check the usual way"),
+        None => compared,
+    }
+}
+
+const FLOAT32: &str = "the decoder's convolutions in float32";
+
 /// Draws and appends frames until end of speech or `limit`.
 pub(crate) fn generate(runner: &mut Drama3Runner, params: &SamplerParams, limit: usize) -> Result<(Vec<Frame>, bool), String> {
     go_on(runner, params, 0, limit)
@@ -845,7 +855,7 @@ pub fn run_stream_check(codec_dir: &str, input: &str, out: &str, float32: bool) 
     if !timed {
         left_out.push("whether a stream waits less than a frame for a whole line, which needs STREAM_ALONE and the GPU alone".into());
     }
-    println!("{}", last_line(&compared, &left_out));
+    println!("{}", last_line(&by_way_of(compared, float32.then_some(FLOAT32)), &left_out));
     Ok(())
 }
 
@@ -887,7 +897,7 @@ pub fn run_codec_check(codec_dir: &str, input: &str, out: &str, float32: bool) -
         );
     }
     let left_out = "whether the output of each block and the samples are right, as they are only written for a comparison outside".to_string();
-    println!("{}", last_line(&format!("the samples of {} lines do not depend on earlier calls", cases.len()), &[left_out]));
+    println!("{}", last_line(&by_way_of(format!("the samples of {} lines do not depend on earlier calls", cases.len()), float32.then_some(FLOAT32)), &[left_out]));
     Ok(())
 }
 
@@ -1050,7 +1060,13 @@ pub fn run_encode_check(codec_dir: &str, input: &str, out: &str) -> Result<(), S
 
 #[cfg(test)]
 mod codec_tests {
-    use super::{code_lists, codec_frames};
+    use super::{by_way_of, code_lists, codec_frames};
+
+    #[test]
+    fn the_last_line_names_an_optional_path() {
+        assert_eq!(by_way_of("12 lines".into(), None), "12 lines");
+        assert_eq!(by_way_of("12 lines".into(), Some("x")), "12 lines, with x, which is optional: this does not check the usual way");
+    }
 
     #[test]
     fn code_lists_become_frames() {

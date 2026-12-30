@@ -28,7 +28,7 @@ use axum::middleware::{from_fn, from_fn_with_state, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use fuego_drama3::codec::{limited_codes, pcm16, wav_header, wav_pcm16, Clip, ClipEncoder, ClipMode, ClipSamples, Codec, StreamState, SAMPLE_RATE};
+use fuego_drama3::codec::{self, limited_codes, pcm16, wav_header, wav_pcm16, Clip, ClipEncoder, ClipMode, ClipSamples, Codec, StreamState, SAMPLE_RATE};
 use fuego_drama3::{build_prompt, SpokenPart, BatchError, Drama3Batch, Drama3Config, Drama3Runner, Frame, JoinedPrompts, LineId, Prompt, SamplerParams, Snapshot, StepOut, MAX_LINES, NUM_CODEBOOKS};
 use fuego_drama3::record::codebooks;
 use clips::Clips;
@@ -600,6 +600,9 @@ fn is_value_option(option: &str) -> bool {
 
 fn unknown_option(option: &str, position: usize) -> String {
     let name = option.split('=').next().unwrap_or_default();
+    if name != option && is_value_option(name) {
+        return format!("{name:?} takes its value as the next argument, without \"=\"");
+    }
     if !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) {
         format!("unknown option {name:?}")
     } else {
@@ -685,12 +688,23 @@ fn listener_start(addr: SocketAddr) -> (String, Option<&'static str>) {
     (endpoint, Some("Warning: no login, no TLS, reachable from the network."))
 }
 
+/// Like `listener_start`, this names an address only if it is of this machine alone.
+fn not_bound(bind: &str, e: &std::io::Error) -> String {
+    let (host, port) = bind.rsplit_once(':').unwrap_or((bind, ""));
+    if host.eq_ignore_ascii_case("localhost") || bind.parse::<SocketAddr>().is_ok_and(|a| a.ip().to_canonical().is_loopback()) {
+        return format!("--bind {bind}: {e}");
+    }
+    format!("--bind, port {port} (address not logged): {e}")
+}
+
 pub fn serve(options: Options) -> Result<(), String> {
     let Options { model_dir, codec_dir, bind, slots, beside_streams, queue, max_seq, voice_minutes, bf16_encoder, joined } = options;
     // First, so that a missing part of the mode ends the start at once. Nothing falls back to the exact mode.
     let mode = ClipMode::open(bf16_encoder.as_deref().map(std::path::Path::new))?;
     let clip_codes = (!mode.is_exact()).then(|| mode.name());
     let prompt_products = joined.then_some(JoinedPrompts::NAME);
+    // The model takes long to load, and the codec comes after it.
+    codec::is_in(&codec_dir)?;
     let tokenizer = load_tokenizer(&model_dir)?;
     let cx = Context {
         semantic_begin: Drama3Config::load(&model_dir)?.semantic_begin, max_seq,
@@ -702,7 +716,7 @@ pub fn serve(options: Options) -> Result<(), String> {
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|e| e.to_string())?;
     runtime.block_on(async {
         // Before the weights are read, so that a taken port fails at once.
-        let listener = Connections::bind(&bind, IDLE).await.map_err(|e| format!("--bind {bind}: {e}"))?;
+        let listener = Connections::bind(&bind, IDLE).await.map_err(|e| not_bound(&bind, &e))?;
         run(listener, Setup { slots, beside_streams, queue, keep_voices: Duration::from_secs(voice_minutes as u64 * 60), waits: worker::WAITS }, cx, move |cx| {
             let joined = joined.then(JoinedPrompts::prepare).transpose()?;
             let mut runner = Drama3Runner::load(&model_dir, max_seq)?;
