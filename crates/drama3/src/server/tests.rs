@@ -19,6 +19,8 @@ const EOS: i32 = 7;
 
 #[derive(Default)]
 struct Seen { encoded: usize, voices: usize, dropped: usize, most: usize, admitted: Vec<usize>, heard: Vec<usize>, refused: usize, params: Vec<SamplerParams>, earlier: Vec<Vec<i32>>, reading: usize, most_reading: usize, prompts: Vec<Duration>, most_voices: usize, transcripts: Vec<String>, limits: Vec<usize>, first_sounds: Vec<usize>, sounded: Vec<Codes>, hold: Option<usize>, hold_voices: bool, hold_streams: bool, hold_whole: bool, hold_reading: bool,
+    /// The text of each line that got a place, and how many had one then.
+    entered: Vec<(i32, usize)>,
     /// Clips that the encoder has begun.
     begun: usize,
     /// When lines were admitted, by the clock of the server.
@@ -141,6 +143,7 @@ impl Engine for Fake {
         let mut seen = self.seen.lock().unwrap();
         seen.most = seen.most.max(self.lines.len());
         seen.admitted.push(self.steps);
+        seen.entered.push((mark(text), self.lines.len()));
         seen.admitted_at.push(Instant::now());
         Ok(self.next)
     }
@@ -353,6 +356,11 @@ impl Host {
         self.seen.lock().unwrap().stop_at = None;
     }
 
+    /// Lets so many requests be answered, for tests in which nothing may be known of the engine.
+    fn some_health(&self, n: u32) {
+        (0..n).for_each(|_| drop(health(self)));
+    }
+
     /// Steps in which a fault would show.
     fn some_steps(&self) {
         let from = steps(self);
@@ -410,10 +418,10 @@ const FOR_EVER: Duration = Duration::from_secs(24 * 60 * 60);
 /// How long the server keeps a voice.
 const KEEP: Duration = Duration::from_secs(VOICE_MINUTES as u64 * 60);
 
-/// What a test may change: the waits of the engine, how long a sound takes, and whether the clock stands.
-struct Times { waits: Waits, sound: Duration, held: bool }
+/// What a test may change: the waits of the engine, how long a sound takes, whether the clock stands, and the lines beside a stream.
+struct Times { waits: Waits, sound: Duration, held: bool, beside_streams: usize }
 
-const USUAL: Times = Times { waits: worker::WAITS, sound: Duration::ZERO, held: false };
+const USUAL: Times = Times { waits: worker::WAITS, sound: Duration::ZERO, held: false, beside_streams: BESIDE_STREAMS };
 
 /// The clock of the server stands until the test moves it with `passes`. Its limits are the real ones.
 const HELD: Times = Times { waits: Waits { ask: ask_by_the_clock, ..worker::WAITS }, held: true, ..USUAL };
@@ -446,7 +454,7 @@ fn host_of(slots: usize, queue: usize, times: Times, change: impl FnOnce(&mut Co
     let (clips, decoder) = (FakeClips::new(seen.clone()), FakeDecoder { time: times.sound, calls: Arc::default(), seen: seen.clone() });
     let mut cx = context(&seen);
     change(&mut cx);
-    let setup = Setup { slots, beside_streams: BESIDE_STREAMS, queue, keep_voices: KEEP, waits: times.waits };
+    let setup = Setup { slots, beside_streams: times.beside_streams, queue, keep_voices: KEEP, waits: times.waits };
     let (end, ended) = mpsc::channel::<()>();
     std::thread::spawn(move || runtime.block_on(async {
         // While work like this goes on, tokio does not move a held clock by itself.
@@ -1660,6 +1668,72 @@ fn lines_of_a_streamed_scene_that_share_a_new_voice_leave_a_place_too() {
     h.hold_clips(false);
     until("the second speaks beside them", || sounds(&h, 31));
     assert_eq!(counts(&h), (4, 2));
+}
+
+#[test]
+fn a_line_whose_voice_cannot_be_kept_goes_before_later_ones_that_are_read_ahead() {
+    let h = host_timed(4, 8, Times { beside_streams: 1, ..HELD });
+    assert_eq!(post(&h, line("Hello.", 20)).status, 200);
+    // While the first speaks, the voices of the others are read. There is no memory to keep 77.
+    let scene = with(scene_of(&[20, 77, 30], "A long one"), json!({"max_new_tokens": 40}));
+    let made = open_scene(&h, &scene);
+    until("all three have spoken", || h.seen.lock().unwrap().admitted.len() == 4 && counts(&h) == (0, 0));
+    let made = told(&read(made), 3);
+    assert!(made.iter().zip([20, 77, 30]).all(|((sound, _), voice)| sound[..2] == i16::to_le_bytes(voice)));
+}
+
+/// Many small cases: one or two scenes and a line of another client, with few places. All has to end, and a line that
+/// gets a place leaves one for every earlier line of its scene that gets its own later.
+#[test]
+fn no_mix_of_scenes_stands_still_or_takes_the_place_of_an_earlier_line() {
+    let run = |case: u32| {
+        let mut state = case.wrapping_mul(2_654_435_761) | 1;
+        let mut any = |n: u32| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 16) % n
+        };
+        let places = 1 + case as usize % 4;
+        let h = host_timed(places + any(4) as usize, 24, Times { beside_streams: places, ..HELD });
+        assert_eq!(post(&h, line("Hello.", 20)).status, 200);
+        h.hold_clips(any(2) == 0);
+        let (mut texts, mut clients, mut names) = (Vec::new(), Vec::new(), 'a'..='z');
+        for _ in 0..1 + any(2) {
+            // Saved, new, new for several lines, and one that cannot be kept.
+            let voices: Vec<_> = (0..2 + any(4) as u16).map(|i| [20, 30 + i, 40, 77][any(4) as usize]).collect();
+            let own: Vec<_> = voices.iter().map(|_| format!("{}{}", ["", "long"][any(2) as usize], names.next().unwrap())).collect();
+            let characters: Vec<_> = voices.iter().enumerate().map(|(i, v)| character(&i.to_string(), *v)).collect();
+            let lines: Vec<_> = own.iter().enumerate().map(|(i, t)| json!({"character": i.to_string(), "input": t})).collect();
+            clients.push(open_scene(&h, &json!({"characters": characters, "lines": lines, "return": "stream", "max_new_tokens": 9})));
+            texts.push(own);
+            if any(3) == 0 {
+                let body = with(streamed("z", [20, 31, 77][any(3) as usize]), json!({"stream": any(2) == 0}));
+                clients.push(open(h.at, "application/json", body.to_string().as_bytes()));
+            }
+        }
+        if any(4) == 0 {
+            read_head(&mut clients[0]);
+            clients.remove(0);
+        }
+        if h.seen.lock().unwrap().hold.is_some() {
+            h.some_health(any(3));
+            h.hold_clips(false);
+        }
+        until(&format!("case {case} ends"), || counts(&h) == (0, 0));
+        clients.into_iter().for_each(|c| drop(read(c)));
+        until(&format!("case {case} ends"), || counts(&h) == (0, 0));
+        let entered = h.seen.lock().unwrap().entered.clone();
+        for scene in &texts {
+            for (i, text) in scene.iter().enumerate() {
+                let Some(at) = entered.iter().position(|e| e.0 == mark(text)) else { continue };
+                let later = scene[..i].iter().filter(|t| entered[at..].iter().any(|e| e.0 == mark(t))).count();
+                assert!(places >= entered[at].1 + later, "case {case}: {text} of {scene:?}, {places} places, {entered:?}");
+            }
+        }
+    };
+    let next = std::sync::atomic::AtomicU32::new(0);
+    std::thread::scope(|scope| for _ in 0..8 {
+        scope.spawn(|| while let case @ 0..400 = next.fetch_add(1, Ordering::Relaxed) { run(case) });
+    });
 }
 
 #[test]
