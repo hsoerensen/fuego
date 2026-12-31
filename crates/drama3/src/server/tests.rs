@@ -1825,6 +1825,28 @@ fn lines_of_others_wait_their_turn_beside_a_scene_that_takes_all_slots() {
     }
 }
 
+#[test]
+fn a_line_with_a_new_voice_that_came_before_a_scene_is_not_overtaken_by_its_later_lines() {
+    let h = host_timed(12, 48, HELD);
+    assert_eq!(post(&h, line("Hello.", 20)).status, 200);
+    h.hold_clips(true);
+    let earlier = open(h.at, "application/json", with(streamed("long before", 30), json!({"max_new_tokens": 40})).to_string().as_bytes());
+    until("it waits for its clip", || counts(&h) == (0, 1));
+    let (texts, body) = wide_scene("");
+    let mut scene = open_scene(&h, &body);
+    first_said(&mut scene);
+    until("four of the scene speak", || counts(&h) == (4, 11));
+    h.some_steps();
+    assert_eq!(counts(&h), (4, 11), "the scene does not take all slots while it waits");
+    h.hold_clips(false);
+    std::thread::scope(|s| [earlier, scene].into_iter().for_each(|c| { s.spawn(|| { let _ = std::io::copy(&mut { c }, &mut std::io::sink()); }); }));
+    until("all is over", || counts(&h) == (0, 0));
+    let entered: Vec<_> = h.seen.lock().unwrap().entered.iter().map(|e| e.0).collect();
+    let at = |t: &str| entered.iter().position(|e| *e == mark(t)).unwrap();
+    assert!(at("long before") < at(&texts[4]), "{entered:?}");
+    assert!(all_rounds_are_right(&h, &[texts], "after it").0 > 0, "then the scene takes them");
+}
+
 /// Many small cases: one or two scenes and a line of another client, with few places. All has to end, and a line that
 /// gets a place leaves one for every earlier line of its scene that gets its own later.
 #[test]
