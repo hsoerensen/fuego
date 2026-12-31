@@ -1833,6 +1833,8 @@ fn a_line_with_a_new_voice_that_came_before_a_scene_is_not_overtaken_by_its_late
     h.hold_clips(true);
     let earlier = open(h.at, "application/json", with(streamed("long before", 30), json!({"max_new_tokens": 40})).to_string().as_bytes());
     until("it waits for its clip", || counts(&h) == (0, 1));
+    // No line of the scene ends meanwhile, which would give its place to the next.
+    h.hold_cuts(true);
     let (texts, body) = wide_scene("");
     let mut scene = open_scene(&h, &body);
     first_said(&mut scene);
@@ -1840,6 +1842,7 @@ fn a_line_with_a_new_voice_that_came_before_a_scene_is_not_overtaken_by_its_late
     h.some_steps();
     assert_eq!(counts(&h), (4, 11), "the scene does not take all slots while it waits");
     h.hold_clips(false);
+    h.hold_cuts(false);
     std::thread::scope(|s| [earlier, scene].into_iter().for_each(|c| { s.spawn(|| { let _ = std::io::copy(&mut { c }, &mut std::io::sink()); }); }));
     until("all is over", || counts(&h) == (0, 0));
     let entered: Vec<_> = h.seen.lock().unwrap().entered.iter().map(|e| e.0).collect();
@@ -1887,6 +1890,7 @@ fn a_scene_with_many_lines_leaves_time_to_read_the_clip_of_another_client() {
 /// gets a place leaves one for every earlier line of its scene that gets its own later.
 #[test]
 fn no_mix_of_scenes_stands_still_or_takes_the_place_of_an_earlier_line() {
+    let (wide, rested) = (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0));
     let run = |case: u32| {
         let mut state = case.wrapping_mul(2_654_435_761) | 1;
         let mut any = |n: u32| {
@@ -1938,7 +1942,9 @@ fn no_mix_of_scenes_stands_still_or_takes_the_place_of_an_earlier_line() {
         until(&format!("case {case} ends"), || counts(&h) == (0, 0));
         let entered = h.seen.lock().unwrap().entered.clone();
         let places = if set { places } else {
-            all_rounds_are_right(&h, &texts, &format!("case {case}"));
+            let seen = all_rounds_are_right(&h, &texts, &format!("case {case}"));
+            wide.fetch_add(seen.0, Ordering::Relaxed);
+            rested.fetch_add(seen.1, Ordering::Relaxed);
             slots
         };
         for scene in &texts {
@@ -1953,6 +1959,9 @@ fn no_mix_of_scenes_stands_still_or_takes_the_place_of_an_earlier_line() {
     std::thread::scope(|scope| for _ in 0..8 {
         scope.spawn(|| while let case @ 0..400 = next.fetch_add(1, Ordering::Relaxed) { run(case) });
     });
+    let (wide, rested) = (wide.into_inner(), rested.into_inner());
+    println!("many lines at once in {wide} steps, some rested in {rested}");
+    assert!(wide > 0 && rested > 0, "the cases do not show it");
 }
 
 #[test]
