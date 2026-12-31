@@ -1614,6 +1614,83 @@ fn prompts_get_the_time_that_streams_have_in_advance() {
     h.let_all_steps();
 }
 
+/// A streamed scene of long lines, whose line i has the voice `voices[i]`.
+fn scene_of(voices: &[u16], first: &str) -> serde_json::Value {
+    let names: std::collections::BTreeSet<_> = voices.iter().collect();
+    let characters: Vec<_> = names.into_iter().map(|v| character(&v.to_string(), *v)).collect();
+    let lines: Vec<_> = voices.iter().enumerate().map(|(i, v)| json!({"character": v.to_string(), "input": if i == 0 { first } else { "A long one" }})).collect();
+    json!({"characters": characters, "lines": lines, "return": "stream"})
+}
+
+/// Lines with this voice that got a place, by the sound that was made of them.
+fn sounds(h: &Host, voice: u16) -> bool {
+    h.seen.lock().unwrap().sounded.iter().any(|c| c[0] == voice && c[1] != voice)
+}
+
+#[test]
+fn later_lines_of_a_streamed_scene_leave_a_place_for_one_that_waits_for_its_voice() {
+    // The new voice is that of the first line, or of the second after a short one.
+    for (voices, first) in [([30, 20, 20, 20, 20, 20], "A long one"), ([20, 30, 20, 20, 20, 20], "One")] {
+        let h = host_with(12, 24);
+        assert_eq!(post(&h, line("Hello.", 20)).status, 200);
+        h.hold_clips(true);
+        let _scene = open_scene(&h, &scene_of(&voices, first));
+        let left = if voices[0] == 30 { 3 } else { 2 };
+        until("three speak", || counts(&h) == (3, left));
+        h.some_steps();
+        assert_eq!(counts(&h), (3, left), "the fourth place is that of the line that waits");
+        assert!(!sounds(&h, 30));
+        h.hold_clips(false);
+        until("it speaks beside them", || sounds(&h, 30));
+        assert_eq!(counts(&h), (4, left - 1));
+    }
+}
+
+#[test]
+fn lines_of_a_streamed_scene_that_share_a_new_voice_leave_a_place_too() {
+    let h = host_with(12, 24);
+    h.hold_clips(true);
+    let _scene = open_scene(&h, &scene_of(&[30, 31, 30, 30, 30, 30], "A long one"));
+    until("the first clip is being read", || h.seen.lock().unwrap().begun == 1);
+    h.let_one_clip_through();
+    until("three speak", || counts(&h) == (3, 3) && sounds(&h, 30));
+    h.some_steps();
+    assert_eq!(counts(&h), (3, 3), "the fourth place is that of the second line");
+    h.hold_clips(false);
+    until("the second speaks beside them", || sounds(&h, 31));
+    assert_eq!(counts(&h), (4, 2));
+}
+
+#[test]
+fn a_client_that_leaves_a_streamed_scene_before_its_first_sound_ends_it() {
+    let h = host();
+    h.hold_voices(true);
+    let mut tcp = open_scene(&h, &scene_of(&[30, 31, 30, 31, 30, 31, 30, 31], "A long one"));
+    assert!(read_head(&mut tcp).starts_with("HTTP/1.1 200"));
+    until("all are there", || { let (speaking, waiting) = counts(&h); speaking + waiting == 8 });
+    assert!(h.seen.lock().unwrap().sounded.is_empty());
+    drop(tcp);
+    until("none is left", || counts(&h) == (0, 0));
+    h.hold_voices(false);
+    until("all eight places are free", || post_scene(&h, &with(scene_of(&[20; 8], "One"), json!({"max_new_tokens": 3}))).status == 200);
+}
+
+#[test]
+fn a_stream_of_another_client_still_limits_the_time_of_a_scene() {
+    let h = host_timed(4, 4, HELD);
+    assert_eq!(post(&h, line("Hello.", 20)).status, 200);
+    let _stream = open(h.at, "application/json", streamed("A long one", 20).to_string().as_bytes());
+    let last = || *h.seen.lock().unwrap().prompts.last().unwrap();
+    until("it has sound", || last() < Duration::MAX);
+    h.hold_voices(true);
+    let read = h.seen.lock().unwrap().voices;
+    let _scene = open_scene(&h, &scene_of(&[30, 20], "A long one"));
+    until("the voice of the first line is being read", || h.seen.lock().unwrap().voices > read);
+    let from = steps(&h);
+    until("some steps", || steps(&h) > from + 5);
+    assert!(h.seen.lock().unwrap().prompts[from..].iter().all(|&t| t < Duration::MAX), "somebody hears the other stream");
+}
+
 /// Only the line of a scene that is played now decides how much time there is, with the sound before it.
 #[test]
 fn lines_of_a_streamed_scene_that_nobody_hears_yet_do_not_limit_the_time() {

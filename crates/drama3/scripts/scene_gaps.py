@@ -11,6 +11,7 @@ A scene is 12 lines, a different one first each time. A voice is new because its
   four   lines 0 to 3 have four new voices, and so do the lines after them
   late   both voices are saved, but line 8 or line 11 has a new one
   early  a saved voice says one short sentence, and line 1 has a new one
+  first  line 0 has a new voice, all others are saved
 A line that is cut, a request that fails or an answer that is not complete ends the run.
 `buffer` is how long after the first piece a player has to start so that it never waits for sound: the lines follow each other without a pause.
 `silence` is the longest wait of a player that starts 0.25 s after the first piece, and where it was: inside a line or before its first piece.
@@ -21,7 +22,7 @@ a = argparse.ArgumentParser()
 for name in ("--url", "--revision", "--scene", "--clips", "--log", "--out"):
     a.add_argument(name, required=True)
 a = a.parse_args()
-KINDS, ROUNDS, START = ("saved", "four", "late", "early"), 4, 0.25
+KINDS, ROUNDS, START = ("saved", "four", "late", "early", "first"), 4, 0.25
 where = urllib.parse.urlparse(a.url).netloc
 scene = json.loads(pathlib.Path(a.scene).read_text())
 people, lines = list(scene["characters"].values()), scene["lines"][:12]
@@ -85,12 +86,14 @@ def scene_of(kind, turn, seed):
     texts = [lines[i][1] for i in order]
     who = [list(scene["characters"]).index(str(lines[i][0])) for i in order]
     voices = [reference(p) for p in people]
-    new = {"saved": 0, "four": 4, "late": 1, "early": 1}[kind]
+    new = {"saved": 0, "four": 4, "late": 1, "early": 1, "first": 1}[kind]
     voices += [reference(people[k % 2], 1000 * seed + k) for k in range(new)]
     if kind == "four":
         who = [2 + i % 4 for i in range(12)]
     elif kind == "late":
         who[(8, 11)[turn % 2]] = 2
+    elif kind == "first":
+        who[0] = 2
     elif kind == "early":
         who[:2], texts[0] = [0, 2], ("Wait.", "Not yet.", "Who is there?", "Come in, please.")[turn]
     body = {"characters": [{"name": str(k), "references": [v]} for k, v in enumerate(voices)],
@@ -131,8 +134,8 @@ for turn in range(-1, ROUNDS):  # the first turn only warms up
         out.append(x)
         pathlib.Path(a.out).write_text(json.dumps({"server": served, "scenes": out}))
         print(f"{kind:5} {turn}: first sound {first:.3f} s, buffer {buffer * 1e3:.0f} ms, silence {silence * 1e3:.0f} ms {place}; {sound:.1f} s of sound in {ended:.1f} s", flush=True)
-for x in sorted(out, key=lambda x: -x["buffer"])[:3]:
-    print(f"largest: {x['kind']} {x['turn']}, buffer {x['buffer'] * 1e3:.0f} ms")
+for x in sorted((x for x in out if x["kind"] != "early"), key=lambda x: -x["buffer"])[:3]:
+    print(f"largest without early: {x['kind']} {x['turn']}, buffer {x['buffer'] * 1e3:.0f} ms")
 for kind in KINDS:
     of = [x for x in out if x["kind"] == kind]
     print(f"{kind:5}: largest buffer {max(x['buffer'] for x in of) * 1e3:.0f} ms, longest silence {max(x['silence'] for x in of) * 1e3:.0f} ms, silence in {sum(x['silence'] > 0 for x in of)} of {len(of)}, first sound {min(x['first'] for x in of):.3f} to {max(x['first'] for x in of):.3f} s")
