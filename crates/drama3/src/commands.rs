@@ -1274,6 +1274,11 @@ mod tests {
         refused("drama3-batch-bench", bench(&no_line), "no requests");
         refused("drama3-batch-bench", bench(&dir.file("clip.list", r#"[{"text":"Hi.","references":[{"text":"Hi.","codes":"a.json"}]},{"text":"Hi."}]"#)), "line 1 has no clip");
         refused("drama3-overlap-check", crate::overlap_check::run("none", &one_line, out, 4096, Some("none"), None), "needs 12 lines");
+        // The codec's file and the mode of the clip encoder are looked at before the model.
+        let twelve = dir.file("twelve.list", &json!(vec![json!({"text": "Hi.", "references": [{"text": "Hi.", "codes": "a.json"}]}); 12]).to_string());
+        refused("drama3-batch-bench", crate::batch_check::run_bench("none", &twelve, out, 4096, Some("no-codec"), false), "no-codec/model.safetensors");
+        refused("drama3-overlap-check", crate::overlap_check::run("none", &twelve, out, 4096, Some("no-codec"), None), "no-codec/model.safetensors");
+        refused("drama3-overlap-check", crate::overlap_check::run("none", &twelve, out, 4096, Some("no-codec"), Some("no-mode")), "no-mode/filters/model.safetensors");
         refused("drama3-encode-as-sglang", run_encode_as_sglang("none", Some("none"), input, out), "0 files NAME.wav");
         for files in ["0 files", "1 files"] {
             refused("drama3-codec-check", run_codec_check("none", input, out, false), files);
