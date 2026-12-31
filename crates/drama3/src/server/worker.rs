@@ -335,6 +335,11 @@ impl<E: Engine> Waiting<E> {
         self.reading.is_some() || self.state.is_some()
     }
 
+    /// Both are lines of the same streamed scene.
+    fn is_with(&self, other: &Self) -> bool {
+        matches!((&self.job.turn, &other.job.turn), (Some(a), Some(b)) if Arc::ptr_eq(&a.scene, &b.scene))
+    }
+
     fn new(line: u64, job: Job) -> Self {
         Self { line, job, asked: 0, parts: Vec::new(), references: None, reading: None, not_ahead: false, state: None, times: Times::default() }
     }
@@ -617,7 +622,9 @@ fn read_voices<E: Engine>(
 ) -> Result<(), String> {
     let ahead = ahead_of(waiting) + speaking.iter().filter(|s| s.reads()).count();
     let together = if has_streams(waiting, speaking) { TOGETHER } else { usize::MAX };
-    let most = together.saturating_sub(ahead).min(engine.free_slots());
+    // If nobody speaks and all that are ahead wait for a line without a voice, that one is read too, or nothing would go on.
+    let is_due = speaking.is_empty() && (0..waiting.len()).all(|at| !waiting[at].is_ahead() || leaves_its_place(waiting, at));
+    let most = together.saturating_sub(ahead).max(is_due as usize).min(engine.free_slots());
     let mut new: Vec<usize> = Vec::new();
     for (at, w) in waiting.iter().enumerate() {
         // One of several lines with the same voice; the others then find it saved.
@@ -722,15 +729,16 @@ fn read_voices<E: Engine>(
 /// them. If its voice `is_new`, also those of others whose voice was read ahead, unless they leave a place themselves for a
 /// line that has none yet.
 fn first<E: Engine>(waiting: &VecDeque<Waiting<E>>, at: usize, is_new: bool) -> impl Iterator<Item = usize> + '_ {
-    let same_scene = |a: usize, b: usize| match (&waiting[a].job.turn, &waiting[b].job.turn) {
-        (Some(a), Some(b)) => Arc::ptr_eq(&a.scene, &b.scene),
-        _ => false,
-    };
-    (0..waiting.len()).filter(move |&o| if same_scene(o, at) {
+    (0..waiting.len()).filter(move |&o| if waiting[o].is_with(&waiting[at]) {
         o < at
     } else {
-        is_new && waiting[o].is_ahead() && (0..o).all(|e| !same_scene(e, o) || waiting[e].is_ahead())
+        is_new && waiting[o].is_ahead() && !leaves_its_place(waiting, o)
     })
+}
+
+/// Whether an earlier line of its streamed scene waits and has no voice yet.
+fn leaves_its_place<E: Engine>(waiting: &VecDeque<Waiting<E>>, at: usize) -> bool {
+    waiting.iter().take(at).any(|w| w.is_with(&waiting[at]) && !w.is_ahead())
 }
 
 /// A stream that waits counts too, or it would never find room.
