@@ -267,8 +267,12 @@ people = [{"name": str(k), "references": [reference(k)]} for k in scene["charact
 lines = [{"character": str(who), "input": text, "seed": 100 + i} for i, (who, text) in enumerate(scene["lines"][:n])]
 
 
+def scene_answer(**more):
+    return call("POST", "/v1/experimental/drama3/scenes", {"characters": people, "lines": lines, **more})
+
+
 def speak_scene(**more):
-    c, r = call("POST", "/v1/experimental/drama3/scenes", {"characters": people, "lines": lines, **more})
+    c, r = scene_answer(**more)
     out = r.status, r.read()
     c.close()
     return out
@@ -283,9 +287,20 @@ check("scene, one file: the lines with the pause between them", status == 200 an
 
 
 def streamed_scene(**more):
-    """What the answer said about each line, its sound and its end, if the lines came in order, each with its end, and the last word was `done`"""
-    status, got = speak_scene(**{"return": "stream", **more})
-    said = [json.loads(x) for x in got.splitlines()] if status == 200 else []
+    """What the answer said about each line, its sound and its end, if the lines came in order, each with its end, and the last word was `done`;
+    its content type; and the seconds from the request to its first sound, to the end of line 0 and to its last word, endless if they did not come"""
+    began = time.monotonic()
+    c, r = scene_answer(**{"return": "stream", **more})
+    # Each piece gets its time as soon as it is read, and is looked at when the answer has ended.
+    came = [(x, time.monotonic() - began) for x in iter(r.readline, b"")]
+    c.close()
+    said = [json.loads(x) for x, _ in came] if r.status == 200 else []
+    first = next((at for x, (_, at) in zip(said, came) if x.get("audio")), math.inf)
+    whole = next((at for x, (_, at) in zip(said, came) if x.get("line") == 0 and "take" in x), math.inf)
+    return in_order(said), r.headers["Content-Type"], (first, whole, came[-1][1] if came else math.inf)
+
+
+def in_order(said):
     sound, ends = [b""], []
     for x in said[:-1]:
         if x["line"] != len(ends):
@@ -298,12 +313,17 @@ def streamed_scene(**more):
     return list(zip(sound, ends)) if said and said[-1] == {"done": True} and len(ends) == n and not sound[-1] else None
 
 
-said = streamed_scene()
+said, kind, (first, whole, ended) = streamed_scene()
+check("scene, streamed: the answer is application/x-ndjson", kind == "application/x-ndjson", kind)
+# Shares of a time, as a busy machine makes both longer. A server that sends each line only when it is whole passes the second check, not the first.
+short = f"; line 0 has only {len(codes[0][0])} frames, which may be too short to tell" if codes[0] and len(codes[0][0]) < 20 else ""
+check("  and its first sound comes while line 0 is made", first < whole / 2 < math.inf, f"after {first:.2f} s, line 0 is whole after {whole:.2f} s{short}")
+check("  and clearly before the answer ends", first < ended / 2 < math.inf, f"which is after {ended:.2f} s")
 check("scene, streamed: every line in its place, with the codes of the line alone", said is not None and all(
     x.get("take") == {"input": scene["lines"][i][1], "codes": codes[i]} and x["seed"] == 100 + i for i, (_, x) in enumerate(said)))
 far = [distance(pcm(x[2]), y) if len(pcm(x[2])) == len(y) else 9 for x, (y, _) in zip(alone, said or [])]
 check("  and the sound of the whole line", len(far) == n and max(far) < 0.01, f"largest difference {max(far, default=9):.1e}")
-said = streamed_scene(max_new_tokens=3)
+said, *_ = streamed_scene(max_new_tokens=3)
 check("  and lines that are cut say so after their sound", said is not None and all(
     (len(y), x.get("error", {}).get("code")) == (3 * 4096, "cut") for (y, x), whole in zip(said, codes) if whole and len(whole[0]) > 3))
 other, fresh, redone = single(0, 999), single(0, 999, previous_take=made[0]["take"], fresh=True), single(0, 999, previous_take=made[0]["take"])
