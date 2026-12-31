@@ -1140,7 +1140,7 @@ fn a_scene_as_a_stream_leaves_few_lines_speaking() {
 #[test]
 fn a_streamed_scene_that_nobody_reads_does_not_hold_the_engine_and_does_not_look_complete() {
     let h = host_timed(4, 4, HELD);
-    let (unread, began) = (open_scene(&h, &scene_stream(&["A big one"; 6], json!({}))), h.now());
+    let (mut unread, began) = (open_scene(&h, &scene_stream(&["A big one"; 6], json!({}))), h.now());
     until("the scene has begun", || h.seen.lock().unwrap().admitted.len() == 6);
     // The clock stands, so nobody was given up.
     until("all lines are made", || counts(&h) == (0, 0));
@@ -1152,8 +1152,10 @@ fn a_streamed_scene_that_nobody_reads_does_not_hold_the_engine_and_does_not_look
         post_scene(&h, &full).status == 200
     });
     assert!(h.now() - began >= IDLE, "given up before its time");
-    let a = read(unread);
-    assert!(!a.whole && !a.body.ends_with(b"{\"done\":true}\n"));
+    let mut rest = Vec::new();
+    let _ = unread.read_to_end(&mut rest);
+    assert!(rest.len() < 6 * 5 * BIG_FRAME * 2, "all of it came, so this test shows nothing");
+    assert!(!rest.ends_with(b"0\r\n\r\n") && !rest.windows(6).any(|w| w == b"\"done\""));
 }
 
 #[test]
@@ -2138,14 +2140,13 @@ fn requests_for_the_memory() {
         }
     }
     // The lines of a streamed scene that nobody reads, each with about as much sound as the longest there can be.
-    let (n, before) = (12, HELD_BYTES.load(Ordering::Relaxed));
-    let admitted = h.seen.lock().unwrap().admitted.len();
+    let (n, frames, before) = (12, MAX_NEW_FRAMES * fuego_drama3::codec::FRAME_SAMPLES / BIG_FRAME, HELD_BYTES.load(Ordering::Relaxed));
     MOST.store(before, Ordering::Relaxed);
-    let unread = open_scene(&h, &scene_stream(&vec!["A long big one"; n], json!({"max_new_tokens": MAX_NEW_FRAMES * fuego_drama3::codec::FRAME_SAMPLES / BIG_FRAME})));
-    until("all lines are made", || h.seen.lock().unwrap().admitted.len() == admitted + n && counts(&h) == (0, 0));
-    let (held, most) = (HELD_BYTES.load(Ordering::Relaxed) - before, MOST.load(Ordering::Relaxed) - before);
+    let unread = open_scene(&h, &scene_stream(&vec!["A long big one"; n], json!({"max_new_tokens": frames})));
+    until("all but the first line are held back", || HELD_BYTES.load(Ordering::Relaxed) > before + (n - 1) * frames * BIG_FRAME * 4);
+    h.some_steps();
+    let most = MOST.load(Ordering::Relaxed) - before;
     println!("a streamed scene that nobody reads: at most {} MiB of {}", most / MIB, n * PLACE_BYTES / MIB);
-    assert!(held > n * PLACE_BYTES / 4, "little was held back, so this shows nothing");
     assert!(most < n * PLACE_BYTES);
     drop(unread);
     until("nothing is left", || HELD_BYTES.load(Ordering::Relaxed) < before + 20 * MIB);
