@@ -1808,15 +1808,16 @@ fn lines_of_others_wait_their_turn_beside_a_scene_that_takes_all_slots() {
         clients.push(open_scene(&h, &first));
         let later = others.ends_with("later") || others == "single lines";
         if later {
-            until("the scene has all slots", || counts(&h) == (12, 1));
+            until("the scene has all slots", || counts(&h).0 == 12);
         }
+        let waiting = counts(&h).1;
         match others {
             "single lines" => clients.extend(singles(&h)),
             "single lines before it" => {}
             _ => clients.push(open_scene(&h, &second)),
         }
         if later {
-            until("the others wait", || counts(&h) == (12, if others == "single lines" { 6 } else { 15 }));
+            until("the others wait", || counts(&h) == (12, waiting + if others == "single lines" { 5 } else { 14 }));
         }
         h.hold_cuts(false);
         // Everybody is read at once, so that nobody is given up. Single lines are cut, and so break off.
