@@ -1682,6 +1682,17 @@ fn a_line_whose_voice_cannot_be_kept_goes_before_later_ones_that_are_read_ahead(
     assert!(made.iter().zip([20, 77, 30]).all(|((sound, _), voice)| sound[..2] == i16::to_le_bytes(voice)));
 }
 
+#[test]
+fn two_scenes_whose_voices_cannot_be_kept_do_not_wait_for_each_other() {
+    let h = host_timed(8, 8, Times { beside_streams: 1, ..HELD });
+    assert_eq!(post(&h, line("Hello.", 20)).status, 200);
+    // Both have a line that is read ahead, behind one that can only be read in a place.
+    let limited = |scene| with(scene, json!({"max_new_tokens": 30}));
+    let (a, b) = (open_scene(&h, &limited(scene_of(&[20, 77, 30], "A long big one"))), open_scene(&h, &limited(scene_of(&[77, 31], "One"))));
+    until("all have spoken", || h.seen.lock().unwrap().admitted.len() == 6 && counts(&h) == (0, 0));
+    assert_eq!((told(&read(a), 3).len(), told(&read(b), 2).len()), (3, 2));
+}
+
 /// Many small cases: one or two scenes and a line of another client, with few places. All has to end, and a line that
 /// gets a place leaves one for every earlier line of its scene that gets its own later.
 #[test]
