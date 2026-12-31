@@ -1640,11 +1640,21 @@ fn lines_of_a_streamed_scene_that_nobody_hears_yet_do_not_limit_the_time() {
     until("it is over", || counts(&h) == (0, 0));
     // Both speak at once. While the first does, its sound alone counts, and then that of both together.
     let from = steps(&h);
-    let _both = open_scene(&h, &scene(character("Brann", 21)));
+    let both = open_scene(&h, &scene(character("Brann", 21)));
     let limited = || h.seen.lock().unwrap().prompts[from..].iter().copied().filter(|&t| t < Duration::MAX).collect::<Vec<_>>();
     until("the second is heard", || limited().len() > 5);
     // The fifth frame comes with the end of its line.
     assert_eq!(limited()[..6], [1, 2, 3, 4, 4, 5 + 4].map(|n| sound(1) * n));
+    drop(both);
+    until("it is over", || counts(&h) == (0, 0));
+    // The turn is that of a line which cannot speak before its voice is read. Nobody hears the third meanwhile.
+    h.hold_voices(true);
+    let lines = json!([{"character": "Brann", "input": "One"}, {"character": "New", "input": "Two"}, {"character": "Oda", "input": "A long one"}]);
+    let _waits = open_scene(&h, &with(scene_stream(&["x"], json!({})), json!({"characters": [character("Brann", 21), character("Oda", 50), character("New", 31)], "lines": lines})));
+    until("only the third speaks", || counts(&h) == (1, 1));
+    let from = steps(&h);
+    until("some steps", || steps(&h) > from + 5);
+    assert!(h.seen.lock().unwrap().prompts[from + 1..].iter().all(|&t| t == Duration::MAX));
 }
 
 #[test]
@@ -2855,7 +2865,11 @@ struct Unread { tcp: tokio::net::TcpStream, stream: bool, places: Arc<Semaphore>
 
 impl Unread {
     async fn new(stream: bool) -> Self {
-        let (server, engine) = server_alone(1);
+        Self::with(stream, 1).await
+    }
+
+    async fn with(stream: bool, places: usize) -> Self {
+        let (server, engine) = server_alone(places);
         let places = server.places.clone();
         let listener = Connections::bind("127.0.0.1:0", IDLE).await.unwrap();
         let at = listener.address().unwrap();
@@ -2872,8 +2886,8 @@ impl Unread {
         assert_eq!(self.tcp.try_write(request.as_bytes()).unwrap(), request.len());
     }
 
-    /// The engine gets a line, makes all of it and is done with it.
-    async fn is_spoken(&self) {
+    /// The engine gets a line, makes all of it, so many samples, and is done with it.
+    async fn is_spoken(&self, samples: usize) {
         let asked = async {
             loop {
                 match self.engine.try_recv() {
@@ -2886,7 +2900,7 @@ impl Unread {
         assert_eq!(self.places.available_permits(), 0);
         let made = Finished { frames: Vec::new(), ended: true, largest_batch: 1, times: Default::default() };
         for _ in 0..10 {
-            assert!(job.reply.send(Reply::Sound(vec![0.5; UNREAD / 10])).is_ok());
+            assert!(job.reply.send(Reply::Sound(vec![0.5; samples / 10])).is_ok());
         }
         assert!(job.reply.send(Reply::Done(Box::new(made))).is_ok());
     }
@@ -2915,13 +2929,13 @@ async fn an_answer_keeps_its_place_until_the_connection_has_written_it() {
     for stream in [true, false] {
         let c = Unread::new(stream).await;
         c.asks().await;
-        c.is_spoken().await;
+        c.is_spoken(UNREAD).await;
         passes(Duration::from_secs(1)).await;
         assert_eq!(c.places.available_permits(), 0, "nothing was read, stream {stream}");
         // The next request on the same connection comes meanwhile. The place of the first is free for it.
         c.asks().await;
         assert!(c.reads().await.len() > 2 * UNREAD);
-        c.is_spoken().await;
+        c.is_spoken(UNREAD).await;
         passes(Duration::from_secs(1)).await;
         assert_eq!(c.places.available_permits(), 0, "the second was not read, stream {stream}");
         assert!(c.reads().await.len() > 2 * UNREAD);
@@ -2931,12 +2945,36 @@ async fn an_answer_keeps_its_place_until_the_connection_has_written_it() {
 }
 
 #[tokio::test]
+async fn a_streamed_scene_keeps_all_its_places_until_the_connection_has_written_it() {
+    let c = Unread::with(true, 2).await;
+    let line = json!({"character": "a", "input": "Hello."});
+    let body = json!({"characters": [character("a", 20)], "lines": [line, line], "return": "stream"}).to_string();
+    let request = format!("POST /v1/experimental/drama3/scenes HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", body.len());
+    for mut rest in [request.as_bytes(), body.as_bytes()] {
+        while !rest.is_empty() {
+            c.tcp.writable().await.unwrap();
+            rest = &rest[c.tcp.try_write(rest).unwrap_or(0)..];
+        }
+    }
+    // In base64 both lines together are as long as the one of the other tests.
+    for _ in 0..2 {
+        c.is_spoken(UNREAD * 3 / 8).await;
+    }
+    passes(Duration::from_secs(1)).await;
+    assert_eq!(c.places.available_permits(), 0, "nothing was read");
+    let got = c.reads().await;
+    assert!(got.windows(13).any(|w| w == b"{\"done\":true}"));
+    passes(Duration::from_secs(1)).await;
+    assert_eq!(c.places.available_permits(), 2, "all is read and the connection is open");
+}
+
+#[tokio::test]
 async fn a_client_that_leaves_or_never_reads_gives_its_place_back() {
     let second = Duration::from_secs(1);
     for (stream, leaves) in [(true, true), (true, false), (false, true), (false, false)] {
         let c = Unread::new(stream).await;
         c.asks().await;
-        c.is_spoken().await;
+        c.is_spoken(UNREAD).await;
         passes(second).await;
         assert_eq!(c.places.available_permits(), 0, "nothing was read, stream {stream}");
         if leaves {
