@@ -1674,8 +1674,8 @@ fn lines_of_a_streamed_scene_that_share_a_new_voice_leave_a_place_too() {
 fn a_line_whose_voice_cannot_be_kept_goes_before_later_ones_that_are_read_ahead() {
     let h = host_timed(4, 8, Times { beside_streams: 1, ..HELD });
     assert_eq!(post(&h, line("Hello.", 20)).status, 200);
-    // While the first speaks, the voices of the others are read. There is no memory to keep 77.
-    let scene = with(scene_of(&[20, 77, 30], "A long one"), json!({"max_new_tokens": 40}));
+    // While the first speaks, which has much sound, the voices of the others are read. There is no memory to keep 77.
+    let scene = with(scene_of(&[20, 77, 30], "A long big one"), json!({"max_new_tokens": 30}));
     let made = open_scene(&h, &scene);
     until("all three have spoken", || h.seen.lock().unwrap().admitted.len() == 4 && counts(&h) == (0, 0));
     let made = told(&read(made), 3);
