@@ -43,7 +43,7 @@ use std::time::Duration;
 use tokio::sync::{mpsc as channel, oneshot, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
-use worker::{Ask, Engine, Finished, Job, Load, Reply, Waits};
+use worker::{Ask, Engine, Finished, Job, Load, Reply, Turn, Waits};
 
 /// For a client that sends nothing of its request, or takes nothing of its answer.
 const IDLE: Duration = Duration::from_secs(30);
@@ -204,10 +204,10 @@ impl Places {
 
 impl Server {
     /// Gives a line to the engine.
-    fn open(&self, line: Line, streamed: bool, place: Arc<OwnedSemaphorePermit>) -> Result<Open, ApiError> {
+    fn open(&self, line: Line, streamed: bool, turn: Option<Turn>, place: Arc<OwnedSemaphorePermit>) -> Result<Open, ApiError> {
         let (reply, from) = channel::unbounded_channel();
         let (text, seed) = (line.text.clone(), line.params.seed);
-        let job = Job { line, stream: streamed, sent: Instant::now(), keep_voice: true, _place: place.clone(), reply, asks: self.asks.clone() };
+        let job = Job { line, stream: streamed, turn, sent: Instant::now(), keep_voice: true, _place: place.clone(), reply, asks: self.asks.clone() };
         self.asks.send(Ask::Speak(job)).map_err(|_| ApiError::stopped())?;
         Ok(Open { text, seed, from, frames: Vec::new(), started: Instant::now(), first_sound: None, waited: Duration::ZERO, place })
     }
@@ -252,7 +252,7 @@ async fn speech(State(server): State<Server>, request: Request) -> Result<Respon
     let ((line, delivery), mut places) = read(&server, request, |body, cx, _| request::parse(body, cx)).await?;
     let streamed = delivery == Delivery::Stream;
     can_stream(streamed, version)?;
-    let mut open = server.open(line, streamed, places.one())?;
+    let mut open = server.open(line, streamed, None, places.one())?;
     let mut head = vec![("x-fuego-seed", open.seed.to_string())];
     if !streamed {
         let sound = open.all().await?;
@@ -286,8 +286,9 @@ async fn scene(State(server): State<Server>, request: Request) -> Result<Respons
     let streamed = matches!(cutting, Cutting::Stream);
     can_stream(streamed, version)?;
     let mut open = Vec::new();
-    for line in lines {
-        open.push(server.open(line, streamed, places.one())?);
+    let turns = Turn::of_all(lines.len());
+    for (line, turn) in lines.into_iter().zip(turns) {
+        open.push(server.open(line, streamed, streamed.then_some(turn), places.one())?);
     }
     let seeds: Vec<_> = open.iter().map(|o| o.seed).collect();
     match cutting {

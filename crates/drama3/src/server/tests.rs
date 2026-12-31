@@ -1614,6 +1614,38 @@ fn prompts_get_the_time_that_streams_have_in_advance() {
     h.let_all_steps();
 }
 
+/// Only the line of a scene that is played now decides how much time there is, with the sound before it.
+#[test]
+fn lines_of_a_streamed_scene_that_nobody_hears_yet_do_not_limit_the_time() {
+    let h = host_timed(4, 4, HELD);
+    for voice in [50, 21] {
+        assert_eq!(post(&h, line("Hello.", voice)).status, 200);
+    }
+    let sound = |frames: usize| Duration::from_secs(1) * (frames * FRAME) as u32 / SAMPLE_RATE;
+    let last = || *h.seen.lock().unwrap().prompts.last().unwrap();
+    let scene = |first: serde_json::Value| {
+        let lines = json!([{"character": "Brann", "input": "One"}, {"character": "Oda", "input": "A long one"}]);
+        with(scene_stream(&["x"], json!({})), json!({"characters": [first, character("Oda", 50)], "lines": lines}))
+    };
+    // The first line has a new voice, which is not read yet, while the second speaks.
+    h.hold_voices(true);
+    let from = steps(&h);
+    let waits = open_scene(&h, &scene(character("Brann", 30)));
+    until("the second has much sound", || h.seen.lock().unwrap().sounded.iter().filter(|c| c[0] == 50 && c[1] == mark("A long one") as u16).count() > 30);
+    assert!(h.seen.lock().unwrap().prompts[from..].iter().all(|&t| t == Duration::MAX), "nobody hears it");
+    h.hold_voices(false);
+    // When the first is over, the player has its five frames and all that the second made meanwhile.
+    until("the second is heard", || last() > sound(5 + 30) && last() < Duration::MAX);
+    drop(waits);
+    until("it is over", || counts(&h) == (0, 0));
+    // Both speak at once. While the first does, its sound alone counts, and then that of both together.
+    let from = steps(&h);
+    let _both = open_scene(&h, &scene(character("Brann", 21)));
+    until("the second is heard", || last() > sound(20) && last() < Duration::MAX);
+    let seen: Vec<_> = h.seen.lock().unwrap().prompts[from..].iter().copied().filter(|&t| t < Duration::MAX).collect();
+    assert_eq!(seen[..5], [1, 2, 3, 4, 10].map(|n| sound(1) * n));
+}
+
 #[test]
 fn few_lines_speak_while_one_is_a_stream() {
     let h = host_with(12, 24);
@@ -2144,7 +2176,7 @@ fn requests_for_the_memory() {
     MOST.store(before, Ordering::Relaxed);
     let unread = open_scene(&h, &scene_stream(&vec!["A long big one"; n], json!({"max_new_tokens": frames})));
     until("all but the first line are held back", || HELD_BYTES.load(Ordering::Relaxed) > before + (n - 1) * frames * BIG_FRAME * 4);
-    h.some_steps();
+    until("all lines are made", || counts(&h) == (0, 0));
     let most = MOST.load(Ordering::Relaxed) - before;
     println!("a streamed scene that nobody reads: at most {} MiB of {}", most / MIB, n * PLACE_BYTES / MIB);
     assert!(most < n * PLACE_BYTES);
