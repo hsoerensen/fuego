@@ -1016,6 +1016,146 @@ fn a_scene_is_one_file_with_pauses_or_single_lines() {
     assert_eq!(h.seen.lock().unwrap().voices, 2);
 }
 
+/// A scene as a stream whose lines are all Oda's, voice 50. The seed of line i is i.
+fn scene_stream(texts: &[&str], more: serde_json::Value) -> serde_json::Value {
+    let lines: Vec<_> = texts.iter().enumerate().map(|(i, t)| json!({"character": "Oda", "input": t, "seed": i})).collect();
+    with(with(a_scene(), json!({"lines": lines, "return": "stream"})), more)
+}
+
+fn open_scene(h: &Host, body: &serde_json::Value) -> TcpStream {
+    open_at(h.at, "/v1/experimental/drama3/scenes", "application/json", body.to_string().as_bytes())
+}
+
+/// What a whole answer said about each of `n` lines: its sound, and what came at its end. The lines have to come in
+/// their order, with nothing after the end of one.
+fn told(a: &Answer, n: usize) -> Vec<(Vec<u8>, serde_json::Value)> {
+    assert_eq!((a.status, a.header("content-type"), a.whole), (200, Some("application/x-ndjson"), true));
+    let mut said: Vec<serde_json::Value> = std::str::from_utf8(&a.body).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(said.pop().unwrap(), json!({"done": true}));
+    let mut lines = vec![(Vec::new(), serde_json::Value::Null)];
+    for one in said {
+        assert_eq!(one["line"], lines.len() - 1, "in the order of the scene");
+        match one["audio"].as_str() {
+            Some(sound) => lines.last_mut().unwrap().0.extend(base64::decode(sound).unwrap()),
+            None => {
+                lines.last_mut().unwrap().1 = one;
+                lines.push(Default::default());
+            }
+        }
+    }
+    assert_eq!((lines.pop().unwrap().1, lines.len()), (serde_json::Value::Null, n));
+    lines
+}
+
+/// The first object of an answer that goes on, after its head.
+fn first_said(tcp: &mut TcpStream) -> serde_json::Value {
+    assert!(read_head(tcp).starts_with("HTTP/1.1 200"));
+    let (mut all, mut byte) = (Vec::new(), [0]);
+    while all.last() != Some(&b'}') {
+        tcp.read_exact(&mut byte).unwrap();
+        all.extend(byte);
+    }
+    serde_json::from_slice(&all[all.iter().position(|b| *b == b'{').unwrap()..]).unwrap()
+}
+
+#[test]
+fn a_scene_as_a_stream_has_the_lines_that_the_other_answers_have() {
+    let h = host();
+    let scene = with(a_scene(), json!({"lines": [
+        {"character": "Brann", "input": "One", "seed": 3}, {"character": "Oda", "input": "Two", "seed": 9, "previous_take": {"input": "Two", "codes": vec![vec![1]; 10]}},
+        {"character": "Brann", "input": "Three", "seed": 5}]}));
+    let whole = post_scene(&h, &with(scene.clone(), json!({"return": "lines"}))).json();
+    let stream = post_scene(&h, &with(scene, json!({"return": "stream"})));
+    assert_eq!(stream.header("x-fuego-play-after-ms"), Some("250"));
+    for (i, (sound, end)) in told(&stream, 3).into_iter().enumerate() {
+        let line = &whole["lines"][i];
+        assert_eq!(sound, base64::decode(line["audio"].as_str().unwrap()).unwrap()[44..], "line {i}");
+        assert_eq!(end, json!({"line": i, "seed": line["seed"], "take": line["take"]}));
+    }
+    assert_eq!(stream.body.windows(7).filter(|w| w == b"\"audio\"").count(), 3 * 5, "each of the first frames is a piece");
+}
+
+#[test]
+fn a_scene_as_a_stream_begins_while_its_lines_speak_and_holds_back_what_comes_early() {
+    let h = host();
+    let mut speaks = open_scene(&h, &scene_stream(&["A long one", "A long two"], json!({})));
+    let first = first_said(&mut speaks);
+    assert!(first["line"] == 0 && first["audio"].is_string());
+    assert_eq!(counts(&h), (2, 0));
+    drop(speaks);
+    until("both have ended", || counts(&h) == (0, 0));
+    // The voice of the first line is not there yet when the others are done.
+    h.hold_clips(true);
+    let lines = json!([{"character": "Brann", "input": "One"}, {"character": "Oda", "input": "Two"}, {"character": "Oda", "input": "Three"}]);
+    let waits = open_scene(&h, &with(scene_stream(&["x"], json!({})), json!({"characters": [character("Brann", 21), character("Oda", 50)], "lines": lines})));
+    until("the later lines are made", || {
+        let seen = h.seen.lock().unwrap();
+        ["Two", "Three"].iter().all(|t| seen.sounded.iter().filter(|c| c[1] == mark(t) as u16).count() == 5)
+    });
+    h.hold_clips(false);
+    let made = told(&read(waits), 3);
+    assert!(made.iter().all(|(sound, end)| sound.len() == 5 * FRAME * 2 && end["take"].is_object()));
+}
+
+#[test]
+fn a_line_of_a_streamed_scene_that_is_cut_or_fails_says_so_in_its_place() {
+    let h = host_with(4, 8);
+    let texts = ["One", "A long one", "fault", "wrong", "deaf", "Six"];
+    let made = told(&post_scene(&h, &scene_stream(&texts, json!({"max_new_tokens": 7}))), 6);
+    let ends: Vec<_> = made.iter().map(|(sound, end)| (sound.len() / 2 / FRAME, end["error"]["code"].as_str(), end["take"].is_object())).collect();
+    let bad = made[3].1["error"]["code"].as_str();
+    assert_eq!(ends, [(5, None, true), (7, Some("cut"), false), (2, Some("engine_error"), false), (0, bad, false), (0, Some("engine_error"), false), (5, None, true)]);
+    assert!(bad.is_some());
+    assert!(made.iter().enumerate().all(|(i, (_, end))| end["seed"] == i), "the seed also comes with an error");
+}
+
+#[test]
+fn a_client_that_leaves_ends_all_lines_of_a_streamed_scene() {
+    let h = host();
+    let long = scene_stream(&["A long one"; 8], json!({}));
+    let mut tcp = open_scene(&h, &long);
+    first_said(&mut tcp);
+    // No more speak beside a stream, and it takes all places.
+    until("four speak", || counts(&h) == (4, 4));
+    assert_eq!(post(&h, line("Hello.", 20)).status, 503);
+    drop(tcp);
+    assert_eq!(left_when_idle(&h), 4, "the other four never spoke");
+    until("all eight places are free", || post_scene(&h, &with(long.clone(), json!({"max_new_tokens": 3}))).status == 200);
+}
+
+#[test]
+fn a_scene_as_a_stream_leaves_few_lines_speaking() {
+    let h = host_with(12, 24);
+    let mut scene = open_scene(&h, &scene_stream(&["A long one"; 6], json!({})));
+    first_said(&mut scene);
+    let whole = open(h.at, "application/json", line("A long one", 20).to_string().as_bytes());
+    until("four speak and three wait", || counts(&h) == (4, 3));
+    h.some_steps();
+    assert_eq!(counts(&h), (4, 3), "and it stays so");
+    drop(scene);
+    until("the other line speaks", || counts(&h) == (1, 0));
+    drop(whole);
+}
+
+#[test]
+fn a_streamed_scene_that_nobody_reads_does_not_hold_the_engine_and_does_not_look_complete() {
+    let h = host_timed(4, 4, HELD);
+    let (unread, began) = (open_scene(&h, &scene_stream(&["A big one"; 6], json!({}))), h.now());
+    until("the scene has begun", || h.seen.lock().unwrap().admitted.len() == 6);
+    // The clock stands, so nobody was given up.
+    until("all lines are made", || counts(&h) == (0, 0));
+    let full = with(a_scene(), json!({"lines": vec![json!({"character": "Oda", "input": "x"}); 3]}));
+    assert_eq!(post_scene(&h, &full).status, 503, "what is held back still counts with all six places");
+    assert_eq!(post(&h, line("Hello.", 20)).status, 200, "another line speaks meanwhile");
+    until("it was given up", || {
+        h.passes(Duration::from_secs(1));
+        post_scene(&h, &full).status == 200
+    });
+    assert!(h.now() - began >= IDLE, "given up before its time");
+    let a = read(unread);
+    assert!(!a.whole && !a.body.ends_with(b"{\"done\":true}\n"));
+}
+
 #[test]
 fn a_redo_hears_the_earlier_take_unless_it_is_fresh() {
     let h = host();
@@ -1048,7 +1188,7 @@ fn scenes_are_checked_whole_before_anything_speaks() {
         (line(json!({"previous_take": {"input": "Two", "codes": [[1]]}})), "earlier_takes.0"),
         (line(json!({"previous_take": {"input": "Two", "codes": vec![vec![4096]; 10]}})), "previous_take.codes"),
         (line(json!({"previous_take": {"input": "", "codes": codes}})), "earlier_takes.0"), (line(json!({"voice": "x"})), "unknown field"),
-        (json!({"return": "zip"}), "file or lines"), (json!({"return": "lines", "pause_ms": 1}), "pause_ms"), (json!({"pause_ms": 10_001}), "at most"),
+        (json!({"return": "zip"}), "file, lines or stream"), (json!({"return": "lines", "pause_ms": 1}), "pause_ms"), (json!({"return": "stream", "pause_ms": 1}), "pause_ms"), (json!({"pause_ms": 10_001}), "at most"),
         (json!({"stream": true}), "unknown field"),
     ] {
         let a = post_scene(&h, &with(a_scene(), more));
@@ -1175,13 +1315,17 @@ fn a_slow_client_that_goes_on_reading_gets_everything() {
 #[test]
 fn a_stream_needs_http_1_1() {
     let h = host();
-    let old = |body: serde_json::Value| {
+    let old_at = |path: &str, body: serde_json::Value| {
         let (body, mut tcp) = (body.to_string(), TcpStream::connect(h.at).unwrap());
-        write!(tcp, "POST /v1/audio/speech HTTP/1.0\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        write!(tcp, "POST {path} HTTP/1.0\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
         read(tcp)
     };
-    let a = old(with(line("Hello.", 20), json!({"stream": true, "response_format": "pcm"})));
-    assert!(a.status == 400 && a.message().contains("HTTP/1.1"));
+    let old = |body| old_at("/v1/audio/speech", body);
+    let scene = with(a_scene(), json!({"return": "stream"}));
+    for a in [old(with(line("Hello.", 20), json!({"stream": true, "response_format": "pcm"}))), old_at("/v1/experimental/drama3/scenes", scene)] {
+        assert!(a.status == 400 && a.message().contains("HTTP/1.1"));
+    }
+    assert!(h.seen.lock().unwrap().admitted.is_empty());
     let a = old(line("Hello.", 20));
     assert_eq!((a.spoken(5).0, a.header("content-length")), (20, Some("124")), "its length says whether it is complete");
 }
@@ -1993,6 +2137,18 @@ fn requests_for_the_memory() {
             until("nothing is left", || HELD_BYTES.load(Ordering::Relaxed) < before + 20 * MIB);
         }
     }
+    // The lines of a streamed scene that nobody reads, each with about as much sound as the longest there can be.
+    let (n, before) = (12, HELD_BYTES.load(Ordering::Relaxed));
+    let admitted = h.seen.lock().unwrap().admitted.len();
+    MOST.store(before, Ordering::Relaxed);
+    let unread = open_scene(&h, &scene_stream(&vec!["A long big one"; n], json!({"max_new_tokens": MAX_NEW_FRAMES * fuego_drama3::codec::FRAME_SAMPLES / BIG_FRAME})));
+    until("all lines are made", || h.seen.lock().unwrap().admitted.len() == admitted + n && counts(&h) == (0, 0));
+    let (held, most) = (HELD_BYTES.load(Ordering::Relaxed) - before, MOST.load(Ordering::Relaxed) - before);
+    println!("a streamed scene that nobody reads: at most {} MiB of {}", most / MIB, n * PLACE_BYTES / MIB);
+    assert!(held > n * PLACE_BYTES / 4, "little was held back, so this shows nothing");
+    assert!(most < n * PLACE_BYTES);
+    drop(unread);
+    until("nothing is left", || HELD_BYTES.load(Ordering::Relaxed) < before + 20 * MIB);
     assert_eq!(post(&h, line("Hello.", 20)).status, 200);
 }
 
