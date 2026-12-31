@@ -612,12 +612,12 @@ fn start<E: Engine>(
 }
 
 /// If only lines of one streamed scene speak and it is heard: the last of its lines that wait before those of others. They
-/// may take all slots, unless one that waits has no voice yet: a clip is read only with much sound in advance.
+/// may take all slots, unless the voice of one is not read yet: a clip is read only with much sound in advance.
 fn last_of_scene_alone<E: Engine>(waiting: &VecDeque<Waiting<E>>, speaking: &[Speaking<E>], voices: &Voices<E::Voice>) -> Option<u64> {
     let scene = scene_alone(speaking)?;
     spare(speaking)?;
     let is_of = |w: &&Waiting<E>| w.job.turn.as_ref().is_some_and(|t| Arc::ptr_eq(&t.scene, scene));
-    if waiting.iter().filter(is_of).any(|w| w.state.is_none() && !voices.has(&w.job.line.voice)) {
+    if speaking.iter().any(Speaking::reads) || waiting.iter().filter(is_of).any(|w| w.state.is_none() && !voices.has(&w.job.line.voice)) {
         return None;
     }
     waiting.iter().take_while(is_of).last().map(|w| w.line)
