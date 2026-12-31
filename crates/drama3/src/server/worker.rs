@@ -906,6 +906,7 @@ mod tests {
         fn free_slots(&self) -> usize { unreachable!() }
         fn admit(&mut self, _: &(), _: &Prompt, _: SamplerParams, _: usize) -> Result<u64, BatchError> { unreachable!() }
         fn step(&mut self, _: Duration) -> Result<Vec<(u64, StepOut)>, String> { unreachable!() }
+        fn rest(&mut self, _: u64, _: bool) { unreachable!() }
         fn drop_line(&mut self, _: u64) { (self.0)() }
     }
 
