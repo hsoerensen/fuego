@@ -1835,7 +1835,8 @@ fn a_line_with_a_new_voice_that_came_before_a_scene_is_not_overtaken_by_its_late
     until("it waits for its clip", || counts(&h) == (0, 1));
     // No line of the scene ends meanwhile, which would give its place to the next.
     h.hold_cuts(true);
-    let (texts, body) = wide_scene("");
+    let texts: Vec<_> = ('a'..='n').map(|c| format!("long {c}")).collect();
+    let body = scene_stream(&texts.iter().map(String::as_str).collect::<Vec<_>>(), json!({"max_new_tokens": 40}));
     let mut scene = open_scene(&h, &body);
     first_said(&mut scene);
     until("four of the scene speak", || counts(&h) == (4, 11));
@@ -1848,7 +1849,7 @@ fn a_line_with_a_new_voice_that_came_before_a_scene_is_not_overtaken_by_its_late
     let entered: Vec<_> = h.seen.lock().unwrap().entered.iter().map(|e| e.0).collect();
     let at = |t: &str| entered.iter().position(|e| *e == mark(t)).unwrap();
     assert!(at("long before") < at(&texts[4]), "{entered:?}");
-    assert!(all_rounds_are_right(&h, &[texts], "after it").0 > 0, "then the scene takes them");
+    assert!(all_rounds_are_right(&h, &[texts], "after it").1 > 0, "then the scene takes them, and lines rest");
 }
 
 #[test]
