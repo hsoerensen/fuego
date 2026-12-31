@@ -1648,7 +1648,8 @@ fn later_lines_of_a_streamed_scene_leave_a_place_for_one_that_waits_for_its_voic
 
 #[test]
 fn lines_of_a_streamed_scene_that_share_a_new_voice_leave_a_place_too() {
-    let h = host_with(12, 24);
+    // While the clock stands, the first line has time to spare for the voice of the second.
+    let h = host_timed(12, 24, HELD);
     h.hold_clips(true);
     let _scene = open_scene(&h, &scene_of(&[30, 31, 30, 30, 30, 30], "A long one"));
     until("the first clip is being read", || h.seen.lock().unwrap().begun == 1);
