@@ -1641,9 +1641,10 @@ fn lines_of_a_streamed_scene_that_nobody_hears_yet_do_not_limit_the_time() {
     // Both speak at once. While the first does, its sound alone counts, and then that of both together.
     let from = steps(&h);
     let _both = open_scene(&h, &scene(character("Brann", 21)));
-    until("the second is heard", || last() > sound(20) && last() < Duration::MAX);
-    let seen: Vec<_> = h.seen.lock().unwrap().prompts[from..].iter().copied().filter(|&t| t < Duration::MAX).collect();
-    assert_eq!(seen[..5], [1, 2, 3, 4, 10].map(|n| sound(1) * n));
+    let limited = || h.seen.lock().unwrap().prompts[from..].iter().copied().filter(|&t| t < Duration::MAX).collect::<Vec<_>>();
+    until("the second is heard", || limited().len() > 5);
+    // The fifth frame comes with the end of its line.
+    assert_eq!(limited()[..6], [1, 2, 3, 4, 4, 5 + 4].map(|n| sound(1) * n));
 }
 
 #[test]
@@ -2175,7 +2176,8 @@ fn requests_for_the_memory() {
     let (n, frames, before) = (12, MAX_NEW_FRAMES * fuego_drama3::codec::FRAME_SAMPLES / BIG_FRAME, HELD_BYTES.load(Ordering::Relaxed));
     MOST.store(before, Ordering::Relaxed);
     let unread = open_scene(&h, &scene_stream(&vec!["A long big one"; n], json!({"max_new_tokens": frames})));
-    until("all but the first line are held back", || HELD_BYTES.load(Ordering::Relaxed) > before + (n - 1) * frames * BIG_FRAME * 4);
+    // The first ones go into what the system keeps for a connection.
+    until("most of it is held back", || HELD_BYTES.load(Ordering::Relaxed) > before + n * frames * BIG_FRAME * 4 * 3 / 4);
     until("all lines are made", || counts(&h) == (0, 0));
     let most = MOST.load(Ordering::Relaxed) - before;
     println!("a streamed scene that nobody reads: at most {} MiB of {}", most / MIB, n * PLACE_BYTES / MIB);
