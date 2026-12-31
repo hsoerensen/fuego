@@ -19,6 +19,8 @@ const EOS: i32 = 7;
 
 #[derive(Default)]
 struct Seen { encoded: usize, voices: usize, dropped: usize, most: usize, admitted: Vec<usize>, heard: Vec<usize>, refused: usize, params: Vec<SamplerParams>, earlier: Vec<Vec<i32>>, reading: usize, most_reading: usize, prompts: Vec<Duration>, most_voices: usize, transcripts: Vec<String>, limits: Vec<usize>, first_sounds: Vec<usize>, sounded: Vec<Codes>, hold: Option<usize>, hold_voices: bool, hold_streams: bool, hold_whole: bool, hold_reading: bool,
+    /// No line makes the frame at which it would be cut.
+    hold_cuts: bool,
     /// The text of each line that got a place, and how many had one then.
     entered: Vec<(i32, usize)>,
     /// Clips that the encoder has begun.
@@ -150,13 +152,13 @@ impl Engine for Fake {
 
     fn step(&mut self, prompts: Duration) -> Result<Vec<(u64, StepOut)>, String> {
         std::thread::sleep(STEP);
-        let hold_voices = loop {
+        let (hold_voices, hold_cuts) = loop {
             {
                 let mut seen = self.seen.lock().unwrap();
                 seen.stands = seen.stop_at.is_some_and(|n| seen.prompts.len() >= n);
                 if !seen.stands {
                     seen.prompts.push(prompts);
-                    break seen.hold_voices;
+                    break (seen.hold_voices, seen.hold_cuts);
                 }
             }
             std::thread::sleep(Duration::from_millis(1));
@@ -184,6 +186,9 @@ impl Engine for Fake {
             }
             if l.reading > 0 {
                 l.reading -= 1;
+                continue;
+            }
+            if hold_cuts && l.made + 1 == l.limit {
                 continue;
             }
             // As in the engine, the voice comes with the first draw, if that is good.
@@ -346,6 +351,11 @@ impl Host {
     fn let_steps(&self, n: usize) {
         let mut seen = self.seen.lock().unwrap();
         (seen.stop_at, seen.stands) = (Some(seen.prompts.len() + n), false);
+    }
+
+    /// Lines with a limit speak up to the frame before it and then wait.
+    fn hold_cuts(&self, hold: bool) {
+        self.seen.lock().unwrap().hold_cuts = hold;
     }
 
     fn until_the_engine_stands(&self) {
@@ -1089,7 +1099,7 @@ fn a_scene_as_a_stream_begins_while_its_lines_speak_and_holds_back_what_comes_ea
     let mut speaks = open_scene(&h, &scene_stream(&["A long one", "A long two"], json!({})));
     let first = first_said(&mut speaks);
     assert!(first["line"] == 0 && first["audio"].is_string());
-    assert_eq!(counts(&h), (2, 0));
+    until("both speak", || counts(&h) == (2, 0));
     drop(speaks);
     until("both have ended", || counts(&h) == (0, 0));
     // The voice of the first line is not there yet when the others are done.
@@ -1119,14 +1129,19 @@ fn a_line_of_a_streamed_scene_that_is_cut_or_fails_says_so_in_its_place() {
 
 #[test]
 fn a_client_that_leaves_ends_all_lines_of_a_streamed_scene() {
-    let h = host();
+    let h = host_timed(4, 4, HELD);
     let long = scene_stream(&["A long one"; 8], json!({}));
     let mut tcp = open_scene(&h, &long);
     first_said(&mut tcp);
     // No more speak beside a stream, and it takes all places.
     until("four speak", || counts(&h) == (4, 4));
     assert_eq!(post(&h, line("Hello.", 20)).status, 503);
+    // The lines are given up one after another. No step ends meanwhile, or another could get a place.
+    h.let_steps(0);
+    h.until_the_engine_stands();
     drop(tcp);
+    h.until_all_clients_have_left();
+    h.let_all_steps();
     assert_eq!(left_when_idle(&h), 4, "the other four never spoke");
     until("all eight places are free", || post_scene(&h, &with(long.clone(), json!({"max_new_tokens": 3}))).status == 200);
 }
@@ -1676,7 +1691,10 @@ fn a_line_whose_voice_cannot_be_kept_goes_before_later_ones_that_are_read_ahead(
     assert_eq!(post(&h, line("Hello.", 20)).status, 200);
     // While the first speaks, which has much sound, the voices of the others are read. There is no memory to keep 77.
     let scene = with(scene_of(&[20, 77, 30], "A long big one"), json!({"max_new_tokens": 30}));
+    h.hold_cuts(true);
     let made = open_scene(&h, &scene);
+    until("the third is ahead", || h.seen.lock().unwrap().states.len() == 2);
+    h.hold_cuts(false);
     until("all three have spoken", || h.seen.lock().unwrap().admitted.len() == 4 && counts(&h) == (0, 0));
     let made = told(&read(made), 3);
     assert!(made.iter().zip([20, 77, 30]).all(|((sound, _), voice)| sound[..2] == i16::to_le_bytes(voice)));
@@ -1688,7 +1706,12 @@ fn two_scenes_whose_voices_cannot_be_kept_do_not_wait_for_each_other() {
     assert_eq!(post(&h, line("Hello.", 20)).status, 200);
     // Both have a line that is read ahead, behind one that can only be read in a place.
     let limited = |scene| with(scene, json!({"max_new_tokens": 30}));
-    let (a, b) = (open_scene(&h, &limited(scene_of(&[20, 77, 30], "A long big one"))), open_scene(&h, &limited(scene_of(&[77, 31], "One"))));
+    h.hold_cuts(true);
+    let a = open_scene(&h, &limited(scene_of(&[20, 77, 30], "A long big one")));
+    until("its first line speaks", || counts(&h) == (1, 2));
+    let b = open_scene(&h, &limited(scene_of(&[77, 31], "One")));
+    until("a line of each is ahead", || h.seen.lock().unwrap().states.len() == 3);
+    h.hold_cuts(false);
     until("all have spoken", || h.seen.lock().unwrap().admitted.len() == 6 && counts(&h) == (0, 0));
     assert_eq!((told(&read(a), 3).len(), told(&read(b), 2).len()), (3, 2));
 }
@@ -1700,10 +1723,12 @@ fn a_line_that_loses_its_saved_voice_is_read_although_four_later_ones_are_ahead(
         assert_eq!(post(&h, line("Hello.", voice)).status, 200);
     }
     let before = h.seen.lock().unwrap().states.len();
-    let scene = open_scene(&h, &with(scene_of(&[40, 20, 30, 31, 32, 33], "A long big one"), json!({"max_new_tokens": 40})));
+    h.hold_cuts(true);
+    let scene = open_scene(&h, &with(scene_of(&[40, 20, 30, 31, 32, 33], "A long big one"), json!({"max_new_tokens": 30})));
     until("four voices are read ahead", || h.seen.lock().unwrap().states.len() == before + 4);
-    assert_eq!(counts(&h), (1, 5), "the first still speaks");
+    until("the first still speaks", || counts(&h) == (1, 5));
     assert_eq!(delete(&h, json!([reference(&clip_at(20, 0.5, 44_100))])).status, 200);
+    h.hold_cuts(false);
     until("all have spoken", || h.seen.lock().unwrap().admitted.len() == 8 && counts(&h) == (0, 0));
     let made = told(&read(scene), 6);
     assert!(made.iter().zip([40, 20, 30, 31, 32, 33]).all(|((sound, _), voice)| sound[..2] == i16::to_le_bytes(voice)));
@@ -1831,9 +1856,12 @@ fn lines_of_a_streamed_scene_that_nobody_hears_yet_do_not_limit_the_time() {
     let from = steps(&h);
     let both = open_scene(&h, &scene(character("Brann", 21)));
     let limited = || h.seen.lock().unwrap().prompts[from..].iter().copied().filter(|&t| t < Duration::MAX).collect::<Vec<_>>();
-    until("the second is heard", || limited().len() > 5);
-    // The fifth frame comes with the end of its line.
-    assert_eq!(limited()[..6], [1, 2, 3, 4, 4, 5 + 4].map(|n| sound(1) * n));
+    until("the second is heard", || limited().last().is_some_and(|&t| t > sound(20)));
+    // The fifth frame comes with the end of its line. How much the second has then depends on when it came.
+    let mut seen = limited();
+    seen.dedup();
+    assert_eq!(seen[..4], [1, 2, 3, 4].map(|n| sound(1) * n));
+    assert!(seen[4] >= sound(5));
     drop(both);
     until("it is over", || counts(&h) == (0, 0));
     // The turn is that of a line which cannot speak before its voice is read. Nobody hears the third meanwhile.
