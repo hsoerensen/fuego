@@ -1724,14 +1724,17 @@ fn no_mix_of_scenes_stands_still_or_takes_the_place_of_an_earlier_line() {
         assert_eq!(post(&h, line("Hello.", 20)).status, 200);
         h.hold_clips(any(2) == 0);
         let (mut texts, mut clients, mut names) = (Vec::new(), Vec::new(), 'a'..='z');
+        let mut many = false;
         for _ in 0..1 + any(2) {
             // Saved, new, new for several lines, and one that cannot be kept. Some scenes have as many new ones as are read
             // ahead at most, behind two that are saved.
-            let voices: Vec<_> = if any(4) == 0 { vec![20, 20, 30, 31, 32, 33] } else { (0..2 + any(5) as u16).map(|i| [20, 30 + i, 40, 77][any(4) as usize]).collect() };
-            let own: Vec<_> = voices.iter().map(|_| format!("{}{}", ["", "long"][any(2) as usize], names.next().unwrap())).collect();
+            let has_many = any(4) == 0;
+            many |= has_many;
+            let voices: Vec<_> = if has_many { vec![20, 20, 30, 31, 32, 33] } else { (0..2 + any(5) as u16).map(|i| [20, 30 + i, 40, 77][any(4) as usize]).collect() };
+            let own: Vec<_> = voices.iter().map(|_| format!("{}{}", ["", "long"][any(2) as usize | has_many as usize], names.next().unwrap())).collect();
             let characters: Vec<_> = voices.iter().enumerate().map(|(i, v)| character(&i.to_string(), *v)).collect();
             let lines: Vec<_> = own.iter().enumerate().map(|(i, t)| json!({"character": i.to_string(), "input": t})).collect();
-            clients.push(open_scene(&h, &json!({"characters": characters, "lines": lines, "return": "stream", "max_new_tokens": 9})));
+            clients.push(open_scene(&h, &json!({"characters": characters, "lines": lines, "return": "stream", "max_new_tokens": if has_many { 20 } else { 9 }})));
             texts.push(own);
             if any(3) == 0 {
                 let body = with(streamed("z", [20, 31, 77][any(3) as usize]), json!({"stream": any(2) == 0}));
@@ -1748,7 +1751,8 @@ fn no_mix_of_scenes_stands_still_or_takes_the_place_of_an_earlier_line() {
         }
         if any(2) == 0 {
             // The voice that some of the lines count on goes.
-            h.some_health(any(12));
+            let read = || h.seen.lock().unwrap().states.len() > 4 || counts(&h) == (0, 0);
+            if many { until("the new ones are read, or all is over", read) } else { h.some_health(any(12)) }
             assert_eq!(delete(&h, json!([reference(&clip_at(20, 0.5, 44_100))])).status, 200);
         }
         until(&format!("case {case} ends"), || counts(&h) == (0, 0));
