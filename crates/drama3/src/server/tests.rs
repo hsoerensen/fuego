@@ -1693,6 +1693,22 @@ fn two_scenes_whose_voices_cannot_be_kept_do_not_wait_for_each_other() {
     assert_eq!((told(&read(a), 3).len(), told(&read(b), 2).len()), (3, 2));
 }
 
+#[test]
+fn a_line_that_loses_its_saved_voice_is_read_although_four_later_ones_are_ahead() {
+    let h = host_timed(8, 8, Times { beside_streams: 1, ..HELD });
+    for voice in [40, 20] {
+        assert_eq!(post(&h, line("Hello.", voice)).status, 200);
+    }
+    let before = h.seen.lock().unwrap().states.len();
+    let scene = open_scene(&h, &with(scene_of(&[40, 20, 30, 31, 32, 33], "A long big one"), json!({"max_new_tokens": 40})));
+    until("four voices are read ahead", || h.seen.lock().unwrap().states.len() == before + 4);
+    assert_eq!(counts(&h), (1, 5), "the first still speaks");
+    assert_eq!(delete(&h, json!([reference(&clip_at(20, 0.5, 44_100))])).status, 200);
+    until("all have spoken", || h.seen.lock().unwrap().admitted.len() == 8 && counts(&h) == (0, 0));
+    let made = told(&read(scene), 6);
+    assert!(made.iter().zip([40, 20, 30, 31, 32, 33]).all(|((sound, _), voice)| sound[..2] == i16::to_le_bytes(voice)));
+}
+
 /// Many small cases: one or two scenes and a line of another client, with few places. All has to end, and a line that
 /// gets a place leaves one for every earlier line of its scene that gets its own later.
 #[test]
@@ -1709,8 +1725,9 @@ fn no_mix_of_scenes_stands_still_or_takes_the_place_of_an_earlier_line() {
         h.hold_clips(any(2) == 0);
         let (mut texts, mut clients, mut names) = (Vec::new(), Vec::new(), 'a'..='z');
         for _ in 0..1 + any(2) {
-            // Saved, new, new for several lines, and one that cannot be kept.
-            let voices: Vec<_> = (0..2 + any(4) as u16).map(|i| [20, 30 + i, 40, 77][any(4) as usize]).collect();
+            // Saved, new, new for several lines, and one that cannot be kept. Some scenes have as many new ones as are read
+            // ahead at most, behind two that are saved.
+            let voices: Vec<_> = if any(4) == 0 { vec![20, 20, 30, 31, 32, 33] } else { (0..2 + any(5) as u16).map(|i| [20, 30 + i, 40, 77][any(4) as usize]).collect() };
             let own: Vec<_> = voices.iter().map(|_| format!("{}{}", ["", "long"][any(2) as usize], names.next().unwrap())).collect();
             let characters: Vec<_> = voices.iter().enumerate().map(|(i, v)| character(&i.to_string(), *v)).collect();
             let lines: Vec<_> = own.iter().enumerate().map(|(i, t)| json!({"character": i.to_string(), "input": t})).collect();
@@ -1729,8 +1746,13 @@ fn no_mix_of_scenes_stands_still_or_takes_the_place_of_an_earlier_line() {
             h.some_health(any(3));
             h.hold_clips(false);
         }
+        if any(2) == 0 {
+            // The voice that some of the lines count on goes.
+            h.some_health(any(12));
+            assert_eq!(delete(&h, json!([reference(&clip_at(20, 0.5, 44_100))])).status, 200);
+        }
         until(&format!("case {case} ends"), || counts(&h) == (0, 0));
-        clients.into_iter().for_each(|c| drop(read(c)));
+        clients.into_iter().for_each(|c| assert!(read(c).whole, "case {case}"));
         until(&format!("case {case} ends"), || counts(&h) == (0, 0));
         let entered = h.seen.lock().unwrap().entered.clone();
         for scene in &texts {
