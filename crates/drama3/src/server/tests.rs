@@ -2174,11 +2174,14 @@ fn requests_for_the_memory() {
     }
     // The lines of a streamed scene that nobody reads, each with about as much sound as the longest there can be.
     let (n, frames, before) = (12, MAX_NEW_FRAMES * fuego_drama3::codec::FRAME_SAMPLES / BIG_FRAME, HELD_BYTES.load(Ordering::Relaxed));
+    let sounded = || h.seen.lock().unwrap().sounded.len();
+    let all = sounded() + n * frames;
     MOST.store(before, Ordering::Relaxed);
     let unread = open_scene(&h, &scene_stream(&vec!["A long big one"; n], json!({"max_new_tokens": frames})));
     // The first ones go into what the system keeps for a connection.
     until("most of it is held back", || HELD_BYTES.load(Ordering::Relaxed) > before + n * frames * BIG_FRAME * 4 * 3 / 4);
-    until("all lines are made", || counts(&h) == (0, 0));
+    until("all sound is being made", || sounded() == all);
+    assert_eq!(post(&h, line("Hello.", 20)).status, 200, "its sound comes after all of that");
     let most = MOST.load(Ordering::Relaxed) - before;
     println!("a streamed scene that nobody reads: at most {} MiB of {}", most / MIB, n * PLACE_BYTES / MIB);
     assert!(most < n * PLACE_BYTES);

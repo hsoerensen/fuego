@@ -267,7 +267,23 @@ class Answer(http.server.BaseHTTPRequestHandler):
             if beside_streams:
                 self.server.scene_answered.set()
             return
+        if sent.get("return") == "stream":
+            return self.send(200, b"".join(json.dumps(x).encode() + b"\n" for x in self.said(sent, made)), "application/x-ndjson")
         self.send(200, wav(bytes(44100 * sent["pause_ms"] // 1000 * 2).join(b"".join(sound) for _, _, sound in made)), "audio/wav")
+
+    def said(self, sent, made):
+        """What a scene as a stream says"""
+        fault, lines = self.server.fault, []
+        for i, (text, codes, sound) in enumerate(made):
+            most = sent.get("max_new_tokens", len(sound))
+            end = {"take": {"input": text, "codes": codes}} if most >= len(sound) or fault == "cut lines of a streamed scene look complete" else {"error": {"code": "cut"}}
+            if fault == "a streamed scene has other codes" and i == 5 and "take" in end:
+                end = {"take": {"input": text, "codes": codes[::-1]}}
+            sound = [bytes(len(f)) for f in sound] if fault == "a streamed scene has other sound" and i == 5 else sound
+            lines.append([*({"line": i, "audio": base64.b64encode(f).decode()} for f in sound[:most]), {"line": i, "seed": sent["lines"][i]["seed"], **end}])
+        if fault == "a streamed scene is out of order":
+            lines[4:6] = lines[5:3:-1]
+        return [x for line in lines for x in line] + [{"done": True}] * (fault != "a streamed scene has no end")
 
 
 class CheckServer(unittest.TestCase):
@@ -403,6 +419,15 @@ class CheckServer(unittest.TestCase):
 
     def test_streams_beside_a_scene_must_not_end_before_it(self):
         self.assert_fails("streams end before the scene", "the streams spoke")
+
+    def test_a_streamed_scene_has_the_right_lines_in_their_order(self):
+        self.assert_fails("a streamed scene has other codes", "the codes of the line alone")
+        self.assert_fails("a streamed scene has other sound", "the sound of the whole line")
+        self.assert_fails("cut lines of a streamed scene look complete", "lines that are cut say so")
+        for fault in ("a streamed scene is out of order", "a streamed scene has no end"):
+            with self.subTest(fault=fault):
+                status, failed, last = self.run_script(fault)
+                self.assertEqual((status, len(failed), last.split()[0]), (1, 3, "FAILED"), (failed, last))
 
     def test_every_deletion_has_to_succeed(self):
         status, failed, last = self.run_script("deletions fail")

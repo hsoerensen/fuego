@@ -11,6 +11,7 @@ A scene is 12 lines, a different one first each time. A voice is new because its
   four   lines 0 to 3 have four new voices, and so do the lines after them
   late   both voices are saved, but line 8 or line 11 has a new one
   early  a saved voice says one short sentence, and line 1 has a new one
+A line that is cut, a request that fails or an answer that is not complete ends the run.
 `buffer` is how long after the first piece a player has to start so that it never waits for sound: the lines follow each other without a pause.
 `silence` is the longest wait of a player that starts 0.25 s after the first piece, and where it was: inside a line or before its first piece.
 """
@@ -45,7 +46,8 @@ def ask(method, path, sent=None):
     c = http.client.HTTPConnection(where, timeout=300)
     c.request(method, path, sent, {"Content-Type": "application/json"})
     r = c.getresponse()
-    assert r.status == 200, (r.status, r.read()[:300])
+    if r.status != 200:
+        sys.exit(f"STOPPED: a request failed, tell the coordinator: {r.status} {r.read()[:300]}")
     return c, r
 
 
@@ -67,9 +69,15 @@ def play(sent):
     c, r = ask("POST", "/v1/experimental/drama3/scenes", sent)
     came = [(time.perf_counter() - began, said) for said in iter(r.readline, b"")]
     c.close()
-    came = [(at, json.loads(said)) for at, said in came]
-    assert came[-1][1] == {"done": True} and sum("take" in x for _, x in came) == 12, [x for _, x in came if "error" in x]
-    return [(at, x["line"], len(base64.b64decode(x["audio"])) / 2 / 44100) for at, x in came if "audio" in x], came[-1][0]
+    came = [(at, json.loads(said)) for at, said in came]  # after the scene, so that it costs no time
+    if failed := [x for _, x in came if "error" in x]:
+        sys.exit(f"STOPPED: a line failed or was cut, tell the coordinator: {failed}")
+    pieces = [(at, x["line"], len(base64.b64decode(x["audio"])) // 2) for at, x in came if "audio" in x]
+    ends = [(x["line"], len(x["take"]["codes"][0]) * 2048) for _, x in came if "take" in x]
+    in_order = [x["line"] for _, x in came[:-1]] == sorted(x["line"] for _, x in came[:-1]) and all("take" in x for (_, x), (_, then) in zip(came, came[1:]) if x.get("line") != then.get("line"))
+    if came[-1][1] != {"done": True} or not in_order or ends != [(i, sum(n for _, line, n in pieces if line == i)) for i in range(12)]:
+        sys.exit("NOT PASSED: a line is not complete, not in order, or `done` is missing")
+    return [(at, line, n / 44100) for at, line, n in pieces], came[-1][0]
 
 
 def scene_of(kind, turn, seed):
@@ -94,7 +102,7 @@ def scene_of(kind, turn, seed):
 
 served = health()
 assert served["engine"]["commit"] == a.revision and (served["slots"], served["slots_while_streaming"]) == (12, 4), served
-log, out, ok = pathlib.Path(a.log), [], True
+log, out = pathlib.Path(a.log), []
 for turn in range(-1, ROUNDS):  # the first turn only warms up
     for number, kind in enumerate(KINDS):
         warm, body, new = scene_of(kind, max(turn, 0), 100_000 * (turn + 2) + 1000 * number)
@@ -123,7 +131,9 @@ for turn in range(-1, ROUNDS):  # the first turn only warms up
         out.append(x)
         pathlib.Path(a.out).write_text(json.dumps({"server": served, "scenes": out}))
         print(f"{kind:5} {turn}: first sound {first:.3f} s, buffer {buffer * 1e3:.0f} ms, silence {silence * 1e3:.0f} ms {place}; {sound:.1f} s of sound in {ended:.1f} s", flush=True)
+for x in sorted(out, key=lambda x: -x["buffer"])[:3]:
+    print(f"largest: {x['kind']} {x['turn']}, buffer {x['buffer'] * 1e3:.0f} ms")
 for kind in KINDS:
     of = [x for x in out if x["kind"] == kind]
-    print(f"{kind:5}: largest buffer {max(x['buffer'] for x in of) * 1e3:.0f} ms, longest silence {max(x['silence'] for x in of) * 1e3:.0f} ms, first sound {min(x['first'] for x in of):.3f} to {max(x['first'] for x in of):.3f} s")
-sys.exit(0 if len(out) == ROUNDS * len(KINDS) else 1)
+    print(f"{kind:5}: largest buffer {max(x['buffer'] for x in of) * 1e3:.0f} ms, longest silence {max(x['silence'] for x in of) * 1e3:.0f} ms, silence in {sum(x['silence'] > 0 for x in of)} of {len(of)}, first sound {min(x['first'] for x in of):.3f} to {max(x['first'] for x in of):.3f} s")
+print(f"COMPLETE: {len(out)} scenes")

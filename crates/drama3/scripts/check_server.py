@@ -15,14 +15,15 @@ one of the 12 lines is missing, the last line is INCOMPLETE and names what was l
 error that ends the checks early is a failure too, and the last line names it.
 Nobody else may use the server meanwhile: some checks count its lines in /health.
 
-Only a scene with "return": "lines" gives the codes of its lines. For the answers of /v1/audio/speech this script compares the
+Only a scene with "return": "lines" or "stream" gives the codes of its lines. For the answers of /v1/audio/speech this script compares the
 sound instead: byte for byte for whole lines, up to rounding for streamed ones. Not checked here, because no answer shows it:
-- the codes of streamed lines, and of whole ones that speak together outside a scene: `drama3-batch-check` compares the codes of
+- the codes of lines streamed by /v1/audio/speech, and of whole ones that speak together outside a scene: `drama3-batch-check` compares the codes of
   lines alone and together
 - the prompt rows and the settings that the server used: with --program, equal codes stand for them
 - whether the place of a client that left is free again: the tests in src/server/tests.rs show that
 - whether a voice was read or was saved, and so whether a deletion removed it: the tests in src/server/tests.rs count that with a
   stand-in for the engine
+- whether a scene as a stream can be played without a gap: scene_gaps.py beside this script measures that
 - which take a redo heard: its answer does not name it, so this script sees only that the line changed
 - the sound against anything outside the server: with --program the codes are compared, not the sound made of them
 """
@@ -279,6 +280,32 @@ check("scene, single lines: each line as alone", status == 200 and len(made) == 
 status, got = speak_scene(pause_ms=250)
 gap = bytes(44100 // 4 * 2)
 check("scene, one file: the lines with the pause between them", status == 200 and pcm(got) == gap.join(pcm(x[2]) for x in alone))
+
+
+def streamed_scene(**more):
+    """What the answer said about each line, its sound and its end, if the lines came in order, each with its end, and the last word was `done`"""
+    status, got = speak_scene(**{"return": "stream", **more})
+    said = [json.loads(x) for x in got.splitlines()] if status == 200 else []
+    sound, ends = [b""], []
+    for x in said[:-1]:
+        if x["line"] != len(ends):
+            return None
+        if "audio" in x:
+            sound[-1] += base64.b64decode(x["audio"])
+        else:
+            ends.append(x)
+            sound.append(b"")
+    return list(zip(sound, ends)) if said and said[-1] == {"done": True} and len(ends) == n and not sound[-1] else None
+
+
+said = streamed_scene()
+check("scene, streamed: every line in its place, with the codes of the line alone", said is not None and all(
+    x.get("take") == {"input": scene["lines"][i][1], "codes": codes[i]} and x["seed"] == 100 + i for i, (_, x) in enumerate(said)))
+far = [distance(pcm(x[2]), y) if len(pcm(x[2])) == len(y) else 9 for x, (y, _) in zip(alone, said or [])]
+check("  and the sound of the whole line", len(far) == n and max(far) < 0.01, f"largest difference {max(far, default=9):.1e}")
+said = streamed_scene(max_new_tokens=3)
+check("  and lines that are cut say so after their sound", said is not None and all(
+    (len(y), x.get("error", {}).get("code")) == (3 * 4096, "cut") for (y, x), whole in zip(said, codes) if whole and len(whole[0]) > 3))
 other, fresh, redone = single(0, 999), single(0, 999, previous_take=made[0]["take"], fresh=True), single(0, 999, previous_take=made[0]["take"])
 check("a fresh redo hears no earlier take: the line as without one", other[0] == fresh[0] == 200 and other[2] is not None and other[1:3] == fresh[1:3])
 check("a redo hears the earlier take: another line than without it", redone[0] == 200 and redone[2] is not None and redone[2] != other[2])
