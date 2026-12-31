@@ -1660,8 +1660,8 @@ fn sounds(h: &Host, voice: u16) -> bool {
 #[test]
 fn later_lines_of_a_streamed_scene_leave_a_place_for_one_that_waits_for_its_voice() {
     // The new voice is that of the first line, or of the second after a short one.
-    for (voices, first) in [([30, 20, 20, 20, 20, 20], "A long one"), ([20, 30, 20, 20, 20, 20], "One")] {
-        let h = host_timed(12, 24, Times { beside_streams: Some(4), ..USUAL });
+    for ((voices, first), beside_streams) in [([30, 20, 20, 20, 20, 20], "A long one"), ([20, 30, 20, 20, 20, 20], "One")].into_iter().flat_map(|c| [(c, Some(4)), (c, None)]) {
+        let h = host_timed(12, 24, Times { beside_streams, ..USUAL });
         assert_eq!(post(&h, line("Hello.", 20)).status, 200);
         h.hold_clips(true);
         let _scene = open_scene(&h, &scene_of(&voices, first));
@@ -1672,24 +1672,34 @@ fn later_lines_of_a_streamed_scene_leave_a_place_for_one_that_waits_for_its_voic
         assert!(!sounds(&h, 30));
         h.hold_clips(false);
         until("it speaks beside them", || sounds(&h, 30));
-        assert_eq!(counts(&h), (4, left - 1));
+        if beside_streams.is_some() {
+            assert_eq!(counts(&h), (4, left - 1));
+        } else {
+            until("then all speak", || counts(&h) == (3 + left, 0));
+        }
     }
 }
 
 #[test]
 fn lines_of_a_streamed_scene_that_share_a_new_voice_leave_a_place_too() {
-    // While the clock stands, the first line has time to spare for the voice of the second.
-    let h = host_timed(12, 24, Times { beside_streams: Some(4), ..HELD });
-    h.hold_clips(true);
-    let _scene = open_scene(&h, &scene_of(&[30, 31, 30, 30, 30, 30], "A long one"));
-    until("the first clip is being read", || h.seen.lock().unwrap().begun == 1);
-    h.let_one_clip_through();
-    until("three speak", || counts(&h) == (3, 3) && sounds(&h, 30));
-    h.some_steps();
-    assert_eq!(counts(&h), (3, 3), "the fourth place is that of the second line");
-    h.hold_clips(false);
-    until("the second speaks beside them", || sounds(&h, 31));
-    assert_eq!(counts(&h), (4, 2));
+    for beside_streams in [Some(4), None] {
+        // While the clock stands, the first line has time to spare for the voice of the second.
+        let h = host_timed(12, 24, Times { beside_streams, ..HELD });
+        h.hold_clips(true);
+        let _scene = open_scene(&h, &scene_of(&[30, 31, 30, 30, 30, 30], "A long one"));
+        until("the first clip is being read", || h.seen.lock().unwrap().begun == 1);
+        h.let_one_clip_through();
+        until("three speak", || counts(&h) == (3, 3) && sounds(&h, 30));
+        h.some_steps();
+        assert_eq!(counts(&h), (3, 3), "the fourth place is that of the second line");
+        h.hold_clips(false);
+        until("the second speaks beside them", || sounds(&h, 31));
+        if beside_streams.is_some() {
+            assert_eq!(counts(&h), (4, 2));
+        } else {
+            until("then all speak", || counts(&h) == (6, 0));
+        }
+    }
 }
 
 #[test]
@@ -1861,6 +1871,39 @@ fn a_line_with_a_new_voice_that_came_before_a_scene_is_not_overtaken_by_its_late
 }
 
 #[test]
+fn a_scene_does_not_take_all_slots_while_one_of_its_lines_reads_a_new_voice() {
+    let h = host_timed(12, 24, HELD);
+    assert_eq!(post(&h, line("Hello.", 20)).status, 200);
+    h.hold_voices(true);
+    let _scene = open_scene(&h, &scene_of(&[20, 30, 20, 20, 20, 20], "A long one"));
+    until("the second line reads its voice in the fourth place", || counts(&h) == (4, 2));
+    h.some_steps();
+    assert_eq!(counts(&h), (4, 2), "the others wait until it is read");
+    h.hold_voices(false);
+    until("then all speak", || counts(&h) == (6, 0));
+}
+
+#[test]
+fn a_scene_takes_all_slots_only_when_it_is_heard_and_leaves_them_with_its_client() {
+    let h = host_timed(12, 24, HELD);
+    assert_eq!(post(&h, line("Hello.", 20)).status, 200);
+    let from = h.seen.lock().unwrap().rounds.len();
+    let scene = open_scene(&h, &scene_of(&[20; 12], "A long one"));
+    until("all speak and some rest", || counts(&h) == (12, 0) && h.seen.lock().unwrap().rounds.last().unwrap().iter().any(|l| !l.2));
+    {
+        // The step in which a prompt is done, and those before it, come before any sound.
+        let seen = h.seen.lock().unwrap();
+        let before: Vec<_> = seen.rounds[from..].iter().take_while(|r| r.iter().all(|l| !l.1)).map(Vec::len).collect();
+        assert!(!before.is_empty() && before.iter().all(|&n| n <= BESIDE_STREAMS), "nobody hears it yet: {before:?}");
+    }
+    drop(scene);
+    until("all have left", || counts(&h) == (0, 0));
+    assert_eq!(h.seen.lock().unwrap().dropped, 12);
+    let next = scene_stream(&["One"; 14], json!({}));
+    assert!(told(&post_scene(&h, &next), 14).iter().all(|(_, end)| end["take"].is_object()), "and all slots are free");
+}
+
+#[test]
 fn a_scene_with_many_lines_leaves_time_to_read_the_clip_of_another_client() {
     // Without a free slot its voice cannot be read anyway.
     for slots in [12, 8] {
@@ -1889,6 +1932,9 @@ fn a_scene_with_many_lines_leaves_time_to_read_the_clip_of_another_client() {
         h.some_steps();
         assert_eq!(rest(), if slots == 12 { 7 } else { 0 }, "{slots} slots");
         assert_eq!(h.seen.lock().unwrap().begun, 1, "the clip is not read yet");
+        h.passes(Duration::from_millis(200));
+        h.some_steps();
+        assert_eq!(rest(), 7, "200 ms are not enough for all");
         h.hold_cuts(false);
         assert_eq!((scene.join().unwrap().status, read(other).status), (200, 200));
         assert_eq!(h.seen.lock().unwrap().begun, 2);
