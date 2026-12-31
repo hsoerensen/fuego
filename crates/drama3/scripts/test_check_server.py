@@ -37,10 +37,11 @@ SPEAK_ON = (SPEAKS_ON, SPEAKS_ON_SHORT, SPEAKS_ON_LATE_HEALTH, SPEAKS_ON_LATE_SO
 NOT_COUNTED, COUNTED_TWICE, COUNTED_LATE = "a line that left is not counted", "a line that left counts twice", "a line that left counts only after the server was idle"
 STAYS_COUNTED = "a line whose client stays counts as left"
 NO_FIELD, NO_NUMBER = "/health has no `left`", "`left` in /health is no number"
-STAYS_CUT = "the sound of the client that stays breaks off"
+STAYS_CUT, STAYS_SILENT = "the sound of the client that stays breaks off", "the client that stays gets silence of the right length"
 OTHER_COMMIT = "the server is of another commit"
 ALL_AT_THE_END, HEAD_FIRST = "a streamed scene comes in one go at its end", "a streamed scene sends its head at once and the rest at its end"
 LINE_BY_LINE = "a streamed scene sends each line when it is whole"
+CUT_IS_SILENT, SCENE_CUT_IS_SILENT = "a cut stream is silence of the right length", "a cut line of a streamed scene is silence of the right length"
 OTHER_KIND = "a streamed scene has another content type"
 # Seconds from the first sound of a streamed scene to the next.
 FIRST_LINE = 1
@@ -185,6 +186,8 @@ class Answer(http.server.BaseHTTPRequestHandler):
                 if ends_early:
                     self.over()  # the check goes on after the first piece, and does not wait for the end
                 shown = None if ends_early else s.scene_shown if beside_scene else s.streams_shown if together else None
+                if s.fault == (STAYS_SILENT if measured else CUT_IS_SILENT) and most < len(sound):
+                    sound = [bytes(len(f)) for f in sound]
                 self.stream(sound, most, 0 if ends_early or (leaves and s.fault == SPEAKS_ON_SHORT) else 0.025, shown)
             elif most < len(sound):
                 self.over()
@@ -304,7 +307,8 @@ class Answer(http.server.BaseHTTPRequestHandler):
             end = {"take": {"input": text, "codes": codes}} if most >= len(sound) or fault == "cut lines of a streamed scene look complete" else {"error": {"code": "cut"}}
             if fault == "a streamed scene has other codes" and i == 5 and "take" in end:
                 end = {"take": {"input": text, "codes": codes[::-1]}}
-            sound = [bytes(len(f)) for f in sound] if fault == "a streamed scene has other sound" and i == 5 else sound
+            silent = fault == "a streamed scene has other sound" or (fault == SCENE_CUT_IS_SILENT and most < len(sound))
+            sound = [bytes(len(f)) for f in sound] if silent and i == 5 else sound
             lines.append([*({"line": i, "audio": base64.b64encode(f).decode()} for f in sound[:most]), {"line": i, "seed": sent["lines"][i]["seed"], **end}])
         if fault == "a streamed scene is out of order":
             lines[4:6] = lines[5:3:-1]
@@ -449,10 +453,14 @@ class CheckServer(unittest.TestCase):
         self.assert_fails("a streamed scene has other codes", "the codes of the line alone")
         self.assert_fails("a streamed scene has other sound", "the sound of the whole line")
         self.assert_fails("cut lines of a streamed scene look complete", "lines that are cut say so")
+        self.assert_fails(SCENE_CUT_IS_SILENT, "have the sound of the same line uncut until there")
         for fault in ("a streamed scene is out of order", "a streamed scene has no end"):
             with self.subTest(fault=fault):
                 status, failed, last = self.run_script(fault)
-                self.assertEqual((status, len(failed), last.split()[0]), (1, 3, "FAILED"), (failed, last))
+                self.assertEqual((status, len(failed), last.split()[0]), (1, 4, "FAILED"), (failed, last))
+
+    def test_a_cut_stream_has_the_sound_of_its_line(self):
+        self.assert_fails(CUT_IS_SILENT, "has the sound of the same stream uncut until there")
 
     def test_a_streamed_scene_has_to_come_while_it_is_made(self):
         for fault in (ALL_AT_THE_END, HEAD_FIRST):
@@ -517,6 +525,9 @@ class CheckServer(unittest.TestCase):
 
     def test_the_client_that_stays_has_to_get_every_frame_up_to_the_limit(self):
         self.assert_leaving_fails(STAYS_CUT, "the client that stays did not get 22 frames and then a stream that breaks off")
+
+    def test_the_client_that_stays_has_to_get_the_sound_of_its_line(self):
+        self.assert_leaving_fails(STAYS_SILENT, r"its sound is not that of the same stream uncut, difference 1\.0e\+00")
 
     def test_accepted_answers_have_to_come_to_their_end(self):
         self.assert_fails("accepted answers break off", "more requests than places")

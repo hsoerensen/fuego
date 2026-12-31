@@ -15,6 +15,8 @@ A scene is 12 lines, a different one first each time. A voice is new because its
 A line that is cut, a request that fails or an answer that is not complete ends the run.
 `buffer` is how long after the first piece a player has to start so that it never waits for sound: the lines follow each other without a pause.
 `silence` is the longest wait of a player that starts 0.25 s after the first piece, and where it was: inside a line or before its first piece.
+Both count from the first piece, so an answer that comes in one go has neither. FIRST SOUND LATE marks a scene whose first piece came only in the
+second half of the time that the answer took.
 """
 import argparse, array, base64, http.client, io, json, pathlib, random, re, sys, time, urllib.parse, wave
 
@@ -130,13 +132,13 @@ for turn in range(-1, ROUNDS):  # the first turn only warms up
                 if wait > silence:
                     silence, place = wait, f"{'inside' if k and pieces[k - 1][1] == line else 'before'} line {line}"
             sound += seconds
-        x = {"kind": kind, "turn": turn, "first": first, "buffer": buffer, "silence": silence, "where": place, "sound": sound, "ended": ended, "pieces": pieces}
+        x = {"kind": kind, "turn": turn, "first": first, "buffer": buffer, "silence": silence, "where": place, "sound": sound, "ended": ended, "late": first > ended / 2, "pieces": pieces}
         out.append(x)
         pathlib.Path(a.out).write_text(json.dumps({"server": served, "scenes": out}))
-        print(f"{kind:5} {turn}: first sound {first:.3f} s, buffer {buffer * 1e3:.0f} ms, silence {silence * 1e3:.0f} ms {place}; {sound:.1f} s of sound in {ended:.1f} s", flush=True)
+        print(f"{kind:5} {turn}: first sound {first:.3f} s, buffer {buffer * 1e3:.0f} ms, silence {silence * 1e3:.0f} ms {place}; {sound:.1f} s of sound in {ended:.1f} s{', FIRST SOUND LATE' * x['late']}", flush=True)
 for x in sorted((x for x in out if x["kind"] != "early"), key=lambda x: -x["buffer"])[:3]:
     print(f"largest without early: {x['kind']} {x['turn']}, buffer {x['buffer'] * 1e3:.0f} ms")
 for kind in KINDS:
     of = [x for x in out if x["kind"] == kind]
-    print(f"{kind:5}: largest buffer {max(x['buffer'] for x in of) * 1e3:.0f} ms, longest silence {max(x['silence'] for x in of) * 1e3:.0f} ms, silence in {sum(x['silence'] > 0 for x in of)} of {len(of)}, first sound {min(x['first'] for x in of):.3f} to {max(x['first'] for x in of):.3f} s")
+    print(f"{kind:5}: largest buffer {max(x['buffer'] for x in of) * 1e3:.0f} ms, longest silence {max(x['silence'] for x in of) * 1e3:.0f} ms, silence in {sum(x['silence'] > 0 for x in of)} of {len(of)}, first sound {min(x['first'] for x in of):.3f} to {max(x['first'] for x in of):.3f} s{', FIRST SOUND LATE' * any(x['late'] for x in of)}")
 print(f"COMPLETE: {len(out)} scenes")
