@@ -1795,7 +1795,7 @@ fn one_streamed_scene_takes_all_slots_and_its_later_lines_rest_without_sound_in_
     // While the first speaks, which has little sound, it speaks alone, and all go on with the sound of the second.
     assert!(seen.rounds.iter().filter(|r| r.iter().any(|l| !l.2)).all(|r| r.iter().filter(|l| l.2).count() == 1));
     drop(seen);
-    // A number that was set is never exceeded.
+    // With a number that was set, no new line begins beyond it.
     let h = host_timed(12, 24, Times { beside_streams: Some(4), ..HELD });
     assert_eq!(told(&post_scene(&h, &body), 14).len(), 14);
     assert_eq!(all_rounds_are_right(&h, &[texts], "a number"), (0, 0));
