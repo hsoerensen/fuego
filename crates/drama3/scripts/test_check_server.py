@@ -39,6 +39,11 @@ STAYS_COUNTED = "a line whose client stays counts as left"
 NO_FIELD, NO_NUMBER = "/health has no `left`", "`left` in /health is no number"
 STAYS_CUT = "the sound of the client that stays breaks off"
 OTHER_COMMIT = "the server is of another commit"
+ALL_AT_THE_END, HEAD_FIRST = "a streamed scene comes in one go at its end", "a streamed scene sends its head at once and the rest at its end"
+LINE_BY_LINE = "a streamed scene sends each line when it is whole"
+OTHER_KIND = "a streamed scene has another content type"
+# Seconds from the first sound of a streamed scene to the next.
+FIRST_LINE = 1
 LATE_LOOK = "the look at /health that shows the scene beside the streams is answered after the scene"
 
 
@@ -268,8 +273,28 @@ class Answer(http.server.BaseHTTPRequestHandler):
                 self.server.scene_answered.set()
             return
         if sent.get("return") == "stream":
-            return self.send(200, b"".join(json.dumps(x).encode() + b"\n" for x in self.said(sent, made)), "application/x-ndjson")
+            return self.stream_scene([json.dumps(x).encode() + b"\n" for x in self.said(sent, made)], 0 if "max_new_tokens" in sent else FIRST_LINE)
         self.send(200, wav(bytes(44100 * sent["pause_ms"] // 1000 * 2).join(b"".join(sound) for _, _, sound in made)), "audio/wav")
+
+    def stream_scene(self, said, takes):
+        """Each word when it is there, unless the fault says otherwise"""
+        fault = self.server.fault
+        if fault == ALL_AT_THE_END:
+            time.sleep(takes)
+            return self.send(200, b"".join(said), "application/x-ndjson")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json" if fault == OTHER_KIND else "application/x-ndjson")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+        self.close_connection = True
+        if fault == LINE_BY_LINE:
+            ends = [t for t, word in enumerate(said) if b'"audio"' not in word]
+            said = [b"".join(said[a:b]) for a, b in zip([0, *(t + 1 for t in ends)], [t + 1 for t in ends])]
+        for t, word in enumerate(said):
+            if fault == LINE_BY_LINE or t == (0 if fault == HEAD_FIRST else 1):
+                time.sleep(takes / 4 if fault == LINE_BY_LINE else takes)
+            self.wfile.write(b"%x\r\n%s\r\n" % (len(word), word))
+        self.wfile.write(b"0\r\n\r\n")
 
     def said(self, sent, made):
         """What a scene as a stream says"""
@@ -428,6 +453,18 @@ class CheckServer(unittest.TestCase):
             with self.subTest(fault=fault):
                 status, failed, last = self.run_script(fault)
                 self.assertEqual((status, len(failed), last.split()[0]), (1, 3, "FAILED"), (failed, last))
+
+    def test_a_streamed_scene_has_to_come_while_it_is_made(self):
+        for fault in (ALL_AT_THE_END, HEAD_FIRST):
+            with self.subTest(fault=fault):
+                status, failed, last = self.run_script(fault)
+                self.assertEqual((status, len(failed), last.split()[0]), (1, 2, "FAILED"), (failed, last))
+                self.assertIn("its first sound comes while line 0 is made", failed[0])
+                self.assertIn("clearly before the answer ends", failed[1])
+        self.assert_fails(LINE_BY_LINE, "its first sound comes while line 0 is made")
+
+    def test_a_streamed_scene_has_its_content_type(self):
+        self.assert_fails(OTHER_KIND, "the answer is application/x-ndjson  application/json")
 
     def test_every_deletion_has_to_succeed(self):
         status, failed, last = self.run_script("deletions fail")
