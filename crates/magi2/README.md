@@ -50,6 +50,18 @@ CUDA, RDMA and worker control channel errors still end the deployment. When a co
 
 Known limits: ring waits and worker control traffic have no job deadline; a hung worker can leave its TCP connection open. Logs can block if their sink stops draining. Text frames are bounded by the admitted row count, not a separate memory budget. cuBLAS setup does not check every initialization status.
 
+### Approximate denoising step cache (off by default)
+
+For ordinary denoising, omit `compute_steps` and `cache_order` to run the model on every step without allocating a velocity cache. The `single_step_only` diagnostic still computes only step 0. To try approximate denoising, add these fields to the existing request JSON (example for `steps: 16`):
+
+```json
+{"compute_steps":[0,1,2,3,5,7,9,11,13,15],"cache_order":2}
+```
+
+The list contains zero-based model steps, must start at 0, and must be strictly increasing with all indices below `steps`. The final step may be omitted. `single_step_only` cannot be combined with a list. `cache_order` requires a list and can be 0 (hold), 1 (linear), or 2 (quadratic, the default). Skipped steps still take an Euler update, using separate velocity extrapolations on the video and audio grids. With too few or nearly coincident sample times, that modality uses a lower order. No prediction is kept as a history sample. The cache retains up to three past velocity fields per rank in addition to the current computed field.
+
+An admitted explicit plan adds `step_cache` to the job response with `compute_steps`, `cache_order` (requested maximum order), and `approximate` (true if the plan omits steps). On success, `step_times_s` still contains a time for every denoising step. Mixed control protocol versions are refused before jobs are accepted; upgrade all ranks together. Approximate denoising can change picture and sound. Compare it against all-step denoising on your own inputs before relying on it.
+
 ## Check a captured block
 
 ```sh
