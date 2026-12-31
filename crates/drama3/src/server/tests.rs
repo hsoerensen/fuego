@@ -1651,10 +1651,11 @@ fn lines_of_a_streamed_scene_that_nobody_hears_yet_do_not_limit_the_time() {
     h.hold_voices(true);
     let lines = json!([{"character": "Brann", "input": "One"}, {"character": "New", "input": "Two"}, {"character": "Oda", "input": "A long one"}]);
     let _waits = open_scene(&h, &with(scene_stream(&["x"], json!({})), json!({"characters": [character("Brann", 21), character("Oda", 50), character("New", 31)], "lines": lines})));
-    until("only the third speaks", || counts(&h) == (1, 1));
+    let begun = h.seen.lock().unwrap().sounded.len();
+    until("the first is over and the third has much sound", || h.seen.lock().unwrap().sounded.len() > begun + 30);
     let from = steps(&h);
     until("some steps", || steps(&h) > from + 5);
-    assert!(h.seen.lock().unwrap().prompts[from + 1..].iter().all(|&t| t == Duration::MAX));
+    assert!(h.seen.lock().unwrap().prompts[from + 1..].iter().all(|&t| t == Duration::MAX), "the voice of the second is read as fast as it can be");
 }
 
 #[test]

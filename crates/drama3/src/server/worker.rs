@@ -383,7 +383,8 @@ pub const LOST: &str = "the engine failed and has to start again";
 
 /// Sound that every stream could lose before its player has less than `RESERVE`; None if nobody listens.
 fn spare<E: Engine>(speaking: &[Speaking<E>]) -> Option<Duration> {
-    speaking.iter().filter_map(|s| s.job.turn.as_ref().map_or(s.played, |t| t.played(Duration::ZERO))).map(|t| t.saturating_duration_since(Instant::now()).saturating_sub(RESERVE)).min()
+    // A line whose voice is being read has made no sound. If it is its turn in a scene, nothing is more urgent than that.
+    speaking.iter().filter(|s| !s.reads()).filter_map(|s| s.job.turn.as_ref().map_or(s.played, |t| t.played(Duration::ZERO))).map(|t| t.saturating_duration_since(Instant::now()).saturating_sub(RESERVE)).min()
 }
 
 fn take<E: Engine>(
