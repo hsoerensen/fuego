@@ -339,19 +339,26 @@ pub fn run_check(model_dir: &str, request: &str, out: &str, max_seq: usize, join
 
     // 1. All together: frames of the whole line, and the state in the middle.
     let mut table = Vec::new();
-    let mut run = |batch: &mut Drama3Batch, order: &[usize], report: &[usize]| -> Result<Vec<usize>, String> {
+    // `rests` says which lines rest in a step: from its number, the line and the first line that is still there.
+    let mut run_resting = |batch: &mut Drama3Batch, order: &[usize], report: &[usize], rests: &dyn Fn(usize, usize, usize) -> bool| -> Result<Vec<usize>, String> {
         let (mut ids, mut made) = (Vec::new(), BTreeMap::new());
         for &i in order { ids.push((all.admit(batch, i)?, i)) }
-        let mut states: BTreeMap<usize, Vec<bool>> = BTreeMap::new();
-        while !ids.is_empty() {
+        // A line that rests has the same state after each step.
+        let mut seen: BTreeMap<(usize, usize), bool> = BTreeMap::new();
+        for number in 0.. {
+            let Some(first) = ids.iter().map(|x| x.1).min() else { break };
+            ids.iter().for_each(|&(id, i)| { batch.rest(id, rests(number, i, first)); });
             step(batch, &mut made, &mut ids)?;
             for &(id, i) in &ids {
                 let made = made.get(&i).map_or(0, |m| m.frames.len());
                 if let Some((_, alone)) = all.lines[i].states.iter().find(|s| s.0 == made) {
-                    states.entry(i).or_default().push(alone.same_state(&batch.snapshot(id)?));
+                    let same = alone.same_state(&batch.snapshot(id)?);
+                    seen.entry((i, made)).and_modify(|s| *s &= same).or_insert(same);
                 }
             }
         }
+        let mut states: BTreeMap<usize, Vec<bool>> = BTreeMap::new();
+        seen.into_iter().for_each(|((i, _), same)| states.entry(i).or_default().push(same));
         let mut wrong = Vec::new();
         for &i in order {
             let (l, m) = (&all.lines[i], &made[&i]);
@@ -368,6 +375,15 @@ pub fn run_check(model_dir: &str, request: &str, out: &str, max_seq: usize, join
         Ok(wrong)
     };
     let first: Vec<usize> = (0..MAX_LINES).collect();
+    for (what, rests) in [
+        ("each in every third step", (|n, i, _| (n + i) % 3 == 0) as fn(usize, usize, usize) -> bool),
+        ("all but the first in five of six steps", |n, i, first| i != first && n % 6 != 0),
+        ("some before their first frame, some while others end", |n, i, _| if i % 4 == 1 { n < 9 } else { i % 4 == 2 && (STATE_AT + 1..STATE_AT + 200).contains(&n) }),
+    ] {
+        let wrong = run_resting(&mut batch, &first, &[], &rests)?;
+        verdict(&format!("5. twelve lines that rest, {what}, give the bytes of each alone; wrong: {wrong:?}"), wrong.is_empty());
+    }
+    let mut run = |batch: &mut Drama3Batch, order: &[usize], report: &[usize]| run_resting(batch, order, report, &|_, _, _| false);
     let wrong = run(&mut batch, &first, &first)?;
     verdict(&format!("1. twelve lines together give the bytes of each alone; wrong: {wrong:?}"), wrong.is_empty());
     for (lines, order) in later_batches(given) {
@@ -439,6 +455,23 @@ pub fn run_check(model_dir: &str, request: &str, out: &str, max_seq: usize, join
         &format!("4. two lines get a frame in each of the {waited} steps in which a whole prompt is read, also when another is dropped half read; wrong: {wrong:?}"),
         every && waited > 2 && wrong.is_empty(),
     );
+
+    // While a line rests, another is dropped, and a whole prompt is read in its slot.
+    let (mut ids, mut made) = (vec![(all.admit(&mut batch, 0)?, 0), (all.admit(&mut batch, 1)?, 1)], BTreeMap::new());
+    let gone = all.admit(&mut batch, 2)?;
+    ids.push((gone, 2));
+    while made.get(&1).is_none_or(|m: &Made| m.frames.len() < 5) { step(&mut batch, &mut made, &mut ids)? }
+    batch.rest(ids[1].0, true);
+    batch.drop_line(gone);
+    ids.pop();
+    ids.push((whole(&mut batch, 4)?, 4));
+    let rested = made[&1].frames.len();
+    while ids.len() > 1 { step(&mut batch, &mut made, &mut ids)? }
+    let none = made[&1].frames.len() == rested && step(&mut batch, &mut made, &mut ids).is_ok() && made[&1].frames.len() == rested;
+    batch.rest(ids[0].0, false);
+    while !ids.is_empty() { step(&mut batch, &mut made, &mut ids)? }
+    let wrong: Vec<_> = [0, 1, 4].into_iter().filter(|i| !all.agrees(*i, &made[i])).collect();
+    verdict(&format!("5. a line that rests until all others have ended makes no frame meanwhile, and then its own bytes; wrong: {wrong:?}"), none && wrong.is_empty());
 
     // While two lines speak: one line reads a voice in many steps. Then a spoiled line and a healthy one read
     // their text together; the fault shows at the first pause, and another line takes the slot at once. The runner
