@@ -1799,19 +1799,26 @@ fn lines_of_others_wait_their_turn_beside_a_scene_that_takes_all_slots() {
     let singles = |h: &Host| (0..5).map(|i| open(h.at, "application/json", with(streamed(&format!("long {i}"), 20), json!({"max_new_tokens": 40})).to_string().as_bytes())).collect::<Vec<_>>();
     for others in ["both scenes at once", "a scene later", "single lines", "single lines before it"] {
         let h = host_timed(12, 48, HELD);
+        // Long lines stand before their last frame until all are there, however slow the machine is.
+        h.hold_cuts(true);
         let mut clients = if others == "single lines before it" { singles(&h) } else { Vec::new() };
         if !clients.is_empty() {
             until("they speak", || counts(&h) == (4, 1));
         }
         clients.push(open_scene(&h, &first));
-        if others.ends_with("later") || others == "single lines" {
-            until("the scene has all slots", || counts(&h).0 == 12);
+        let later = others.ends_with("later") || others == "single lines";
+        if later {
+            until("the scene has all slots", || counts(&h) == (12, 1));
         }
         match others {
             "single lines" => clients.extend(singles(&h)),
             "single lines before it" => {}
             _ => clients.push(open_scene(&h, &second)),
         }
+        if later {
+            until("the others wait", || counts(&h) == (12, if others == "single lines" { 6 } else { 15 }));
+        }
+        h.hold_cuts(false);
         // Everybody is read at once, so that nobody is given up. Single lines are cut, and so break off.
         std::thread::scope(|s| clients.into_iter().for_each(|c| { s.spawn(|| read(c)); }));
         until("all is over", || counts(&h) == (0, 0));
@@ -1819,7 +1826,7 @@ fn lines_of_others_wait_their_turn_beside_a_scene_that_takes_all_slots() {
         assert!(wide > 0, "{others}: a scene never had the places for itself");
         let entered: Vec<_> = h.seen.lock().unwrap().entered.iter().map(|e| e.0).collect();
         let at = |t: &str| entered.iter().position(|e| *e == mark(t)).unwrap();
-        if others == "single lines" || others == "a scene later" {
+        if later {
             let other = if others == "single lines" { "long 0" } else { b[0].as_str() };
             assert!(a.iter().all(|t| at(t) < at(other)), "{others}: the lines that came first begin first");
         }
