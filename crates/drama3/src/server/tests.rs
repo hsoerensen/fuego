@@ -1661,7 +1661,7 @@ fn sounds(h: &Host, voice: u16) -> bool {
 fn later_lines_of_a_streamed_scene_leave_a_place_for_one_that_waits_for_its_voice() {
     // The new voice is that of the first line, or of the second after a short one.
     for (voices, first) in [([30, 20, 20, 20, 20, 20], "A long one"), ([20, 30, 20, 20, 20, 20], "One")] {
-        let h = host_with(12, 24);
+        let h = host_timed(12, 24, Times { beside_streams: Some(4), ..USUAL });
         assert_eq!(post(&h, line("Hello.", 20)).status, 200);
         h.hold_clips(true);
         let _scene = open_scene(&h, &scene_of(&voices, first));
@@ -1679,7 +1679,7 @@ fn later_lines_of_a_streamed_scene_leave_a_place_for_one_that_waits_for_its_voic
 #[test]
 fn lines_of_a_streamed_scene_that_share_a_new_voice_leave_a_place_too() {
     // While the clock stands, the first line has time to spare for the voice of the second.
-    let h = host_timed(12, 24, HELD);
+    let h = host_timed(12, 24, Times { beside_streams: Some(4), ..HELD });
     h.hold_clips(true);
     let _scene = open_scene(&h, &scene_of(&[30, 31, 30, 30, 30, 30], "A long one"));
     until("the first clip is being read", || h.seen.lock().unwrap().begun == 1);
@@ -1788,7 +1788,8 @@ fn one_streamed_scene_takes_all_slots_and_its_later_lines_rest_without_sound_in_
     // A number that was set is never exceeded.
     let h = host_timed(12, 24, Times { beside_streams: Some(4), ..HELD });
     assert_eq!(told(&post_scene(&h, &body), 14).len(), 14);
-    assert_eq!((h.seen.lock().unwrap().most, all_rounds_are_right(&h, &[texts], "a number")), (4, (0, 0)));
+    assert_eq!(all_rounds_are_right(&h, &[texts], "a number"), (0, 0));
+    assert_eq!(h.seen.lock().unwrap().most, 4);
 }
 
 #[test]
@@ -1828,7 +1829,7 @@ fn lines_of_others_wait_their_turn_beside_a_scene_that_takes_all_slots() {
 #[test]
 fn a_line_with_a_new_voice_that_came_before_a_scene_is_not_overtaken_by_its_later_lines() {
     let h = host_timed(12, 48, HELD);
-    assert_eq!(post(&h, line("Hello.", 20)).status, 200);
+    assert_eq!(post(&h, line("Hello.", 50)).status, 200, "the voice of the scene is saved");
     h.hold_clips(true);
     let earlier = open(h.at, "application/json", with(streamed("long before", 30), json!({"max_new_tokens": 40})).to_string().as_bytes());
     until("it waits for its clip", || counts(&h) == (0, 1));
@@ -1845,6 +1846,41 @@ fn a_line_with_a_new_voice_that_came_before_a_scene_is_not_overtaken_by_its_late
     let at = |t: &str| entered.iter().position(|e| *e == mark(t)).unwrap();
     assert!(at("long before") < at(&texts[4]), "{entered:?}");
     assert!(all_rounds_are_right(&h, &[texts], "after it").0 > 0, "then the scene takes them");
+}
+
+#[test]
+fn a_scene_with_many_lines_leaves_time_to_read_the_clip_of_another_client() {
+    // Without a free slot its voice cannot be read anyway.
+    for slots in [12, 8] {
+        let h = host_timed(slots, 48, HELD);
+        // The clip of half a second takes 100 ms, so one of 2.5 s needs half a second in advance.
+        h.hold_clips(true);
+        let first = open(h.at, "application/json", line("Hello.", 50).to_string().as_bytes());
+        until("its clip is being read", || h.seen.lock().unwrap().begun == 1);
+        h.passes(Duration::from_millis(100));
+        h.hold_clips(false);
+        assert_eq!(read(first).status, 200);
+        // Every line makes one frame and stands before its second. That of the first is the only one that is heard.
+        h.hold_cuts(true);
+        let texts = ["big one", "long b", "long c", "long d", "long e", "long f", "long g", "long h"];
+        let scene = open_scene(&h, &scene_stream(&texts, json!({"max_new_tokens": 2})));
+        let scene = std::thread::spawn(move || read(scene));
+        until("all speak", || counts(&h) == (8, 0));
+        let sound = Duration::from_secs(1) * BIG_FRAME as u32 / SAMPLE_RATE;
+        h.passes(sound - Duration::from_millis(400));
+        let rest = || h.seen.lock().unwrap().rounds.last().unwrap().iter().filter(|l| !l.2).count();
+        h.some_steps();
+        assert_eq!(rest(), 0, "400 ms are enough for all");
+        let body = with(streamed("other", 30), json!({"references": [reference(&clip_at(30, 2.5, 44_100))]}));
+        let other = open(h.at, "application/json", body.to_string().as_bytes());
+        until("it waits", || counts(&h) == (8, 1));
+        h.some_steps();
+        assert_eq!(rest(), if slots == 12 { 7 } else { 0 }, "{slots} slots");
+        assert_eq!(h.seen.lock().unwrap().begun, 1, "the clip is not read yet");
+        h.hold_cuts(false);
+        assert_eq!((scene.join().unwrap().status, read(other).status), (200, 200));
+        assert_eq!(h.seen.lock().unwrap().begun, 2);
+    }
 }
 
 /// Many small cases: one or two scenes and a line of another client, with few places. All has to end, and a line that
