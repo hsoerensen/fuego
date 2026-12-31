@@ -330,6 +330,11 @@ struct Waiting<E: Engine> {
 }
 
 impl<E: Engine> Waiting<E> {
+    /// Its voice was read or is being read before it has a place.
+    fn is_ahead(&self) -> bool {
+        self.reading.is_some() || self.state.is_some()
+    }
+
     fn new(line: u64, job: Job) -> Self {
         Self { line, job, asked: 0, parts: Vec::new(), references: None, reading: None, not_ahead: false, state: None, times: Times::default() }
     }
@@ -556,7 +561,7 @@ fn start<E: Engine>(
     let mut held = false;
     while at < waiting.len() && room(engine, waiting, speaking) > 0 {
         let is_ready = waiting[at].state.is_some() || voices.has(&waiting[at].job.line.voice);
-        if is_ready && before_in_scene(waiting, at).count() >= room(engine, waiting, speaking) {
+        if is_ready && first(waiting, at, false).count() >= room(engine, waiting, speaking) {
             at += 1;
             continue;
         }
@@ -661,7 +666,6 @@ fn read_voices<E: Engine>(
     }
     let new = ready;
     // Lines with the same voice go with the first, as far as there are places: the engine reads it once for all.
-    let places = places.saturating_sub(ahead_of(waiting)); // those whose voice was read ahead come first
     let mut with_text = new.clone();
     for &first in &new {
         let (voice, references) = (waiting[first].job.line.voice, waiting[first].references.clone());
@@ -673,14 +677,10 @@ fn read_voices<E: Engine>(
         }
     }
     with_text.sort_unstable();
-    let mut left = places;
     let mut entering = Vec::new();
     for at in with_text {
-        // Those that are ahead have their places already.
-        let waits = |&e: &usize| waiting[e].state.is_none() && waiting[e].reading.is_none() && !entering.contains(&e);
-        if left > before_in_scene(waiting, at).filter(waits).count() {
+        if entering.len() + first(waiting, at, true).filter(|e| !entering.contains(e)).count() < places {
             entering.push(at);
-            left -= 1;
         }
     }
     let with_text = entering;
@@ -718,12 +718,19 @@ fn read_voices<E: Engine>(
     Ok(())
 }
 
-/// The earlier lines of the same streamed scene that wait too. Later ones leave a place for each, because they are heard
-/// after them.
-fn before_in_scene<E: Engine>(waiting: &VecDeque<Waiting<E>>, at: usize) -> impl Iterator<Item = usize> + '_ {
-    let scene = |w: &Waiting<E>| w.job.turn.as_ref().map(|t| Arc::as_ptr(&t.scene));
-    let own = scene(&waiting[at]);
-    (0..at).filter(move |&e| own.is_some() && scene(&waiting[e]) == own)
+/// The waiting lines for which line `at` leaves a place: the earlier ones of its streamed scene, because it is heard after
+/// them. If its voice `is_new`, also those of others whose voice was read ahead, unless they leave a place themselves for a
+/// line that has none yet.
+fn first<E: Engine>(waiting: &VecDeque<Waiting<E>>, at: usize, is_new: bool) -> impl Iterator<Item = usize> + '_ {
+    let same_scene = |a: usize, b: usize| match (&waiting[a].job.turn, &waiting[b].job.turn) {
+        (Some(a), Some(b)) => Arc::ptr_eq(&a.scene, &b.scene),
+        _ => false,
+    };
+    (0..waiting.len()).filter(move |&o| if same_scene(o, at) {
+        o < at
+    } else {
+        is_new && waiting[o].is_ahead() && (0..o).all(|e| !same_scene(e, o) || waiting[e].is_ahead())
+    })
 }
 
 /// A stream that waits counts too, or it would never find room.
@@ -733,7 +740,7 @@ fn has_streams<E: Engine>(waiting: &VecDeque<Waiting<E>>, speaking: &[Speaking<E
 
 /// Lines whose voice was read or is being read before they have a place.
 fn ahead_of<E: Engine>(waiting: &VecDeque<Waiting<E>>) -> usize {
-    waiting.iter().filter(|w| w.reading.is_some() || w.state.is_some()).count()
+    waiting.iter().filter(|w| w.is_ahead()).count()
 }
 
 /// Takes the voices that a step has read ahead, and frees their slots.
