@@ -70,6 +70,8 @@ pub trait Engine {
     /// Any error here ends the engine. A new line may give nothing for some steps, while its prompt is read.
     /// `prompts` is about how long the speaking lines wait for the prompts of others.
     fn step(&mut self, prompts: Duration) -> Result<Vec<(Self::Id, StepOut)>, String>;
+    /// The line makes no frames in the next steps, or goes on. That changes nothing in what it says.
+    fn rest(&mut self, id: Self::Id, rests: bool);
     fn drop_line(&mut self, id: Self::Id);
     /// Samples that the sound of a frame will have.
     fn samples_of(&self, _frame: &Codes) -> usize {
@@ -435,7 +437,7 @@ fn take<E: Engine>(
 /// keep up with playback.
 #[allow(clippy::too_many_arguments)]
 pub fn run<E: Engine, C: Clips>(
-    engine: E, encoder: C, decoder: impl Decoder, cx: &Context, asks: mpsc::Receiver<Ask>, load: &Load, keep: Duration, beside_streams: usize, waits: Waits,
+    engine: E, encoder: C, decoder: impl Decoder, cx: &Context, asks: mpsc::Receiver<Ask>, load: &Load, keep: Duration, beside_streams: Option<usize>, waits: Waits,
 ) -> Result<(), String> {
     let clock = &tokio::runtime::Handle::current();
     std::thread::scope(|s| {
@@ -461,7 +463,7 @@ pub fn run<E: Engine, C: Clips>(
 
 #[allow(clippy::too_many_arguments)]
 fn speak<E: Engine>(
-    mut engine: E, queue: &ClipQueue, cx: &Context, asks: mpsc::Receiver<Ask>, load: &Load, keep: Duration, beside_streams: usize, waits: Waits, work: mpsc::Sender<Work>,
+    mut engine: E, queue: &ClipQueue, cx: &Context, asks: mpsc::Receiver<Ask>, load: &Load, keep: Duration, beside_streams: Option<usize>, waits: Waits, work: mpsc::Sender<Work>,
 ) -> Result<(), String> {
     let mut waiting: VecDeque<Waiting<E>> = VecDeque::new();
     let mut speaking: Vec<Speaking<E>> = Vec::new();
@@ -470,6 +472,7 @@ fn speak<E: Engine>(
     let (mut lines, mut left) = (0, 0u32);
     let mut idle = true;
     let mut gather = Gather::new(waits.gather);
+    let beside_streams = beside_streams.unwrap_or(super::BESIDE_STREAMS);
     loop {
         load.now(speaking.len(), waiting.len(), left);
         let expires = voices.expire(keep);

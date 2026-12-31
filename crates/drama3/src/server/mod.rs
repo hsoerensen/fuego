@@ -467,7 +467,8 @@ fn router(server: Server) -> Router {
         .with_state(server)
 }
 
-struct Setup { slots: usize, beside_streams: usize, queue: usize, keep_voices: Duration, waits: Waits }
+/// `beside_streams` is None if nobody set it: `BESIDE_STREAMS`, and all slots for one streamed scene alone.
+struct Setup { slots: usize, beside_streams: Option<usize>, queue: usize, keep_voices: Duration, waits: Waits }
 
 /// Marks the engine as stopped, however its thread ends.
 struct Alive(Arc<Load>);
@@ -511,7 +512,7 @@ async fn run<E: Engine, C: Clips, D: Decoder>(
     }
     let all_places = setup.slots + setup.queue;
     let server = Server {
-        asks, cx, load: counts, slots: setup.slots, beside_streams: setup.beside_streams, places: Arc::new(Semaphore::new(all_places)), all_places, bodies: connection::room_for_bodies(),
+        asks, cx, load: counts, slots: setup.slots, beside_streams: setup.beside_streams.unwrap_or(BESIDE_STREAMS), places: Arc::new(Semaphore::new(all_places)), all_places, bodies: connection::room_for_bodies(),
         parsers: Arc::new(Semaphore::new(PARSERS)), idle: listener.idle(), is_local: is_local(at.ip()),
     };
     axum::serve(listener, router(server).into_make_service_with_connect_info::<Conn>()).await.map_err(|e| e.to_string())
@@ -550,6 +551,10 @@ impl Engine for Native {
 
     fn step(&mut self, prompts: Duration) -> Result<Vec<(LineId, StepOut)>, String> {
         Ok(self.0.step(prompts)?)
+    }
+
+    fn rest(&mut self, id: LineId, rests: bool) {
+        self.0.rest(id, rests);
     }
 
     fn drop_line(&mut self, id: LineId) {
@@ -623,7 +628,7 @@ pub fn joined_products(value: &str) -> Result<bool, String> {
 }
 
 #[derive(Debug)]
-pub struct Options { model_dir: String, codec_dir: String, bind: String, slots: usize, beside_streams: usize, queue: usize, max_seq: usize, voice_minutes: usize, bf16_encoder: Option<String>, joined: bool }
+pub struct Options { model_dir: String, codec_dir: String, bind: String, slots: usize, beside_streams: Option<usize>, queue: usize, max_seq: usize, voice_minutes: usize, bf16_encoder: Option<String>, joined: bool }
 
 fn check_bind(value: &str) -> Result<(), String> {
     if value.parse::<SocketAddr>().is_ok() {
@@ -670,7 +675,7 @@ fn unknown_option(option: &str, position: usize) -> String {
 impl Options {
     pub fn read(args: &[String]) -> Result<Self, String> {
         let (mut model_dir, mut codec_dir, mut bf16_encoder, mut joined) = (None, None, None, false);
-        let (mut bind, mut slots, mut beside_streams, mut queue, mut max_seq, mut voice_minutes) = ("127.0.0.1:8080".to_string(), MAX_LINES, BESIDE_STREAMS, 24, 4096, VOICE_MINUTES);
+        let (mut bind, mut slots, mut beside_streams, mut queue, mut max_seq, mut voice_minutes) = ("127.0.0.1:8080".to_string(), MAX_LINES, None, 24, 4096, VOICE_MINUTES);
         let mut i = 0;
         while i < args.len() {
             let option = &args[i];
@@ -696,7 +701,7 @@ impl Options {
                     bind = value.clone();
                 }
                 "--slots" => slots = number()?,
-                "--slots-while-streaming" => beside_streams = number()?,
+                "--slots-while-streaming" => beside_streams = Some(number()?),
                 "--queue" => queue = number()?,
                 "--max-seq" => max_seq = number()?,
                 "--voice-minutes" => voice_minutes = number()?,
@@ -705,7 +710,7 @@ impl Options {
             i += 2;
         }
         let (Some(model_dir), Some(codec_dir)) = (model_dir, codec_dir) else { return Err("needs --model-dir and --codec-dir".into()) };
-        if !(1..=MAX_LINES).contains(&slots) || !(1..=MAX_LINES).contains(&beside_streams) || queue > 1024 || voice_minutes > 7 * 24 * 60 {
+        if !(1..=MAX_LINES).contains(&slots) || !(1..=MAX_LINES).contains(&beside_streams.unwrap_or(1)) || queue > 1024 || voice_minutes > 7 * 24 * 60 {
             return Err(format!("--slots and --slots-while-streaming must be 1 to {MAX_LINES}, --queue at most 1024 and --voice-minutes at most a week"));
         }
         if max_seq == 0 {
@@ -728,7 +733,7 @@ pub fn help_requested(args: &[String]) -> bool {
 
 /// Help for `fuego-drama3 serve`.
 pub fn usage() -> &'static str {
-    "Usage: fuego-drama3 serve --model-dir DIR --codec-dir DIR [OPTIONS]\nOptions:\n  --model-dir DIR                 Model directory (required)\n  --codec-dir DIR                 Codec directory (required)\n  --bind HOST:PORT                HTTP listener address (default: 127.0.0.1:8080)\n  --slots N                       Lines that speak at once, 1 to 12 (default: 12)\n  --slots-while-streaming N       The same while one line streams, 1 to 12 (default: 4)\n  --queue N                       Requests that may wait, at most 1024 (default: 24)\n  --max-seq N                     Rows of one line, prompt and speech (default: 4096)\n  --voice-minutes N               Saved-voice lifetime, at most one week (default: 15)\n  --bf16-encoder DIR              Clip codes as SGLang-Omni gives them (default: the exact ones)\n  --prompt-products per-piece|joined\n                                  Prompt product mode (default: per-piece)\n  -h, --help, help                Show help\n"
+    "Usage: fuego-drama3 serve --model-dir DIR --codec-dir DIR [OPTIONS]\nOptions:\n  --model-dir DIR                 Model directory (required)\n  --codec-dir DIR                 Codec directory (required)\n  --bind HOST:PORT                HTTP listener address (default: 127.0.0.1:8080)\n  --slots N                       Lines that speak at once, 1 to 12 (default: 12)\n  --slots-while-streaming N       The same while one line streams, 1 to 12 (default: 4, and all slots\n                                  for a single streamed scene with enough sound in advance;\n                                  a number set here is never exceeded)\n  --queue N                       Requests that may wait, at most 1024 (default: 24)\n  --max-seq N                     Rows of one line, prompt and speech (default: 4096)\n  --voice-minutes N               Saved-voice lifetime, at most one week (default: 15)\n  --bf16-encoder DIR              Clip codes as SGLang-Omni gives them (default: the exact ones)\n  --prompt-products per-piece|joined\n                                  Prompt product mode (default: per-piece)\n  -h, --help, help                Show help\n"
 }
 
 fn listener_start(addr: SocketAddr) -> (String, Option<&'static str>) {

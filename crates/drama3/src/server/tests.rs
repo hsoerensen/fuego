@@ -19,6 +19,8 @@ const EOS: i32 = 7;
 
 #[derive(Default)]
 struct Seen { encoded: usize, voices: usize, dropped: usize, most: usize, admitted: Vec<usize>, heard: Vec<usize>, refused: usize, params: Vec<SamplerParams>, earlier: Vec<Vec<i32>>, reading: usize, most_reading: usize, prompts: Vec<Duration>, most_voices: usize, transcripts: Vec<String>, limits: Vec<usize>, first_sounds: Vec<usize>, sounded: Vec<Codes>, hold: Option<usize>, hold_voices: bool, hold_streams: bool, hold_whole: bool, hold_reading: bool,
+    /// For every step: the text of each line that has a slot, whether its prompt is read, and whether it makes a frame.
+    rounds: Vec<Vec<(i32, bool, bool)>>,
     /// No line makes the frame at which it would be cut.
     hold_cuts: bool,
     /// The text of each line that got a place, and how many had one then.
@@ -32,7 +34,7 @@ struct Seen { encoded: usize, voices: usize, dropped: usize, most: usize, admitt
     /// The engine makes this many steps in all, and whether it stands at the next one now.
     stop_at: Option<usize>, stands: bool }
 
-struct Talker { id: u64, voice: i32, text: i32, kind: i32, limit: usize, made: usize, long: bool, odd: Option<&'static str>, reading: usize, new_voice: bool, keeps: bool, since: usize }
+struct Talker { id: u64, voice: i32, text: i32, kind: i32, limit: usize, made: usize, long: bool, odd: Option<&'static str>, reading: usize, new_voice: bool, keeps: bool, since: usize, rests: bool }
 
 /// A voice is read in one step, unless a test holds it.
 struct Fake { slots: usize, next: u64, lines: Vec<Talker>, seen: Arc<Mutex<Seen>>, steps: usize, voices: Vec<HalfRead>, kept: Vec<(u64, i32)> }
@@ -141,7 +143,7 @@ impl Engine for Fake {
         }
         assert!(self.free_slots() > 0);
         self.next += 1;
-        self.lines.push(Talker { id: self.next, voice: **voice, text: mark(text), kind: ["big", "deaf", "crash"].iter().position(|w| text.contains(w)).map_or(0, |at| at as i32 + 1), limit, made: 0, long: text.contains("long"), odd, reading: 3, new_voice: false, keeps: false, since: self.steps });
+        self.lines.push(Talker { id: self.next, voice: **voice, text: mark(text), kind: ["big", "deaf", "crash"].iter().position(|w| text.contains(w)).map_or(0, |at| at as i32 + 1), limit, made: 0, long: text.contains("long"), odd, reading: 3, new_voice: false, keeps: false, since: self.steps, rests: false });
         let mut seen = self.seen.lock().unwrap();
         seen.most = seen.most.max(self.lines.len());
         seen.admitted.push(self.steps);
@@ -173,6 +175,7 @@ impl Engine for Fake {
         // As in the engine, a prompt takes some steps, in which its line gives nothing.
         self.kept.clear();
         let mut read = None;
+        self.seen.lock().unwrap().rounds.push(self.lines.iter().map(|l| (l.text, !l.new_voice && l.reading == 0, !l.rests)).collect());
         for l in &mut self.lines {
             if l.new_voice {
                 // One voice in a step, for all who share it.
@@ -188,7 +191,7 @@ impl Engine for Fake {
                 l.reading -= 1;
                 continue;
             }
-            if hold_cuts && l.made + 1 == l.limit {
+            if l.rests || hold_cuts && l.made + 1 == l.limit {
                 continue;
             }
             // As in the engine, the voice comes with the first draw, if that is good.
@@ -226,6 +229,10 @@ impl Engine for Fake {
 
     fn samples_of(&self, frame: &Codes) -> usize {
         if frame[2] == 1 { BIG_FRAME } else { FRAME }
+    }
+
+    fn rest(&mut self, id: u64, rests: bool) {
+        self.lines.iter_mut().filter(|l| l.id == id).for_each(|l| l.rests = rests);
     }
 
     fn drop_line(&mut self, id: u64) {
@@ -429,9 +436,9 @@ const FOR_EVER: Duration = Duration::from_secs(24 * 60 * 60);
 const KEEP: Duration = Duration::from_secs(VOICE_MINUTES as u64 * 60);
 
 /// What a test may change: the waits of the engine, how long a sound takes, whether the clock stands, and the lines beside a stream.
-struct Times { waits: Waits, sound: Duration, held: bool, beside_streams: usize }
+struct Times { waits: Waits, sound: Duration, held: bool, beside_streams: Option<usize> }
 
-const USUAL: Times = Times { waits: worker::WAITS, sound: Duration::ZERO, held: false, beside_streams: BESIDE_STREAMS };
+const USUAL: Times = Times { waits: worker::WAITS, sound: Duration::ZERO, held: false, beside_streams: None };
 
 /// The clock of the server stands until the test moves it with `passes`. Its limits are the real ones.
 const HELD: Times = Times { waits: Waits { ask: ask_by_the_clock, ..worker::WAITS }, held: true, ..USUAL };
@@ -1148,7 +1155,7 @@ fn a_client_that_leaves_ends_all_lines_of_a_streamed_scene() {
 
 #[test]
 fn a_scene_as_a_stream_leaves_few_lines_speaking() {
-    let h = host_with(12, 24);
+    let h = host_timed(12, 24, Times { beside_streams: Some(4), ..USUAL });
     let mut scene = open_scene(&h, &scene_stream(&["A long one"; 6], json!({})));
     first_said(&mut scene);
     let whole = open(h.at, "application/json", line("A long one", 20).to_string().as_bytes());
@@ -1687,7 +1694,7 @@ fn lines_of_a_streamed_scene_that_share_a_new_voice_leave_a_place_too() {
 
 #[test]
 fn a_line_whose_voice_cannot_be_kept_goes_before_later_ones_that_are_read_ahead() {
-    let h = host_timed(4, 8, Times { beside_streams: 1, ..HELD });
+    let h = host_timed(4, 8, Times { beside_streams: Some(1), ..HELD });
     assert_eq!(post(&h, line("Hello.", 20)).status, 200);
     // While the first speaks, which has much sound, the voices of the others are read. There is no memory to keep 77.
     let scene = with(scene_of(&[20, 77, 30], "A long big one"), json!({"max_new_tokens": 30}));
@@ -1702,7 +1709,7 @@ fn a_line_whose_voice_cannot_be_kept_goes_before_later_ones_that_are_read_ahead(
 
 #[test]
 fn two_scenes_whose_voices_cannot_be_kept_do_not_wait_for_each_other() {
-    let h = host_timed(8, 8, Times { beside_streams: 1, ..HELD });
+    let h = host_timed(8, 8, Times { beside_streams: Some(1), ..HELD });
     assert_eq!(post(&h, line("Hello.", 20)).status, 200);
     // Both have a line that is read ahead, behind one that can only be read in a place.
     let limited = |scene| with(scene, json!({"max_new_tokens": 30}));
@@ -1718,7 +1725,7 @@ fn two_scenes_whose_voices_cannot_be_kept_do_not_wait_for_each_other() {
 
 #[test]
 fn a_line_that_loses_its_saved_voice_is_read_although_four_later_ones_are_ahead() {
-    let h = host_timed(8, 8, Times { beside_streams: 1, ..HELD });
+    let h = host_timed(8, 8, Times { beside_streams: Some(1), ..HELD });
     for voice in [40, 20] {
         assert_eq!(post(&h, line("Hello.", voice)).status, 200);
     }
@@ -1734,6 +1741,90 @@ fn a_line_that_loses_its_saved_voice_is_read_although_four_later_ones_are_ahead(
     assert!(made.iter().zip([40, 20, 30, 31, 32, 33]).all(|((sound, _), voice)| sound[..2] == i16::to_le_bytes(voice)));
 }
 
+/// Looks at every step of a server that nobody told how many lines speak beside streams. Lines of two clients speak only
+/// if there are no more than four, and the first line of a scene that has a slot always goes on. Says in how many steps
+/// more than four spoke, and in how many some of them rested.
+fn all_rounds_are_right(h: &Host, scenes: &[Vec<String>], what: &str) -> (usize, usize) {
+    let (mut wide, mut rested) = (0, 0);
+    let scene_of = |text: i32| scenes.iter().position(|s| s.iter().any(|t| mark(t) == text));
+    for round in &h.seen.lock().unwrap().rounds {
+        let of: Vec<_> = round.iter().map(|l| scene_of(l.0)).collect();
+        let alone = of.iter().all(|s| s.is_some() && *s == of[0]);
+        assert!(alone || round.len() <= BESIDE_STREAMS, "{what}: {round:?}");
+        for scene in scenes {
+            let first = scene.iter().find_map(|t| round.iter().find(|l| l.0 == mark(t)));
+            assert!(first.is_none_or(|l| l.2), "{what}: the first line rests in {round:?}");
+        }
+        assert!(round.len() > BESIDE_STREAMS || round.iter().all(|l| l.2), "{what}: {round:?}");
+        wide += usize::from(round.iter().filter(|l| l.1 && l.2).count() > BESIDE_STREAMS);
+        rested += usize::from(round.iter().any(|l| !l.2));
+    }
+    (wide, rested)
+}
+
+/// Scenes with texts of their own: the first line is long and has little sound, the second has much, the others are long.
+fn wide_scene(name: &str) -> (Vec<String>, serde_json::Value) {
+    let texts: Vec<_> = (0..14).map(|i| format!("{} {name}{}", ["long", "big", "long"][i.min(2)], (b'a' + i as u8) as char)).collect();
+    let body = scene_stream(&texts.iter().map(String::as_str).collect::<Vec<_>>(), json!({"max_new_tokens": 40}));
+    (texts, body)
+}
+
+#[test]
+fn one_streamed_scene_takes_all_slots_and_its_later_lines_rest_without_sound_in_advance() {
+    let h = host_timed(12, 24, HELD);
+    let (texts, body) = wide_scene("");
+    let made = told(&post_scene(&h, &body), 14);
+    // The first is cut at 40 frames, as all long ones are.
+    assert!(made.iter().enumerate().all(|(i, (_, end))| end["error"]["code"] == "cut" || i == 1 && end["take"].is_object()));
+    let (wide, rested) = all_rounds_are_right(&h, &[texts.clone()], "alone");
+    assert!(wide >= 30 && rested >= 30, "{wide} steps with many, {rested} with lines that rest");
+    let seen = h.seen.lock().unwrap();
+    assert_eq!(seen.most, 12);
+    let of = |go: bool| seen.rounds.iter().filter(|r| r.len() == 12 && r.iter().all(|l| l.1) && r.iter().all(|l| l.2) == go).count();
+    assert!(of(true) > 0 && of(false) > 0);
+    // While the first speaks, which has little sound, it speaks alone, and all go on with the sound of the second.
+    assert!(seen.rounds.iter().filter(|r| r.iter().any(|l| !l.2)).all(|r| r.iter().filter(|l| l.2).count() == 1));
+    drop(seen);
+    // A number that was set is never exceeded.
+    let h = host_timed(12, 24, Times { beside_streams: Some(4), ..HELD });
+    assert_eq!(told(&post_scene(&h, &body), 14).len(), 14);
+    assert_eq!((h.seen.lock().unwrap().most, all_rounds_are_right(&h, &[texts], "a number")), (4, (0, 0)));
+}
+
+#[test]
+fn lines_of_others_wait_their_turn_beside_a_scene_that_takes_all_slots() {
+    let (a, first) = wide_scene("");
+    let (b, second) = wide_scene("zz");
+    let singles = |h: &Host| (0..5).map(|i| open(h.at, "application/json", with(streamed(&format!("long {i}"), 20), json!({"max_new_tokens": 40})).to_string().as_bytes())).collect::<Vec<_>>();
+    for others in ["both scenes at once", "a scene later", "single lines", "single lines before it"] {
+        let h = host_timed(12, 48, HELD);
+        let mut clients = if others == "single lines before it" { singles(&h) } else { Vec::new() };
+        if !clients.is_empty() {
+            until("they speak", || counts(&h) == (4, 1));
+        }
+        clients.push(open_scene(&h, &first));
+        if others.ends_with("later") || others == "single lines" {
+            until("the scene has all slots", || counts(&h).0 == 12);
+        }
+        match others {
+            "single lines" => clients.extend(singles(&h)),
+            "single lines before it" => {}
+            _ => clients.push(open_scene(&h, &second)),
+        }
+        // Everybody is read at once, so that nobody is given up. Single lines are cut, and so break off.
+        std::thread::scope(|s| clients.into_iter().for_each(|c| { s.spawn(|| read(c)); }));
+        until("all is over", || counts(&h) == (0, 0));
+        let (wide, _) = all_rounds_are_right(&h, &[a.clone(), b.clone()], others);
+        assert!(wide > 0, "{others}: a scene never had the places for itself");
+        let entered: Vec<_> = h.seen.lock().unwrap().entered.iter().map(|e| e.0).collect();
+        let at = |t: &str| entered.iter().position(|e| *e == mark(t)).unwrap();
+        if others == "single lines" || others == "a scene later" {
+            let other = if others == "single lines" { "long 0" } else { b[0].as_str() };
+            assert!(a.iter().all(|t| at(t) < at(other)), "{others}: the lines that came first begin first");
+        }
+    }
+}
+
 /// Many small cases: one or two scenes and a line of another client, with few places. All has to end, and a line that
 /// gets a place leaves one for every earlier line of its scene that gets its own later.
 #[test]
@@ -1745,7 +1836,11 @@ fn no_mix_of_scenes_stands_still_or_takes_the_place_of_an_earlier_line() {
             (state >> 16) % n
         };
         let places = 1 + case as usize % 4;
-        let h = host_timed(places + any(4) as usize, 24, Times { beside_streams: places, ..HELD });
+        // In a third of them nobody set a number, so a scene alone may take all slots.
+        let set = case % 3 > 0;
+        let places = if set { places } else { BESIDE_STREAMS };
+        let slots = places + any(4) as usize;
+        let h = host_timed(slots, 24, Times { beside_streams: set.then_some(places), ..HELD });
         assert_eq!(post(&h, line("Hello.", 20)).status, 200);
         h.hold_clips(any(2) == 0);
         let (mut texts, mut clients, mut names) = (Vec::new(), Vec::new(), 'a'..='z');
@@ -1756,7 +1851,7 @@ fn no_mix_of_scenes_stands_still_or_takes_the_place_of_an_earlier_line() {
             let has_many = any(4) == 0;
             many |= has_many;
             let voices: Vec<_> = if has_many { vec![20, 20, 30, 31, 32, 33] } else { (0..2 + any(5) as u16).map(|i| [20, 30 + i, 40, 77][any(4) as usize]).collect() };
-            let own: Vec<_> = voices.iter().map(|_| format!("{}{}", ["", "long"][any(2) as usize | has_many as usize], names.next().unwrap())).collect();
+            let own: Vec<_> = voices.iter().map(|_| format!("{}{}{}", ["", "long"][any(2) as usize | has_many as usize], ["", "big"][(!set && any(4) == 0) as usize], names.next().unwrap())).collect();
             let characters: Vec<_> = voices.iter().enumerate().map(|(i, v)| character(&i.to_string(), *v)).collect();
             let lines: Vec<_> = own.iter().enumerate().map(|(i, t)| json!({"character": i.to_string(), "input": t})).collect();
             clients.push(open_scene(&h, &json!({"characters": characters, "lines": lines, "return": "stream", "max_new_tokens": if has_many { 20 } else { 9 }})));
@@ -1784,6 +1879,10 @@ fn no_mix_of_scenes_stands_still_or_takes_the_place_of_an_earlier_line() {
         clients.into_iter().for_each(|c| assert!(read(c).whole, "case {case}"));
         until(&format!("case {case} ends"), || counts(&h) == (0, 0));
         let entered = h.seen.lock().unwrap().entered.clone();
+        let places = if set { places } else {
+            all_rounds_are_right(&h, &texts, &format!("case {case}"));
+            slots
+        };
         for scene in &texts {
             for (i, text) in scene.iter().enumerate() {
                 let Some(at) = entered.iter().position(|e| e.0 == mark(text)) else { continue };
@@ -2041,7 +2140,7 @@ fn mapped_non_loopback_is_not_this_machine() {
 fn it_binds_to_this_machine_unless_told_otherwise() {
     let read = |more: &[&str]| Options::read(&[&["--model-dir", "m", "--codec-dir", "c"], more].concat().iter().map(|s| s.to_string()).collect::<Vec<_>>());
     let usual = read(&[]).unwrap();
-    assert_eq!(usual.beside_streams, 4);
+    assert_eq!(usual.beside_streams, None);
     assert_eq!((usual.bind.as_str(), usual.slots, usual.queue, usual.voice_minutes), ("127.0.0.1:8080", 12, 24, 15));
     assert_eq!(IDLE, Duration::from_secs(30));
     assert_eq!([&[][..], &["--prompt-products", "per-piece"], &["--prompt-products", "joined"]].map(|a| read(a).unwrap().joined), [false, false, true]);
