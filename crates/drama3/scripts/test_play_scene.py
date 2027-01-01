@@ -122,11 +122,21 @@ class PlayScene(unittest.TestCase):
         self.assertEqual(len(json.loads((self.dir / "takes.json").read_text())), 2)
 
     def test_a_line_whose_sound_does_not_fit_its_take_is_not_whole(self):
-        for what, says in (("no sound", WHOLE[2:]), ("half of it", WHOLE[1:]), ("more after its take", WHOLE[:3] + WHOLE[:1] + WHOLE[3:])):
+        for what, says in (("no sound", WHOLE[2:]), ("half of it", WHOLE[1:]), ("too much", WHOLE[:1] + WHOLE)):
             with self.subTest(what):
                 r = self.run_script(says)
                 self.assertEqual(r.returncode, 1, r.stderr)
                 self.assertIn("NOT ALL LINES ARE WHOLE: [0]", r.stderr)
+
+    def test_an_answer_out_of_its_order_is_broken(self):
+        cut, done = end(0, error={"code": "cut", "message": "at its limit"}), WHOLE[-1]
+        for what, says in (("a second end", [WHOLE[0], cut, *WHOLE[1:]]), ("a second end at once", WHOLE[:3] + WHOLE[2:]), ("sound after the end", WHOLE[:3] + WHOLE[:1] + WHOLE[3:]), ("a line too early", WHOLE[3:5] + WHOLE[:3] + [done]),
+                           ("sound of the next line before the end", WHOLE[:2] + [WHOLE[3], WHOLE[2], WHOLE[4], done]), ("a line that was not asked for", WHOLE[:-1] + [sound(2, ONE), done]),
+                           ("sound after done", WHOLE + [WHOLE[3], done]), ("done twice", WHOLE + [done]), ("done that is not true", WHOLE[:-1] + [{"done": False}, done])):
+            with self.subTest(what):
+                r = self.run_script(says)
+                self.assertEqual(r.returncode, 1, r.stderr)
+                self.assertIn("INCOMPLETE: out of order", r.stderr)
 
     def test_no_file_is_written_over(self):
         (self.dir / "link").symlink_to(self.dir)

@@ -4,7 +4,8 @@
   python3 crates/drama3/scripts/play_scene.py scene.json [--url http://127.0.0.1:8080] [--out scene.wav] [--takes takes.json] [--play] [--pause-ms 300]
 
 scene.json is the body of a request to /v1/experimental/drama3/scenes, without pause_ms: use --pause-ms. A reference
-may have "file", the path of a WAV beside scene.json, instead of "data". --takes writes for each line its seed and `redo`, a line for another scene.json that speaks it again.
+may have "file", the path of a WAV on this machine, from the folder of scene.json, instead of "data". The client sends that file to the server,
+so read a scene.json from somebody else before you use it. --takes writes for each line its seed and `redo`, a line for another scene.json that speaks it again.
 --play needs a player that takes 16 bit PCM, mono, 44.1 kHz from a pipe: aplay, or the command given to it. afplay takes only files.
 The last line on stdout is the longest silence that a listener hears beside the pauses, by the times at which the sound came here, not
 measured at the loudspeaker. A pause also gives the server time, so --pause-ms 0 is the strictest check for gaps.
@@ -17,12 +18,12 @@ APLAY = f"aplay -q -t raw -f S16_LE -c 1 -r {RATE}"
 
 
 class BrokenOff(Exception):
-    """The answer ended before the end of its body"""
+    """The answer is not whole: it ended before the end of its body, or it is out of order"""
 
 
 def texts(response):
     """The lines of text of the answer, to the end of its body. readline() of http.client takes a connection that breaks off
-    between two chunks for the end, read1() does not."""
+    between two chunks for the end, read1() does not. Only a cut in the last CRLF, after the 0 chunk, is not seen; nothing of the scene is missing then."""
     if not response.chunked:
         raise BrokenOff("the answer is not chunked, so nobody could tell whether it is whole")
     rest = b""
@@ -141,6 +142,9 @@ def main():
 
     try:
         for now, kind, i, what in said(response):
+            # All pieces of a line come before its end, then the next line, and "done" is the last.
+            if done or (what["done"] is not True if kind == "done" else i != len(ends) or i >= len(lines)):
+                raise BrokenOff(f"out of order: {kind} of line {i}" if kind != "done" else "out of order: done")
             if kind == "done":
                 done = True
             elif kind == "sound":
