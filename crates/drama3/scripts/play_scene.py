@@ -9,7 +9,8 @@ so read a scene.json from somebody else before you use it. --takes writes for ea
 --play needs a player that takes 16 bit PCM, mono, 44.1 kHz from a pipe: aplay, or the command given to it. afplay takes only files.
 The last line on stdout is the longest silence that a listener hears beside the pauses, by the times at which the sound came here, not
 measured at the loudspeaker. A pause also gives the server time, so --pause-ms 0 is the strictest check for gaps.
-The exit status is 0 only if every line came whole, the answer came to its end, and the player, if there is one, took all of it and ended with 0.
+The exit status is 0 only if every line came whole, the answer came to its end, and the player, if there is one,
+did not close its input early and ended with 0. What it did with the sound cannot be seen from here.
 """
 import argparse, base64, http.client, json, os, pathlib, queue, shlex, shutil, subprocess, sys, threading, time, urllib.parse, wave
 
