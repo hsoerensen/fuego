@@ -13,8 +13,8 @@ TENTH = 4410 * 2  # bytes of 0.1 s
 ONE, TWO = b"\1\0" * 4096, b"\2\0" * 4096  # two frames each
 
 
-def take(frames):
-    return {"input": "One", "codes": [[1] * frames] * 10}
+def take(frames, text="One"):
+    return {"input": text, "codes": [[1] * frames] * 10}
 
 
 def sound(i, pcm):
@@ -22,7 +22,7 @@ def sound(i, pcm):
 
 
 def end(i, frames=2, **more):
-    return {"line": i, "seed": 2**64 - 1 - i, **(more or {"take": take(frames)})}
+    return {"line": i, "seed": 2**64 - 1 - i, **(more or {"take": take(frames, ("One", "Two")[i])})}
 
 
 WHOLE = [sound(0, ONE), sound(0, TWO), end(0, 4), sound(1, TWO), end(1), {"done": True}]
@@ -121,34 +121,58 @@ class PlayScene(unittest.TestCase):
         self.assertEqual(self.written(), ONE + TWO + TWO, "what came is kept")
         self.assertEqual(len(json.loads((self.dir / "takes.json").read_text())), 2)
 
-    def test_a_line_whose_sound_does_not_fit_its_take_is_not_whole(self):
-        for what, says in (("no sound", WHOLE[2:]), ("half of it", WHOLE[1:]), ("too much", WHOLE[:1] + WHOLE)):
+    def test_only_a_whole_line_gets_a_redo(self):
+        """What ends line 0 with all its sound, or with other sound than the take has: the line gets an error, and no redo"""
+        good, sounds = take(4)["codes"], WHOLE[:2]
+        for what, code, sent, ended in (
+                ("no sound", "bad_sound", [], take(4)), ("half of it", "bad_sound", sounds[1:], take(4)), ("too much", "bad_sound", sounds[:1] + sounds, take(4)),
+                ("one sample less", "bad_sound", [sounds[0], sound(0, TWO[2:])], take(4)),
+                ("no frame and no sound", "bad_take", [], take(0)), ("no list of codes", "bad_take", sounds, {"input": "One", "codes": None}),
+                ("a short second codebook", "bad_take", sounds, {"input": "One", "codes": [good[0], good[1][:3], *good[2:]]}),
+                ("nine codebooks", "bad_take", sounds, {"input": "One", "codes": good[:9]}), ("eleven", "bad_take", sounds, {"input": "One", "codes": good + good[:1]}),
+                *((f"the code {v!r}", "bad_take", sounds, {"input": "One", "codes": [*good[:9], [1, 1, 1, v]]}) for v in (4096, -1, 1.5, 1.0, True, "1", None)),
+                ("a codebook that is no list", "bad_take", sounds, {"input": "One", "codes": [*good[:9], "1111"]}),
+                ("the text of another line", "bad_take", sounds, take(4, "Two")), ("a changed text", "bad_take", sounds, take(4, "One ")), ("a text that is none", "bad_take", sounds, take(4, 1)),
+                ("no text", "bad_take", sounds, {"codes": good}), ("no codes", "bad_take", sounds, {"input": "One"}), ("a field that the server refuses", "bad_take", sounds, {**take(4), "seed": 1})):
             with self.subTest(what):
-                r = self.run_script(says)
-                self.assertEqual(r.returncode, 1, r.stderr)
-                self.assertIn("NOT ALL LINES ARE WHOLE: [0]", r.stderr)
-
-    def test_a_take_that_the_server_would_refuse_gets_no_redo(self):
-        good = take(4)["codes"]
-        for what, codes in (("a short second codebook", [good[0], good[1][:3], *good[2:]]), ("nine codebooks", good[:9]), ("eleven", good + good[:1]),
-                            ("a value too large", [*good[:9], [1, 1, 1, 4096]]), ("a value below 0", [*good[:9], [-1, 1, 1, 1]]),
-                            ("no whole number", [*good[:9], [1, 1, 1, 1.5]]), ("true", [*good[:9], [1, 1, 1, True]]), ("no list", [*good[:9], "1111"]), ("nothing", None)):
-            with self.subTest(what):
-                says = WHOLE[:2] + [end(0, take={"input": "One", "codes": codes})] + WHOLE[3:]
-                r = self.run_script(says, "--takes", self.dir / "takes.json")
-                self.assertEqual(r.returncode, 1, r.stderr)
-                self.assertIn("NOT ALL LINES ARE WHOLE: [0]", r.stderr)
+                (self.dir / "takes.json").unlink(missing_ok=True)
+                r = self.run_script([*sent, end(0, take=ended), *WHOLE[3:]], "--takes", self.dir / "takes.json")
+                self.assertEqual((r.returncode, r.stderr), (1, "NOT ALL LINES ARE WHOLE: [0]\n"))
                 takes = json.loads((self.dir / "takes.json").read_text())
                 self.assertEqual([sorted(x) for x in takes], [["error", "line", "seed"], ["line", "redo", "seed"]])
-                (self.dir / "takes.json").unlink()
-        # No frame and no sound: the lengths agree, and it is no take all the same.
-        r = self.run_script([end(0, 0), *WHOLE[3:]])
-        self.assertTrue(r.returncode == 1 and "NOT ALL LINES ARE WHOLE: [0]" in r.stderr, r.stderr)
+                self.assertEqual(takes[0]["error"]["code"], code)
 
-    def test_what_is_no_answer_of_the_server_is_incomplete(self):
-        for what in (b"no JSON\n", b"\xff\n", b"[]\n", b"{}\n", b'{"audio": "AAAA"}\n', b'{"line": 1, "audio": "A"}\n', b'{"line": 1, "audio": "AA!AAA=="}\n', b'{"line": 1, "take": {}}\n',
-                     b'{"line": 1, "seed": 1, "error": "no"}\n'):
-            with self.subTest(what):
+    def test_the_longest_take_is_whole(self):
+        self.assertIsNone(play_scene.fault({"take": take(4096)}, "One", 4096 * 4096))
+        self.assertEqual(play_scene.fault({"take": take(4097)}, "One", 4097 * 4096)["code"], "bad_take")
+
+    def test_a_record_that_is_none_of_the_four_forms_is_incomplete(self):
+        """Each beside the good record that it was made of, which is taken"""
+        piece, ended, failed = sound(1, TWO), end(1), end(1, error={"code": "cut", "message": "at its limit"})
+        table = [(text, None) for text in (b"no JSON\n", b"\xff\n", b"\n", b"[]\n", b"1\n", b"null\n", b"{}\n", b"[" * 100_000 + b"\n", b'{"other": 1}\n', b'\xef\xbb\xbf{"done": true}\n', '{"done": true}'.encode("utf-16"))]
+        table += [({**x, "more": 1}, x) for x in (piece, ended, failed, {"done": True})]
+        table += [({k: v for k, v in x.items() if k != gone}, x) for x in (piece, ended, failed) for gone in x]
+        table += [({**x, "line": v}, x) for x in (piece, ended, failed) for v in (-1, 1 << 64, True, 1.0, "1", None)]
+        table += [({**x, "seed": v}, x) for x in (ended, failed) for v in (-1, 1 << 64, True, 1.0, "1", None)]
+        table += [({**piece, "audio": v}, piece) for v in (None, 1, [], "A", "AA!A=", "\u00e4AAA", base64.b64encode(TWO + b"\0").decode())]
+        table += [({**ended, **failed}, ended), ({**ended, **piece}, ended), ({**ended, "done": True}, ended), ({**piece, "done": True}, piece)]
+        table += [({**ended, "take": v}, ended) for v in (None, [], "no", 1)]
+        table += [({**failed, "error": v}, failed) for v in (None, [], "no", {}, {"code": "cut"}, {"message": "m"}, {"code": 1, "message": "m"}, {"code": "cut", "message": None},
+                                                             {"code": "cut", "message": "m", "more": "m"}, ["code", "message"])]
+        table += [({"done": v}, {"done": True}) for v in (False, 1, "true", None)]
+        twice = [(x, name) for x in (piece, ended, failed, {"done": True}) for name in x]
+        table += [(json.dumps(x).encode()[:-1] + b", " + json.dumps({name: x[name]}).encode()[1:] + b"\n", x) for x, name in twice]
+        table += [(b'{"line": 1, "seed": 1, "error": {"code": "cut", "message": "a", "message": "a"}}\n', failed)]
+        play_scene.record(json.dumps({**ended, "seed": (1 << 64) - 1}).encode())
+        for bad, good in table:
+            with self.subTest(bad if isinstance(bad, dict) else bad[:60]):
+                with self.assertRaises((ValueError, TypeError, RecursionError)):
+                    play_scene.record(bad if isinstance(bad, bytes) else json.dumps(bad).encode())
+                if good:
+                    play_scene.record(json.dumps(good).encode())
+        # And the whole client, for one of each kind: what came before is kept, and nothing that comes later is taken.
+        for what in (b"no JSON\n", b"[" * 100_000 + b"\n", {**ended, **failed}, {**piece, "line": True}, {**ended, "more": 1}):
+            with self.subTest(what if isinstance(what, dict) else what[:60]):
                 r = self.run_script(WHOLE[:3] + [what] + WHOLE[3:], "--out", self.dir / "out.wav", "--pause-ms", "100")
                 self.assertEqual(r.returncode, 1, r.stderr)
                 self.assertRegex(r.stderr, r"^INCOMPLETE: .*; lines without an end: \[1\]\n$")
@@ -159,7 +183,7 @@ class PlayScene(unittest.TestCase):
         cut, done = end(0, error={"code": "cut", "message": "at its limit"}), WHOLE[-1]
         for what, says in (("a second end", [WHOLE[0], cut, *WHOLE[1:]]), ("a second end at once", WHOLE[:3] + WHOLE[2:]), ("sound after the end", WHOLE[:3] + WHOLE[:1] + WHOLE[3:]), ("a line too early", WHOLE[3:5] + WHOLE[:3] + [done]),
                            ("sound of the next line before the end", WHOLE[:2] + [WHOLE[3], WHOLE[2], WHOLE[4], done]), ("a line that was not asked for", WHOLE[:-1] + [sound(2, ONE), done]),
-                           ("sound after done", WHOLE + [WHOLE[3], done]), ("done twice", WHOLE + [done]), ("done that is not true", WHOLE[:-1] + [{"done": False}, done])):
+                           ("sound after done", WHOLE + [WHOLE[3], done]), ("done twice", WHOLE + [done])):
             with self.subTest(what):
                 r = self.run_script(says)
                 self.assertEqual(r.returncode, 1, r.stderr)

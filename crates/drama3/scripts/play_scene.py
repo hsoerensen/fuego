@@ -15,7 +15,8 @@ did not close its input early and ended with 0. What it did with the sound canno
 import argparse, base64, http.client, json, os, pathlib, queue, shlex, shutil, subprocess, sys, threading, time, urllib.parse, wave
 
 RATE, WIDTH, FRAME = 44100, 2, 2048  # FRAME: samples of sound for each frame of the codes
-CODEBOOKS, CODES = 10, 4096
+CODEBOOKS, CODES, MAX_FRAMES = 10, 4096, 4096
+FORMS = {("audio", "line"): "sound", ("line", "seed", "take"): "take", ("error", "line", "seed"): "error", ("done",): "done"}
 APLAY = f"aplay -q -t raw -f S16_LE -c 1 -r {RATE}"
 
 
@@ -39,33 +40,60 @@ def texts(response):
         raise BrokenOff("the answer ends inside a line of text")
 
 
+def once(fields):
+    """An object of JSON whose fields come once each; json alone would keep the last and say nothing"""
+    if len(x := dict(fields)) != len(fields):
+        raise ValueError("a field comes twice")
+    return x
+
+
+def record(text):
+    """What a line of text of the answer says: ("sound", line, PCM), ("take" or "error", line, {"seed", "take" or "error"}) or ("done", None, None).
+    ValueError, TypeError or RecursionError if it is not exactly one of the four forms in the README."""
+    x = json.loads(text.decode(), object_pairs_hook=once)
+    kind = FORMS.get(tuple(sorted(x))) if type(x) is dict else None
+    if kind == "done" and x["done"] is True:
+        return kind, None, None
+    if kind in ("sound", "take", "error") and all(type(x[k]) is int and 0 <= x[k] < 1 << 64 for k in ("line", "seed") if k in x):
+        line = x.pop("line")
+        if kind == "sound" and len(pcm := base64.b64decode(x["audio"], validate=True)) % WIDTH == 0:
+            return kind, line, pcm
+        if kind == "take" and type(x["take"]) is dict:
+            return kind, line, x
+        if kind == "error" and type(x["error"]) is dict and sorted(x["error"]) == ["code", "message"] and all(type(v) is str for v in x["error"].values()):
+            return kind, line, x
+    raise ValueError("none of the four forms")
+
+
 def said(response):
-    """What the server says and when it came: ("sound", line, PCM), ("take" or "error", line, the object), ("done", None, None).
-    Only this function knows the form of the answer. BrokenOff if it does not come to its end, also after "done"."""
+    """What the server says, see `record`, and before it the time at which it came. BrokenOff if it does not come to its end, also after "done"."""
     for text in texts(response):
         now = time.perf_counter()
         try:
-            x = json.loads(text)
-            kind = next((k for k in ("audio", "take", "error", "done") if k in x), None)
-            if kind == "audio":
-                one = now, "sound", x["line"], base64.b64decode(x["audio"], validate=True)
-            elif kind == "done":
-                one = now, kind, None, x
-            else:
-                one = now, kind, x["line"], {"seed": x["seed"], kind: x[kind]}
-                if kind == "error":
-                    x["error"]["code"], x["error"]["message"]
-        except (ValueError, TypeError, KeyError) as e:
+            one = now, *record(text)
+        except (ValueError, TypeError, RecursionError) as e:
             raise BrokenOff(f"a line of text that is no answer of the server: {e!r}") from e
         yield one
 
 
-def frames(take):
-    """The frames of a take that the server accepts as previous_take, or 0"""
-    codes = take.get("codes") if isinstance(take, dict) and isinstance(take.get("input"), str) else None
-    if not isinstance(codes, list) or len(codes) != CODEBOOKS or not all(isinstance(c, list) and len(c) == len(codes[0]) for c in codes):
+def frames(take, text):
+    """The frames of a take of this text that the server accepts as previous_take, or 0"""
+    codes = take["codes"] if sorted(take) == ["codes", "input"] and take["input"] == text else None
+    if type(codes) is not list or len(codes) != CODEBOOKS or not all(type(c) is list and len(c) == len(codes[0]) <= MAX_FRAMES for c in codes):
         return 0
     return len(codes[0]) if all(type(v) is int and 0 <= v < CODES for c in codes for v in c) else 0
+
+
+def fault(end, text, size):
+    """Why a line of this text with this end and `size` bytes of sound is not whole, as an error of the server, or None if it is.
+    Only this decides it: for the redo, for the error in the file and for the exit status."""
+    if "error" in end:
+        return end["error"]
+    if not (n := frames(end["take"], text)):
+        return {"code": "bad_take", "message": "the server would refuse this take as previous_take, or it is of another text"}
+    if size != n * FRAME * WIDTH:
+        return {"code": "bad_sound", "message": f"{size} bytes of sound came, and the take has {n * FRAME * WIDTH}"}
+    return None
 
 
 def create(*paths):
@@ -167,7 +195,7 @@ def main():
     try:
         for now, kind, i, what in said(response):
             # All pieces of a line come before its end, then the next line, and "done" is the last.
-            if done or (what["done"] is not True if kind == "done" else i != len(ends) or i >= len(lines)):
+            if done or kind != "done" and (i != len(ends) or i >= len(lines)):
                 raise BrokenOff(f"out of order: {kind} of line {i}" if kind != "done" else "out of order: done")
             if kind == "done":
                 done = True
@@ -189,13 +217,10 @@ def main():
     if out:
         out.close()
         sound_file.close()
-    for x in ends.values():
-        if "take" in x and not frames(x["take"]):
-            del x["take"]
-            x["error"] = {"code": "bad_take", "message": "the server would refuse this take as previous_take"}
+    why = {i: fault(x, lines[i]["input"], size[i]) for i, x in sorted(ends.items())}
     if takes_file:
-        takes_file.write(json.dumps([{"line": i, "seed": x["seed"], **({"redo": {"character": lines[i]["character"], "input": x["take"]["input"], "previous_take": x["take"]}}
-                                       if "take" in x else {"error": x["error"]})} for i, x in sorted(ends.items())], indent=1).encode())
+        takes_file.write(json.dumps([{"line": i, "seed": ends[i]["seed"], **({"error": e} if e else {"redo": {"character": lines[i]["character"], "input": lines[i]["input"], "previous_take": ends[i]["take"]}})}
+                                     for i, e in why.items()], indent=1).encode())
         takes_file.close()
     if player:
         blocks.put(None)
@@ -207,8 +232,7 @@ def main():
             faults.append(f"the player ended with status {status}")
     print(f"longest silence: {listener.silence * 1000:.0f} ms {listener.where}".rstrip())
     missing = [i for i in range(len(lines)) if i not in ends]
-    # A take says how long its line is. Less or more sound than that is not the line.
-    bad = [i for i, x in sorted(ends.items()) if "error" in x or size[i] != frames(x["take"]) * FRAME * WIDTH]
+    bad = [i for i, e in why.items() if e]
     if broken or not done or missing:
         what = broken or f"{'the end' if not done else 'an end'} of the answer is missing"
         print(f"INCOMPLETE: {what}; lines without an end: {missing}", file=sys.stderr)
