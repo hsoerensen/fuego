@@ -819,6 +819,35 @@ pub fn run_check(model_dir: &str, request: &str, out: &str, max_seq: usize, join
     }
     verdict(&format!("3. a new line dropped half read leaves nothing to the line that takes its slot, nor to the one read with it; wrong: {wrong:?}"), good && wrong.is_empty());
 
+    // The voice of a new line that is held waits where it is: before its pass, in the layers, in the towers. Meanwhile a line
+    // with a saved voice speaks, and one that reads a voice and is not held.
+    let (mut good, mut wrong) = (all.lines[long_line].frames.len() > layers + 20 && long_line != 2, BTreeSet::new());
+    for parts in [0, 3, layers + 1] {
+        let (mut ids, mut made) = (vec![(all.admit(&mut batch, long_line)?, long_line)], BTreeMap::new());
+        while !made.contains_key(&long_line) { step(&mut batch, &mut made, &mut ids)? }
+        let rests = { let l = &all.lines[2]; batch.admit_new_voice(&l.prompt, l.params, l.limit)? };
+        ids.push((rests, 2));
+        let mut kept = Vec::new();
+        for _ in 0..parts { step_keeping(&mut batch, &mut made, &mut ids, Duration::ZERO, &mut kept)? }
+        batch.hold_voice(rests, true);
+        for _ in 0..6 {
+            step_keeping(&mut batch, &mut made, &mut ids, PROMPT_TIME, &mut kept)?;
+            good &= batch.planned() == 0;
+        }
+        for i in [0, twelve[1]].into_iter().filter(|&i| i != long_line) {
+            let l = &all.lines[i];
+            ids.push((if i == 0 { all.admit(&mut batch, 0)? } else { batch.admit_new_voice(&l.prompt, l.params, l.limit)? }, i));
+            while !made.contains_key(&i) { step_keeping(&mut batch, &mut made, &mut ids, PROMPT_TIME, &mut kept)? }
+        }
+        // The voice beside it was read in a pass of its own.
+        good &= !made.contains_key(&2) && !kept.iter().any(|k| k.0 == 2);
+        batch.hold_voice(rests, false);
+        while !ids.is_empty() { step_keeping(&mut batch, &mut made, &mut ids, PROMPT_TIME, &mut kept)? }
+        good &= kept.iter().all(|(i, v)| v.same_bytes(&voices[*i])) && [2, twelve[1]].iter().all(|i| kept.iter().filter(|k| k.0 == *i).count() == 1) && batch.free_slots() == MAX_LINES;
+        wrong.extend(made.keys().filter(|&&i| !all.agrees(i, &made[&i])).copied());
+    }
+    verdict(&format!("3. the voice of a new line that is held is not read, wherever its pass is, and then has its own bytes, as the line and those beside it; wrong: {wrong:?}"), good && wrong.is_empty());
+
     // New lines of one voice read it once in their pass, beside lines with other voices. The first of them, which
     // the voice is read for, or a later one is dropped in the middle, and another line takes the slot at once.
     let common = all.lines[2].voice;
