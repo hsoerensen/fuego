@@ -128,6 +128,33 @@ class PlayScene(unittest.TestCase):
                 self.assertEqual(r.returncode, 1, r.stderr)
                 self.assertIn("NOT ALL LINES ARE WHOLE: [0]", r.stderr)
 
+    def test_a_take_that_the_server_would_refuse_gets_no_redo(self):
+        good = take(4)["codes"]
+        for what, codes in (("a short second codebook", [good[0], good[1][:3], *good[2:]]), ("nine codebooks", good[:9]), ("eleven", good + good[:1]),
+                            ("a value too large", [*good[:9], [1, 1, 1, 4096]]), ("a value below 0", [*good[:9], [-1, 1, 1, 1]]),
+                            ("no whole number", [*good[:9], [1, 1, 1, 1.5]]), ("true", [*good[:9], [1, 1, 1, True]]), ("no list", [*good[:9], "1111"]), ("nothing", None)):
+            with self.subTest(what):
+                says = WHOLE[:2] + [end(0, take={"input": "One", "codes": codes})] + WHOLE[3:]
+                r = self.run_script(says, "--takes", self.dir / "takes.json")
+                self.assertEqual(r.returncode, 1, r.stderr)
+                self.assertIn("NOT ALL LINES ARE WHOLE: [0]", r.stderr)
+                takes = json.loads((self.dir / "takes.json").read_text())
+                self.assertEqual([sorted(x) for x in takes], [["error", "line", "seed"], ["line", "redo", "seed"]])
+                (self.dir / "takes.json").unlink()
+        # No frame and no sound: the lengths agree, and it is no take all the same.
+        r = self.run_script([end(0, 0), *WHOLE[3:]])
+        self.assertTrue(r.returncode == 1 and "NOT ALL LINES ARE WHOLE: [0]" in r.stderr, r.stderr)
+
+    def test_what_is_no_answer_of_the_server_is_incomplete(self):
+        for what in (b"no JSON\n", b"\xff\n", b"[]\n", b"{}\n", b'{"audio": "AAAA"}\n', b'{"line": 1, "audio": "A"}\n', b'{"line": 1, "audio": "AA!AAA=="}\n', b'{"line": 1, "take": {}}\n',
+                     b'{"line": 1, "seed": 1, "error": "no"}\n'):
+            with self.subTest(what):
+                r = self.run_script(WHOLE[:3] + [what] + WHOLE[3:], "--out", self.dir / "out.wav", "--pause-ms", "100")
+                self.assertEqual(r.returncode, 1, r.stderr)
+                self.assertRegex(r.stderr, r"^INCOMPLETE: .*; lines without an end: \[1\]\n$")
+                self.assertEqual(self.written(), ONE + TWO, "no pause for a line that did not come")
+                (self.dir / "out.wav").unlink()
+
     def test_an_answer_out_of_its_order_is_broken(self):
         cut, done = end(0, error={"code": "cut", "message": "at its limit"}), WHOLE[-1]
         for what, says in (("a second end", [WHOLE[0], cut, *WHOLE[1:]]), ("a second end at once", WHOLE[:3] + WHOLE[2:]), ("sound after the end", WHOLE[:3] + WHOLE[:1] + WHOLE[3:]), ("a line too early", WHOLE[3:5] + WHOLE[:3] + [done]),

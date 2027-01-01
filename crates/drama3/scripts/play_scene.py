@@ -15,6 +15,7 @@ did not close its input early and ended with 0. What it did with the sound canno
 import argparse, base64, http.client, json, os, pathlib, queue, shlex, shutil, subprocess, sys, threading, time, urllib.parse, wave
 
 RATE, WIDTH, FRAME = 44100, 2, 2048  # FRAME: samples of sound for each frame of the codes
+CODEBOOKS, CODES = 10, 4096
 APLAY = f"aplay -q -t raw -f S16_LE -c 1 -r {RATE}"
 
 
@@ -42,12 +43,29 @@ def said(response):
     """What the server says and when it came: ("sound", line, PCM), ("take" or "error", line, the object), ("done", None, None).
     Only this function knows the form of the answer. BrokenOff if it does not come to its end, also after "done"."""
     for text in texts(response):
-        now, x = time.perf_counter(), json.loads(text)
-        if "audio" in x:
-            yield now, "sound", x["line"], base64.b64decode(x["audio"])
-        else:
-            kind = next(k for k in ("take", "error", "done") if k in x)
-            yield now, kind, x.get("line"), x
+        now = time.perf_counter()
+        try:
+            x = json.loads(text)
+            kind = next((k for k in ("audio", "take", "error", "done") if k in x), None)
+            if kind == "audio":
+                one = now, "sound", x["line"], base64.b64decode(x["audio"], validate=True)
+            elif kind == "done":
+                one = now, kind, None, x
+            else:
+                one = now, kind, x["line"], {"seed": x["seed"], kind: x[kind]}
+                if kind == "error":
+                    x["error"]["code"], x["error"]["message"]
+        except (ValueError, TypeError, KeyError) as e:
+            raise BrokenOff(f"a line of text that is no answer of the server: {e!r}") from e
+        yield one
+
+
+def frames(take):
+    """The frames of a take that the server accepts as previous_take, or 0"""
+    codes = take.get("codes") if isinstance(take, dict) and isinstance(take.get("input"), str) else None
+    if not isinstance(codes, list) or len(codes) != CODEBOOKS or not all(isinstance(c, list) and len(c) == len(codes[0]) for c in codes):
+        return 0
+    return len(codes[0]) if all(type(v) is int and 0 <= v < CODES for c in codes for v in c) else 0
 
 
 def create(*paths):
@@ -130,11 +148,16 @@ def main():
         out.setparams((1, WIDTH, RATE, 0, "NONE", ""))
     player, blocks, playing = a.play and subprocess.Popen(shlex.split(a.play), stdin=subprocess.PIPE), queue.Queue(), None
 
+    held = b""
+
     def hear(now, pcm, where):
-        nonlocal playing
+        nonlocal playing, held
         listener.gets(now, pcm, where)
-        if out:
-            out.writeframes(pcm)
+        if out and pcm is pause:
+            held = pause  # the file gets it only with the sound that follows
+        elif out:
+            out.writeframes(held + pcm)
+            held = b""
         if player:
             blocks.put(pcm)
             if not playing:
@@ -166,6 +189,10 @@ def main():
     if out:
         out.close()
         sound_file.close()
+    for x in ends.values():
+        if "take" in x and not frames(x["take"]):
+            del x["take"]
+            x["error"] = {"code": "bad_take", "message": "the server would refuse this take as previous_take"}
     if takes_file:
         takes_file.write(json.dumps([{"line": i, "seed": x["seed"], **({"redo": {"character": lines[i]["character"], "input": x["take"]["input"], "previous_take": x["take"]}}
                                        if "take" in x else {"error": x["error"]})} for i, x in sorted(ends.items())], indent=1).encode())
@@ -181,7 +208,7 @@ def main():
     print(f"longest silence: {listener.silence * 1000:.0f} ms {listener.where}".rstrip())
     missing = [i for i in range(len(lines)) if i not in ends]
     # A take says how long its line is. Less or more sound than that is not the line.
-    bad = [i for i, x in sorted(ends.items()) if "error" in x or size[i] != len(x["take"]["codes"][0]) * FRAME * WIDTH]
+    bad = [i for i, x in sorted(ends.items()) if "error" in x or size[i] != frames(x["take"]) * FRAME * WIDTH]
     if broken or not done or missing:
         what = broken or f"{'the end' if not done else 'an end'} of the answer is missing"
         print(f"INCOMPLETE: {what}; lines without an end: {missing}", file=sys.stderr)
