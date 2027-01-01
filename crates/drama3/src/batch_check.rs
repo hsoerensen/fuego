@@ -339,16 +339,41 @@ pub fn run_check(model_dir: &str, request: &str, out: &str, max_seq: usize, join
 
     // 1. All together: frames of the whole line, and the state in the middle.
     let mut table = Vec::new();
-    // `rests` says which lines rest in a step: from its number, the line and the first line that is still there.
-    let mut run_resting = |batch: &mut Drama3Batch, order: &[usize], report: &[usize], rests: &dyn Fn(usize, usize, usize) -> bool| -> Result<Vec<usize>, String> {
-        let (mut ids, mut made) = (Vec::new(), BTreeMap::new());
+    // `rests` says which lines rest in a step: from its number, the line and the first line that is still there. Every step
+    // has to do that: a line that rests gives nothing, and one that has spoken and does not rest gives a frame or its end.
+    // Also returns how often a line that could go on rested beside four others or more, and then went on.
+    let mut run_resting = |batch: &mut Drama3Batch, order: &[usize], report: &[usize], rests: &dyn Fn(usize, usize, usize) -> bool| -> Result<(Vec<usize>, usize), String> {
+        let (mut ids, mut made) = (Vec::new(), BTreeMap::<usize, Made>::new());
         for &i in order { ids.push((all.admit(batch, i)?, i)) }
+        let (mut woken, mut slept) = (0, BTreeSet::new());
+        // Every line goes on in one step of six at least, but for 200 steps in which some rest.
+        let most = 300 + 6 * order.iter().map(|&i| all.lines[i].frames.len() + 1).max().unwrap_or(0);
         // A line that rests has the same state after each step.
         let mut seen: BTreeMap<(usize, usize), bool> = BTreeMap::new();
         for number in 0.. {
             let Some(first) = ids.iter().map(|x| x.1).min() else { break };
-            ids.iter().for_each(|&(id, i)| { batch.rest(id, rests(number, i, first)); });
+            let asked: Vec<(LineId, usize, bool, usize)> = ids.iter().map(|&(id, i)| (id, i, rests(number, i, first), made.get(&i).map_or(0, |m| m.frames.len()))).collect();
+            asked.iter().for_each(|&(id, _, rests, _)| { batch.rest(id, rests); });
             step(batch, &mut made, &mut ids)?;
+            let mut why = (number == most).then(|| format!("lines {:?} are not done after {most} steps", ids.iter().map(|x| x.1).collect::<Vec<_>>()));
+            for &(id, i, rested, before) in &asked {
+                let goes_on = made.get(&i).map_or(0, |m| m.frames.len()) > before || !ids.iter().any(|x| x.0 == id);
+                if rested && goes_on {
+                    why = Some(format!("line {i} was to rest in step {number} of {} lines and did not", asked.len()));
+                } else if !rested && !goes_on && before > 0 {
+                    why = Some(format!("line {i} was to go on in step {number} of {} lines and did not", asked.len()));
+                }
+                if rested && before > 0 && asked.len() > 4 {
+                    slept.insert(i);
+                } else if goes_on && slept.remove(&i) {
+                    woken += 1;
+                }
+            }
+            if let Some(why) = why {
+                println!("  {why}");
+                ids.iter().for_each(|x| { batch.drop_line(x.0); });
+                return Ok((order.to_vec(), 0));
+            }
             for &(id, i) in &ids {
                 let made = made.get(&i).map_or(0, |m| m.frames.len());
                 if let Some((_, alone)) = all.lines[i].states.iter().find(|s| s.0 == made) {
@@ -372,7 +397,7 @@ pub fn run_check(model_dir: &str, request: &str, out: &str, max_seq: usize, join
                 wrong.push(i);
             }
         }
-        Ok(wrong)
+        Ok((wrong, woken))
     };
     let first: Vec<usize> = (0..MAX_LINES).collect();
     for (what, rests) in [
@@ -380,10 +405,13 @@ pub fn run_check(model_dir: &str, request: &str, out: &str, max_seq: usize, join
         ("all but the first in five of six steps", |n, i, first| i != first && n % 6 != 0),
         ("some before their first frame, some while others end", |n, i, _| if i % 4 == 1 { n < 9 } else { i % 4 == 2 && (STATE_AT + 1..STATE_AT + 200).contains(&n) }),
     ] {
-        let wrong = run_resting(&mut batch, &first, &[], &rests)?;
-        verdict(&format!("5. twelve lines that rest, {what}, give the bytes of each alone; wrong: {wrong:?}"), wrong.is_empty());
+        let (wrong, woken) = run_resting(&mut batch, &first, &[], &rests)?;
+        verdict(
+            &format!("5. twelve lines that rest, {what}, make a frame only when they may, went on {woken} times beside four others or more, and give the bytes of each alone; wrong: {wrong:?}"),
+            wrong.is_empty() && woken > 0,
+        );
     }
-    let mut run = |batch: &mut Drama3Batch, order: &[usize], report: &[usize]| run_resting(batch, order, report, &|_, _, _| false);
+    let mut run = |batch: &mut Drama3Batch, order: &[usize], report: &[usize]| run_resting(batch, order, report, &|_, _, _| false).map(|(wrong, _)| wrong);
     let wrong = run(&mut batch, &first, &first)?;
     verdict(&format!("1. twelve lines together give the bytes of each alone; wrong: {wrong:?}"), wrong.is_empty());
     for (lines, order) in later_batches(given) {
@@ -461,7 +489,9 @@ pub fn run_check(model_dir: &str, request: &str, out: &str, max_seq: usize, join
     let (mut ids, mut made) = (vec![(other, 0), (rested, 1), (gone, 2)], BTreeMap::new());
     let speaks = |ids: &[(LineId, usize)]| ids.iter().any(|x| x.0 == rested);
     while speaks(&ids) && made.get(&1).is_none_or(|m: &Made| m.frames.len() < 5) { step(&mut batch, &mut made, &mut ids)? }
-    if speaks(&ids) {
+    // Only the slot of a line that still speaks is one that was in use.
+    let in_use = ids.iter().any(|x| x.0 == gone);
+    if speaks(&ids) && in_use {
         batch.rest(rested, true);
         batch.drop_line(gone);
         ids.retain(|x| x.0 != gone);
@@ -470,12 +500,23 @@ pub fn run_check(model_dir: &str, request: &str, out: &str, max_seq: usize, join
         while ids.len() > 1 { step(&mut batch, &mut made, &mut ids)? }
         let none = made[&1].frames.len() == before && step(&mut batch, &mut made, &mut ids).is_ok() && made[&1].frames.len() == before;
         batch.rest(rested, false);
-        while !ids.is_empty() { step(&mut batch, &mut made, &mut ids)? }
+        // It is alone now: each step gives a frame or its end.
+        let mut woken = true;
+        while !ids.is_empty() && woken {
+            let before = made[&1].frames.len();
+            step(&mut batch, &mut made, &mut ids)?;
+            woken = ids.is_empty() || made[&1].frames.len() > before;
+        }
+        if !woken {
+            println!("  line 1 was to go on alone after its rest and did not");
+            batch.drop_line(rested);
+        }
         let wrong: Vec<_> = [0, 1, 4].into_iter().filter(|i| !all.agrees(*i, &made[i])).collect();
-        verdict(&format!("5. a line that rests until all others have ended makes no frame meanwhile, and then its own bytes; wrong: {wrong:?}"), none && wrong.is_empty());
+        verdict(&format!("5. a line that rests until all others have ended makes no frame meanwhile, and then its own bytes; wrong: {wrong:?}"), none && woken && wrong.is_empty());
     } else {
         ids.iter().for_each(|x| { batch.drop_line(x.0); });
-        verdict(&format!("5. line 1 rests after 5 frames until all others have ended; it ended too early, after {}, so this was not checked", made[&1].frames.len()), false);
+        let frames = |i| made.get(&i).map_or(0, |m: &Made| m.frames.len());
+        verdict(&format!("5. line 1 rests after 5 frames while the slot of line 2 is used again; one of them ended too early, after {} and {}, so this was not checked", frames(1), frames(2)), false);
     }
 
     // While two lines speak: one line reads a voice in many steps. Then a spoiled line and a healthy one read

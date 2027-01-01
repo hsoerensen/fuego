@@ -1845,6 +1845,14 @@ fn lines_of_others_wait_their_turn_beside_a_scene_that_takes_all_slots() {
 }
 
 #[test]
+fn health_says_whether_somebody_set_the_lines_beside_a_stream() {
+    for (set, number) in [(None, BESIDE_STREAMS), (Some(4), 4), (Some(2), 2)] {
+        let shown = health(&host_timed(12, 24, Times { beside_streams: set, ..USUAL })).json();
+        assert_eq!((&shown["slots_while_streaming"], &shown["slots_while_streaming_set"]), (&json!(number), &json!(set.is_some())));
+    }
+}
+
+#[test]
 fn a_line_with_a_new_voice_that_came_before_a_scene_is_not_overtaken_by_its_later_lines() {
     let h = host_timed(12, 48, HELD);
     assert_eq!(post(&h, line("Hello.", 50)).status, 200, "the voice of the scene is saved");
@@ -1860,7 +1868,10 @@ fn a_line_with_a_new_voice_that_came_before_a_scene_is_not_overtaken_by_its_late
     until("four of the scene speak", || counts(&h) == (4, 11));
     h.some_steps();
     assert_eq!(counts(&h), (4, 11), "the scene does not take all slots while it waits");
+    // Its clip and its voice are ready before a place is free. Otherwise a later line of the scene may go first: the clock stands.
+    let read = h.seen.lock().unwrap().states.len();
     h.hold_clips(false);
+    until("the older voice is read", || h.seen.lock().unwrap().states.len() > read);
     h.hold_cuts(false);
     std::thread::scope(|s| [earlier, scene].into_iter().for_each(|c| { s.spawn(|| { let _ = std::io::copy(&mut { c }, &mut std::io::sink()); }); }));
     until("all is over", || counts(&h) == (0, 0));
@@ -3162,7 +3173,7 @@ fn server_alone(places: usize) -> (Server, mpsc::Receiver<Ask>) {
     let (asks, engine) = mpsc::channel();
     let server = Server {
         asks, places: Arc::new(Semaphore::new(places)), all_places: places, bodies: connection::room_for_bodies(), parsers: Arc::new(Semaphore::new(PARSERS)), idle: IDLE, is_local: true,
-        cx: Arc::new(context(&Arc::default())), load: Arc::default(), slots: 1, beside_streams: 1,
+        cx: Arc::new(context(&Arc::default())), load: Arc::default(), slots: 1, beside_streams: Some(1),
     };
     (server, engine)
 }

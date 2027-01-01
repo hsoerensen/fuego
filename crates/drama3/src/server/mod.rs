@@ -107,7 +107,7 @@ struct Server {
     cx: Arc<Context>,
     load: Arc<Load>,
     slots: usize,
-    beside_streams: usize,
+    beside_streams: Option<usize>,
 }
 
 fn ms(t: Duration) -> f64 {
@@ -451,7 +451,8 @@ async fn health(State(server): State<Server>) -> Response {
     let step = server.load.since_around().map(|t| t.as_secs_f64());
     Json(json!({
         "status": "ok", "model": "drama-3", "engine": fuego_drama3::record::engine_with(server.cx.prompt_products), "sample_rate": SAMPLE_RATE,
-        "slots": server.slots, "slots_while_streaming": server.beside_streams, "speaking": lines.speaking, "waiting": lines.waiting, "left": lines.left,
+        "slots": server.slots, "slots_while_streaming": server.beside_streams.unwrap_or(BESIDE_STREAMS), "slots_while_streaming_set": server.beside_streams.is_some(),
+        "speaking": lines.speaking, "waiting": lines.waiting, "left": lines.left,
         "seconds_in_step": step, "clip_codes": server.cx.clip_codes.unwrap_or(ClipMode::Exact.name()),
     })).into_response()
 }
@@ -512,7 +513,7 @@ async fn run<E: Engine, C: Clips, D: Decoder>(
     }
     let all_places = setup.slots + setup.queue;
     let server = Server {
-        asks, cx, load: counts, slots: setup.slots, beside_streams: setup.beside_streams.unwrap_or(BESIDE_STREAMS), places: Arc::new(Semaphore::new(all_places)), all_places, bodies: connection::room_for_bodies(),
+        asks, cx, load: counts, slots: setup.slots, beside_streams: setup.beside_streams, places: Arc::new(Semaphore::new(all_places)), all_places, bodies: connection::room_for_bodies(),
         parsers: Arc::new(Semaphore::new(PARSERS)), idle: listener.idle(), is_local: is_local(at.ip()),
     };
     axum::serve(listener, router(server).into_make_service_with_connect_info::<Conn>()).await.map_err(|e| e.to_string())
