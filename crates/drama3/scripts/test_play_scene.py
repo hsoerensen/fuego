@@ -3,26 +3,29 @@
 
   python3 -m unittest crates/drama3/scripts/test_play_scene.py
 """
-import base64, http.server, json, pathlib, shlex, signal, subprocess, sys, tempfile, threading, time, unittest, wave
+import base64, http.server, json, os, pathlib, shlex, signal, subprocess, sys, tempfile, threading, time, unittest, wave
 
 SCRIPT = pathlib.Path(__file__).with_name("play_scene.py")
 sys.path.insert(0, str(SCRIPT.parent))
 import play_scene
 
 TENTH = 4410 * 2  # bytes of 0.1 s
-TAKE = {"input": "One", "codes": [[1, 2]] * 10}
-ONE, TWO = b"\1\0" * 4410, b"\2\0" * 4410
+ONE, TWO = b"\1\0" * 4096, b"\2\0" * 4096  # two frames each
+
+
+def take(frames):
+    return {"input": "One", "codes": [[1] * frames] * 10}
 
 
 def sound(i, pcm):
     return {"line": i, "audio": base64.b64encode(pcm).decode()}
 
 
-def end(i, **more):
-    return {"line": i, "seed": 2**64 - 1 - i, **(more or {"take": TAKE})}
+def end(i, frames=2, **more):
+    return {"line": i, "seed": 2**64 - 1 - i, **(more or {"take": take(frames)})}
 
 
-WHOLE = [sound(0, ONE), sound(0, TWO), end(0), sound(1, TWO), end(1), {"done": True}]
+WHOLE = [sound(0, ONE), sound(0, TWO), end(0, 4), sound(1, TWO), end(1), {"done": True}]
 
 
 class Answer(http.server.BaseHTTPRequestHandler):
@@ -49,7 +52,7 @@ class Answer(http.server.BaseHTTPRequestHandler):
                 continue
             data = x if isinstance(x, bytes) else json.dumps(x).encode() + b"\n"
             self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data))
-        if s.says[-1] == {"done": True}:
+        if s.says[-1] == {"done": True} and s.ends:
             self.wfile.write(b"0\r\n\r\n")
         self.close_connection = True
 
@@ -57,7 +60,7 @@ class Answer(http.server.BaseHTTPRequestHandler):
 class PlayScene(unittest.TestCase):
     def setUp(self):
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Answer)
-        self.server.status, self.server.says = 200, WHOLE
+        self.server.status, self.server.says, self.server.ends = 200, WHOLE, True
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
@@ -88,7 +91,7 @@ class PlayScene(unittest.TestCase):
         self.assertEqual((path, body["return"]), ("/v1/experimental/drama3/scenes", "stream"))
         self.assertEqual(body["characters"][0]["references"], [{"text": "Words.", "data": base64.b64encode(b"a clip").decode()}])
         takes = json.loads((self.dir / "takes.json").read_text())
-        self.assertEqual(takes[0], {"line": 0, "seed": 2**64 - 1, "redo": {"character": "A", "input": "One", "previous_take": TAKE}})
+        self.assertEqual(takes[0], {"line": 0, "seed": 2**64 - 1, "redo": {"character": "A", "input": "One", "previous_take": take(4)}})
         self.assertIn("is there already", self.run_script(WHOLE, "--takes", self.dir / "takes.json").stderr)
 
     def test_a_cut_and_a_failed_line_are_named(self):
@@ -108,6 +111,56 @@ class PlayScene(unittest.TestCase):
                 self.assertIn("INCOMPLETE", r.stderr)
                 self.assertIn(f"lines without an end: {missing}", r.stderr)
                 self.assertTrue(self.written().startswith(ONE), "what came is kept")
+                (self.dir / "out.wav").unlink()
+
+    def test_an_answer_without_the_end_of_its_body_is_incomplete(self):
+        self.server.ends = False
+        r = self.run_script(WHOLE, "--out", self.dir / "out.wav", "--takes", self.dir / "takes.json", "--pause-ms", "0")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("INCOMPLETE", r.stderr)
+        self.assertEqual(self.written(), ONE + TWO + TWO, "what came is kept")
+        self.assertEqual(len(json.loads((self.dir / "takes.json").read_text())), 2)
+
+    def test_a_line_whose_sound_does_not_fit_its_take_is_not_whole(self):
+        for what, says in (("no sound", WHOLE[2:]), ("half of it", WHOLE[1:]), ("more after its take", WHOLE[:3] + WHOLE[:1] + WHOLE[3:])):
+            with self.subTest(what):
+                r = self.run_script(says)
+                self.assertEqual(r.returncode, 1, r.stderr)
+                self.assertIn("NOT ALL LINES ARE WHOLE: [0]", r.stderr)
+
+    def test_no_file_is_written_over(self):
+        (self.dir / "link").symlink_to(self.dir)
+        for takes in (self.dir / "out.wav", self.dir / "link" / "out.wav"):
+            r = self.run_script(WHOLE, "--out", self.dir / "out.wav", "--takes", takes)
+            self.assertTrue(r.returncode == 2 and "the same file" in r.stderr, r.stderr)
+            self.assertFalse((self.dir / "out.wav").exists())
+        # A file that comes after the options were checked, here because the scene is a pipe that is filled only then.
+        for option, name in (("--out", "out.wav"), ("--takes", "takes.json")):
+            with self.subTest(option):
+                other = "--takes" if option == "--out" else "--out"
+                os.mkfifo(self.dir / "pipe")
+                p = subprocess.Popen([sys.executable, SCRIPT, self.dir / "pipe", "--url", f"http://127.0.0.1:{self.server.server_port}", option, self.dir / name,
+                                      other, self.dir / "other"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+                self.addCleanup(p.kill)
+                with open(self.dir / "pipe", "w") as pipe:  # opens once the script reads, after its checks
+                    (self.dir / name).write_text("of somebody else")
+                    pipe.write((self.dir / "scene.json").read_text())
+                error = p.communicate(timeout=60)[1]
+                self.assertTrue(p.returncode == 1 and "cannot create" in error, error)
+                self.assertEqual((self.dir / name).read_text(), "of somebody else")
+                self.assertFalse((self.dir / "other").exists(), "nothing is left behind")
+                (self.dir / "pipe").unlink()
+                (self.dir / name).unlink()
+
+    def test_a_player_that_fails_or_ends_early_is_an_error(self):
+        long = [sound(0, bytes(4096 * 100)), end(0, 100)] + WHOLE[3:]  # more than a pipe holds
+        for what, says, code in (("fails at once", WHOLE, "raise SystemExit(3)"), ("fails at the end", WHOLE, "sys.stdin.buffer.read(); raise SystemExit(3)"),
+                                 ("ends at once", WHOLE[:-1] + [2.0, WHOLE[-1]], "pass"), ("ends in the middle", long, "sys.stdin.buffer.read(1000)")):
+            with self.subTest(what):
+                r = self.run_script(says, "--out", self.dir / "out.wav", "--play", shlex.join([sys.executable, "-c", "import sys; " + code]), "--pause-ms", "0")
+                self.assertEqual(r.returncode, 1, r.stderr)
+                self.assertIn("NOT PLAYED WHOLE", r.stderr)
+                self.assertTrue(self.written().endswith(ONE + TWO + TWO if says is not long else TWO), "the file is whole")
                 (self.dir / "out.wav").unlink()
 
     def test_a_refused_scene_a_missing_player_and_an_address_with_tls(self):

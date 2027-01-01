@@ -1,37 +1,65 @@
 #!/usr/bin/env python3
 """An example client: speaks a scene with "return": "stream" and plays or writes it while it is made. Standard library only.
 
-  play_scene.py scene.json [--url http://127.0.0.1:8080] [--out scene.wav] [--takes takes.json] [--play] [--pause-ms 300]
+  python3 crates/drama3/scripts/play_scene.py scene.json [--url http://127.0.0.1:8080] [--out scene.wav] [--takes takes.json] [--play] [--pause-ms 300]
 
 scene.json is the body of a request to /v1/experimental/drama3/scenes, without pause_ms: use --pause-ms. A reference
 may have "file", the path of a WAV beside scene.json, instead of "data". --takes writes for each line its seed and `redo`, a line for another scene.json that speaks it again.
 --play needs a player that takes 16 bit PCM, mono, 44.1 kHz from a pipe: aplay, or the command given to it. afplay takes only files.
 The last line on stdout is the longest silence that a listener hears beside the pauses, by the times at which the sound came here, not
 measured at the loudspeaker. A pause also gives the server time, so --pause-ms 0 is the strictest check for gaps.
-The exit status is 0 only if every line of the scene came whole.
+The exit status is 0 only if every line came whole, the answer came to its end, and the player, if there is one, took all of it and ended with 0.
 """
-import argparse, base64, http.client, json, pathlib, queue, shlex, shutil, subprocess, sys, threading, time, urllib.parse, wave
+import argparse, base64, http.client, json, os, pathlib, queue, shlex, shutil, subprocess, sys, threading, time, urllib.parse, wave
 
-RATE, WIDTH = 44100, 2
+RATE, WIDTH, FRAME = 44100, 2, 2048  # FRAME: samples of sound for each frame of the codes
 APLAY = f"aplay -q -t raw -f S16_LE -c 1 -r {RATE}"
+
+
+class BrokenOff(Exception):
+    """The answer ended before the end of its body"""
+
+
+def texts(response):
+    """The lines of text of the answer, to the end of its body. readline() of http.client takes a connection that breaks off
+    between two chunks for the end, read1() does not."""
+    if not response.chunked:
+        raise BrokenOff("the answer is not chunked, so nobody could tell whether it is whole")
+    rest = b""
+    try:
+        while piece := response.read1(1 << 16):
+            *whole, rest = (rest + piece).split(b"\n")
+            yield from whole
+    except (OSError, http.client.HTTPException) as e:
+        raise BrokenOff(f"the connection broke off: {e!r}") from e
+    if rest:
+        raise BrokenOff("the answer ends inside a line of text")
 
 
 def said(response):
     """What the server says and when it came: ("sound", line, PCM), ("take" or "error", line, the object), ("done", None, None).
-    Only this function knows the form of the answer. It ends without "done" if the connection breaks off."""
+    Only this function knows the form of the answer. BrokenOff if it does not come to its end, also after "done"."""
+    for text in texts(response):
+        now, x = time.perf_counter(), json.loads(text)
+        if "audio" in x:
+            yield now, "sound", x["line"], base64.b64decode(x["audio"])
+        else:
+            kind = next(k for k in ("take", "error", "done") if k in x)
+            yield now, kind, x.get("line"), x
+
+
+def create(*paths):
+    """Opens a new file for each path that is not None, or none at all. A file that is there is never written over."""
+    files = []
     try:
-        for text in iter(response.readline, b""):
-            now = time.perf_counter()
-            if not text.endswith(b"\n"):
-                return
-            x = json.loads(text)
-            if "audio" in x:
-                yield now, "sound", x["line"], base64.b64decode(x["audio"])
-            else:
-                kind = next(k for k in ("take", "error", "done") if k in x)
-                yield now, kind, x.get("line"), x
-    except (OSError, http.client.HTTPException) as e:
-        print(f"the connection broke off: {e!r}", file=sys.stderr)
+        for path in paths:
+            files.append(path and open(path, "xb"))
+    except OSError as e:
+        for f in filter(None, files):
+            f.close()
+            os.unlink(f.name)
+        sys.exit(f"cannot create {e.filename}: {e.strerror}")
+    return files
 
 
 class Listener:
@@ -47,16 +75,18 @@ class Listener:
         self.until = max(self.until, now) + len(pcm) / WIDTH / RATE
 
 
-def play(player, blocks, start):
-    """Gives the player all blocks until None, from the time `start` on"""
+def play(player, blocks, start, faults):
+    """Gives the player all blocks until None, from the time `start` on. Adds to `faults` if it does not take them all"""
     time.sleep(max(0, start - time.perf_counter()))
     try:
         while (pcm := blocks.get()) is not None:
             player.stdin.write(pcm)
             player.stdin.flush()
+        if player.poll() is not None:
+            raise BrokenPipeError
         player.stdin.close()
     except OSError:
-        print("THE PLAYER ENDED EARLY", file=sys.stderr)
+        faults.append("the player ended early")
 
 
 def main():
@@ -77,6 +107,8 @@ def main():
     for file in (a.out, a.takes):
         if file and file.exists():
             p.error(f"{file} is there already")
+    if a.out and a.takes and a.out.resolve() == a.takes.resolve():
+        p.error("--out and --takes are the same file")
     scene = json.loads(a.scene.read_text())
     for reference in (r for c in scene["characters"] for r in c["references"] if "file" in r):
         reference["data"] = base64.b64encode((a.scene.parent / reference.pop("file")).read_bytes()).decode()
@@ -89,8 +121,9 @@ def main():
         sys.exit(f"REFUSED: {response.status} {response.read().decode(errors='replace')}")
     wait = int(response.headers["x-fuego-play-after-ms"]) / 1000
 
-    listener, ends, seconds, done = Listener(wait), {}, [0] * len(lines), False
-    out = a.out and wave.open(str(a.out), "wb")
+    listener, ends, size, done, broken, faults = Listener(wait), {}, [0] * len(lines), False, None, []
+    sound_file, takes_file = create(a.out, a.takes)
+    out = sound_file and wave.open(sound_file, "wb")
     if out:
         out.setparams((1, WIDTH, RATE, 0, "NONE", ""))
     player, blocks, playing = a.play and subprocess.Popen(shlex.split(a.play), stdin=subprocess.PIPE), queue.Queue(), None
@@ -103,43 +136,56 @@ def main():
         if player:
             blocks.put(pcm)
             if not playing:
-                playing = threading.Thread(target=play, args=(player, blocks, now + wait), daemon=True)
+                playing = threading.Thread(target=play, args=(player, blocks, now + wait, faults), daemon=True)
                 playing.start()
 
-    for now, kind, i, what in said(response):
-        if kind == "done":
-            done = True
-        elif kind == "sound":
-            hear(now, what, f"{'inside' if seconds[i] else 'before'} line {i}")
-            seconds[i] += len(what) / WIDTH / RATE
-        else:
-            ends[i] = what
-            if kind == "take":
-                print(f"line {i}: {lines[i]['character']}, {seconds[i]:.1f} s, seed {what['seed']}", flush=True)
+    try:
+        for now, kind, i, what in said(response):
+            if kind == "done":
+                done = True
+            elif kind == "sound":
+                hear(now, what, f"{'inside' if size[i] else 'before'} line {i}")
+                size[i] += len(what)
             else:
-                word = "WAS CUT" if what["error"]["code"] == "cut" else "FAILED"
-                print(f"LINE {i} {word} after {seconds[i]:.1f} s: {what['error']['message']}", file=sys.stderr)
-            if seconds[i] and pause and i + 1 < len(lines):
-                hear(now, pause, f"after line {i}")
+                ends[i], seconds = what, size[i] / WIDTH / RATE
+                if kind == "take":
+                    print(f"line {i}: {lines[i]['character']}, {seconds:.1f} s, seed {what['seed']}", flush=True)
+                else:
+                    word = "WAS CUT" if what["error"]["code"] == "cut" else "FAILED"
+                    print(f"LINE {i} {word} after {seconds:.1f} s: {what['error']['message']}", file=sys.stderr)
+                if size[i] and pause and i + 1 < len(lines):
+                    hear(now, pause, f"after line {i}")
+    except BrokenOff as e:
+        broken = e
     connection.close()
     if out:
         out.close()
-    if a.takes:
-        a.takes.write_text(json.dumps([{"line": i, "seed": x["seed"], **({"redo": {"character": lines[i]["character"], "input": x["take"]["input"], "previous_take": x["take"]}}
-                                       if "take" in x else {"error": x["error"]})} for i, x in sorted(ends.items())], indent=1))
+        sound_file.close()
+    if takes_file:
+        takes_file.write(json.dumps([{"line": i, "seed": x["seed"], **({"redo": {"character": lines[i]["character"], "input": x["take"]["input"], "previous_take": x["take"]}}
+                                       if "take" in x else {"error": x["error"]})} for i, x in sorted(ends.items())], indent=1).encode())
+        takes_file.close()
     if player:
         blocks.put(None)
         if playing:
             playing.join()
         else:
             player.stdin.close()
-        player.wait()
+        if status := player.wait():
+            faults.append(f"the player ended with status {status}")
     print(f"longest silence: {listener.silence * 1000:.0f} ms {listener.where}".rstrip())
     missing = [i for i in range(len(lines)) if i not in ends]
-    if not done or missing:
-        sys.exit(f"INCOMPLETE: {'the end' if not done else 'an end'} of the answer is missing; lines without an end: {missing}")
-    if bad := [i for i, x in ends.items() if "error" in x]:
-        sys.exit(f"NOT ALL LINES ARE WHOLE: {bad}")
+    # A take says how long its line is. Less or more sound than that is not the line.
+    bad = [i for i, x in sorted(ends.items()) if "error" in x or size[i] != len(x["take"]["codes"][0]) * FRAME * WIDTH]
+    if broken or not done or missing:
+        what = broken or f"{'the end' if not done else 'an end'} of the answer is missing"
+        print(f"INCOMPLETE: {what}; lines without an end: {missing}", file=sys.stderr)
+    if bad:
+        print(f"NOT ALL LINES ARE WHOLE: {bad}", file=sys.stderr)
+    if faults:
+        print(f"NOT PLAYED WHOLE: {', '.join(faults)}", file=sys.stderr)
+    if broken or not done or missing or bad or faults:
+        sys.exit(1)
 
 
 if __name__ == "__main__":
