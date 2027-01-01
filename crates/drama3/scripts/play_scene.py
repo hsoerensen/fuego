@@ -6,11 +6,13 @@
 scene.json is the body of a request to /v1/experimental/drama3/scenes, without pause_ms: use --pause-ms. A reference
 may have "file", the path of a WAV on this machine, from the folder of scene.json, instead of "data". The client sends that file to the server,
 so read a scene.json from somebody else before you use it. --takes writes for each line its seed and `redo`, a line for another scene.json that speaks it again.
+The server may refuse a redo that has become too long for the model's context or too large for a request; the take is whole all the same.
 --play needs a player that takes 16 bit PCM, mono, 44.1 kHz from a pipe: aplay, or the command given to it. afplay takes only files.
 The last line on stdout is the longest silence that a listener hears beside the pauses, by the times at which the sound came here, not
 measured at the loudspeaker. A pause also gives the server time, so --pause-ms 0 is the strictest check for gaps.
-The exit status is 0 only if every line came whole, the answer came to its end, and the player, if there is one,
-did not close its input early and ended with 0. What it did with the sound cannot be seen from here.
+The exit status is 0 only if every line came whole, the answer came to its end, and, with a player, no write to it failed
+and it ended with 0. What it did with the sound cannot be seen from here. A connection that breaks after `done`, inside the last,
+empty chunk, is not always seen; nothing of the scene is missing then.
 """
 import argparse, base64, http.client, json, os, pathlib, queue, shlex, shutil, subprocess, sys, threading, time, urllib.parse, wave
 
@@ -26,7 +28,8 @@ class BrokenOff(Exception):
 
 def texts(response):
     """The lines of text of the answer, to the end of its body. readline() of http.client takes a connection that breaks off
-    between two chunks for the end, read1() does not. Only a cut in the last CRLF, after the 0 chunk, is not seen; nothing of the scene is missing then."""
+    between two chunks for the end, read1() does not. A connection that breaks after `done`, inside the last, empty chunk, is not always seen;
+    nothing of the scene is missing then."""
     if not response.chunked:
         raise BrokenOff("the answer is not chunked, so nobody could tell whether it is whole")
     rest = b""
